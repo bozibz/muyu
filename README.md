@@ -22,7 +22,8 @@ uke 的 3200×2136 屏正好命中。这个 fork 补的是这台机器特有的�
 
 ## 刷入
 
-前置：**已解锁 bootloader**，系统为 HyperOS `OS4.0.4.0.XOZCNXM`（Android 17）。
+前置：**已解锁 bootloader**，系统为 HyperOS `OS4.0.4.0.XOZCNXM`（Android 17）或更早。
+镜像带的是这个版本的 AVB rollback index，系统比它**更新**的机器会被 bootloader 以回滚保护拒刷。
 
 ```
 fastboot flash recovery_a skyward-uke-20261213.img
@@ -38,7 +39,6 @@ fastboot reboot recovery
 
 - **144Hz 不能开**：线性（未压缩）帧缓冲在 144Hz 需要约 3.9GB/s，面板每帧欠载，只出顶部一条。
   已限制到面板首选的 120Hz。
-- **触摸不能唤醒**，只能电源键：面板休眠时触摸 IC 跟着睡，且 THP 服务握着它。
 - **WLAN 依赖装机分区**：配置读自 `/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini`，系统版本不同要改。
 - **槽位 B 进不了 recovery**：bootloader 在 B 槽只启 UEFI 载荷、不看 recovery 分区。从 Windows
   回来要用 Windows 侧的工具，或 `fastboot set_active a`。
