@@ -93,7 +93,7 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
+    fn open(whole: Option<u32>) -> Result<Self> {
         let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
             .context("read /sys/class/backlight")?
             .map(|e| e.map(|e| e.path()))
@@ -113,7 +113,13 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max = read("max_brightness")?;
+        // A panel whose device tree names a normal maximum on another scale
+        // takes the whole range of its backlight as the slider's top.
+        let top = match whole {
+            Some(level) => level.min(max).max(1),
+            None => normal_max(max)?,
+        };
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -1425,7 +1431,7 @@ impl<'a> Pages<'a> {
             skyward_info::DeviceInfo::of_config(cfg, battery)
         });
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        let mut surface = KmsSurface::open("/dev/dri/card0", cfg.display.max_refresh)?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1439,7 +1445,7 @@ impl<'a> Pages<'a> {
             surface.settle()?;
         }
         eprintln!("display {}", surface.describe());
-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
+        let inputs = Inputs::open(w, h, cfg.touch.writes.clone(), cfg.touch.device.clone(), cfg.touch.rotation)?;
         let started = Instant::now();
         let control = Control::open()?;
         let haptics = match cfg.haptics.as_ref().map(Haptics::open).transpose() {
@@ -1450,7 +1456,7 @@ impl<'a> Pages<'a> {
                 None
             }
         };
-        let backlight = match Backlight::open() {
+        let backlight = match Backlight::open(cfg.display.max_brightness) {
             Ok(backlight) => Some(backlight),
             Err(e) => {
                 skyward_sys::kmsg(&format!("the backlight did not open, and the panel stays as bright as it is: {e:#}"))?;
@@ -1576,7 +1582,7 @@ impl<'a> Pages<'a> {
         // page to name the one that starts, once a switch cut off before is
         // finished.
         let systems_worker = match app.state.dual_boot {
-            true => Some(systems::Worker::start(cfg.device.os_version_prop.clone())?),
+            true => Some(systems::Worker::start(cfg.device.os_version_prop.clone(), cfg.other_slot.clone())?),
             false => None,
         };
         // fastbootd may write the boot partitions, which the installed system's
@@ -1990,11 +1996,20 @@ impl<'a> Pages<'a> {
             // refresh.
             self.surface.speed_up()?;
             self.rested_at = None;
-        } else if self.surface.is_on() {
+        } else if self.cfg.display.keep_scanout_on_blank {
+            // The display keeps running behind a dark backlight: the panel's
+            // driver cannot set the mode whole again once it is turned off.
+            self.rested_at = None;
+        } else if self.surface.is_on() && self.cfg.display.rest_on_blank {
             // With the backlight off, the panel rests, and the touch
             // controller following it stops drawing power.
             self.surface.rest()?;
             self.rested_at = Some(Instant::now());
+        } else if self.surface.is_on() {
+            // A panel whose own low power mode gives no picture back stops
+            // drawing power at once instead, and the next frame turns it on
+            // again with the mode set whole.
+            self.surface.turn_off()?;
         } else if self.rested_at.is_some_and(|at| at.elapsed() >= REST) {
             // Rested long enough, the display goes off: the panel and the
             // display processor feeding it stop drawing power.
@@ -2895,7 +2910,17 @@ impl Pages<'_> {
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
             Effect::ReadSlots => self.app.set_boot_slots(read_slots()),
-            Effect::SetSlot(slot) => self.app.slot_switched(set_slot(slot), now),
+            Effect::SetSlot(slot) => {
+                let outcome = set_slot(slot);
+                let switched = outcome.is_ok();
+                self.app.slot_switched(outcome, now);
+                // Which system starts next is read out of what the boot
+                // control holds, so the pages that say it read the systems
+                // again once the slot has changed.
+                if switched {
+                    self.systems()?.send(systems::Task::Read);
+                }
+            }
             Effect::ReadSystems => self.systems()?.send(systems::Task::Read),
             // An install still under way may yet write the boot
             // partitions; a switch waits for it.

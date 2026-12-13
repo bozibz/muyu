@@ -89,6 +89,11 @@ pub struct DeviceConfig {
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
+    /// A system the phone keeps in its other slot, which Skyward did not
+    /// install: Windows on a tablet whose bootloader starts a UEFI payload
+    /// from there, beside the installed system's partitions.
+    #[serde(default)]
+    pub other_slot: Option<OtherSlot>,
 }
 
 /// The stock build a recovery is made on: the phone maker's full update
@@ -134,6 +139,28 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+}
+
+/// A system in the phone's other slot that Skyward did not install, which
+/// the dual boot page lists and switches to by the boot control's own choice
+/// of slot, without writing any boot image.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OtherSlot {
+    /// The name the page gives it, such as Windows 11.
+    pub name: String,
+    /// The version the page shows under it.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The slot it starts from, as the bootloader letters the slots.
+    pub slot: String,
+    /// The partitions that have to be there for it to be installed, such as
+    /// the ones its filesystem is on.
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    /// The largest kernel its boot image may hold: a UEFI payload is small,
+    /// while the installed system's kernel is not. Its absence says any.
+    #[serde(default)]
+    pub max_kernel: Option<u32>,
 }
 
 /// A value written to a file, such as a switch in sysfs.
@@ -323,6 +350,34 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+    /// The fastest refresh the panel is driven at, where its fastest mode
+    /// asks more of the memory than a recovery's uncompressed frames can
+    /// feed and the panel underruns every frame: a mode at or under it is
+    /// chosen at the panel's size.
+    #[serde(default)]
+    pub max_refresh: Option<u32>,
+    /// The raw backlight level the slider's top is, where the panel's device
+    /// tree gives a normal maximum on a scale that is not the backlight's:
+    /// the slider's top is that level instead, and nothing above it.
+    #[serde(default)]
+    pub max_brightness: Option<u32>,
+    /// Whether the display is kept running, its frames going on, while the
+    /// backlight is off, for a panel whose driver cannot set the mode whole
+    /// again once its display is turned off: such a panel comes back with
+    /// the backlight on and no picture, or not at all.
+    #[serde(default)]
+    pub keep_scanout_on_blank: bool,
+    /// Whether the panel is rested (its own low power mode, the display
+    /// processor still feeding it) before the display is turned off, or
+    /// turned off straight away: a panel that comes back from its low power
+    /// mode with the backlight on and no picture is turned off instead.
+    #[serde(default = "yes")]
+    pub rest_on_blank: bool,
+}
+
+/// A switch that is on where the device says nothing of it.
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -347,6 +402,18 @@ impl Default for Modules {
 /// something before a recovery can read touches from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Touch {
+    /// Part of the name of the input device the panel's touches come in on,
+    /// for panels whose driver hands raw frames to the phone's own touch
+    /// service instead of reporting positions itself: its device is not the
+    /// kernel's direct-touch one, and arrives once that service runs.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Clockwise rotation from the touch sensor's own axes to the display's
+    /// native axes, applied after normalizing each sensor axis: 0, 90, 180
+    /// or 270, for panels whose controller reports portrait axes while the
+    /// display scans landscape.
+    #[serde(default)]
+    pub rotation: u16,
     /// What is written once the touchscreen's input device has appeared,
     /// each value to its file: the driver makes that device as the last
     /// step of starting the controller.
@@ -362,6 +429,28 @@ pub struct Partitions {
     /// them starts.
     #[serde(default)]
     pub mounted: Vec<String>,
+    /// Folders of a partition that the phone's own recovery mounts something
+    /// else over, which the drivers need as the partition keeps them: its
+    /// init binds the firmware partition's image folder over the vendor
+    /// partition's own firmware folder, which holds the WLAN's settings and
+    /// the firmware its driver asks for by name.
+    #[serde(default)]
+    pub unshadow: Vec<String>,
+    /// Folders to show where the recovery's own ueventd looks for the
+    /// firmware the drivers ask for by name, as the installed system has
+    /// them: its ueventd looks in the firmware partition's image folder too,
+    /// and the recovery's own looks only in the recovery's folders.
+    #[serde(default)]
+    pub bound: Vec<Bound>,
+}
+
+/// A folder shown at another place, as a bind mount.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Bound {
+    /// The folder the partition keeps.
+    pub from: String,
+    /// Where it is to be shown.
+    pub to: String,
 }
 
 /// A program from the phone's own partitions that the recovery keeps
@@ -568,11 +657,34 @@ impl DeviceConfig {
                 ensure!(capability(name).is_some(), "[[service]] {}: {name} is not a capability init knows", s.path);
             }
         }
+        for bind in &cfg.partitions.bound {
+            for folder in [&bind.from, &bind.to] {
+                let path = Path::new(folder);
+                let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+                ensure!(
+                    from_the_top(path) && plain && !folder.is_empty() && !folder.ends_with('/'),
+                    "[partitions] bound: {folder} is not an absolute path to a folder"
+                );
+            }
+        }
+        for folder in &cfg.partitions.unshadow {
+            let path = Path::new(folder);
+            let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+            ensure!(
+                from_the_top(path) && plain && path.file_name().is_some(),
+                "[partitions] unshadow: {folder} is not an absolute path to a folder"
+            );
+        }
         for folder in &cfg.backup.data_skipped {
             let path = Path::new(folder);
             let plain = path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
             ensure!(plain && !folder.is_empty(), "[backup] data_skipped: {folder} is not a path from the top of {DATA}");
         }
+        ensure!(
+            [0, 90, 180, 270].contains(&cfg.touch.rotation),
+            "[touch] rotation: {} is not a quarter turn of the sensor's axes",
+            cfg.touch.rotation
+        );
         if let Some(haptics) = &cfg.haptics {
             let file = &haptics.resonance;
             ensure!(from_the_top(Path::new(file)), "[haptics] resonance: {file} is not an absolute path");
@@ -606,6 +718,24 @@ impl DeviceConfig {
                 let path = Path::new(file);
                 let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
                 ensure!(from_the_top(path) && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
+            }
+        }
+        if let Some(other) = &cfg.other_slot {
+            ensure!(!other.name.is_empty(), "[other_slot] name: is empty");
+            ensure!(
+                matches!(other.slot.as_str(), "a" | "b"),
+                "[other_slot] slot: {} is not a slot of an A/B phone",
+                other.slot
+            );
+            ensure!(
+                other.max_kernel != Some(0),
+                "[other_slot] max_kernel: 0 is not a kernel any boot image holds"
+            );
+            for name in &other.partitions {
+                ensure!(
+                    !name.is_empty() && !name.contains('/') && !name.contains(char::is_whitespace),
+                    "[other_slot] partitions: {name:?} is not a partition's name"
+                );
             }
         }
         if let Some(stock) = &cfg.stock {

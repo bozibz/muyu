@@ -50,7 +50,14 @@ pub fn sizes(least: u64, room: u64) -> Vec<u64> {
 pub fn overview(state: &State, installed: Named, changed: bool, held: Held) -> Overview {
     Overview {
         installed,
-        other: state.system.as_ref().map(|s| Other { id: s.id.clone(), name: s.name.clone(), version: s.version.clone(), size: s.root.size - HEADER }),
+        other: state.system.as_ref().map(|s| Other {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            version: s.version.clone(),
+            size: s.root.size - HEADER,
+            foreign: false,
+            slot: None,
+        }),
         other_starts: state.occupied.is_some(),
         changed,
         held,

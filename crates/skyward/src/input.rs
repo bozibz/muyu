@@ -12,6 +12,8 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
+mod coordinates;
+
 pub enum Event {
     /// A touch and when the panel reported it, on [`monotonic_ms`]'s clock.
     Touch(Touch, u64),
@@ -125,7 +127,7 @@ impl Panel {
         Ok(())
     }
 
-    fn read(&mut self, w: f32, h: f32, out: &mut Vec<Event>) -> io::Result<()> {
+    fn read(&mut self, w: f32, h: f32, rotation: u16, out: &mut Vec<Event>) -> io::Result<()> {
         let events: Vec<InputEvent> = match self.dev.fetch_events() {
             Ok(events) => events.collect(),
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -141,9 +143,8 @@ impl Panel {
                     }
                     let time = e.as_ref().time;
                     let at = time.tv_sec as u64 * 1000 + time.tv_usec as u64 / 1000;
-                    let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
                     let (x_range, y_range) = (self.x_range, self.y_range);
-                    let place = |x: i32, y: i32| ((x - x_range.0) as f32 / span(x_range) * w, (y - y_range.0) as f32 / span(y_range) * h);
+                    let place = |x, y| coordinates::map((x, y), x_range, y_range, w, h, rotation);
                     out.extend(self.slots.report(place).into_iter().map(|touch| Event::Touch(touch, at)));
                 }
                 _ if self.dropped => {}
@@ -171,12 +172,18 @@ pub struct Inputs {
     seen: HashSet<PathBuf>,
     /// What the touchscreen is told each time its panel is taken in.
     touch_writes: Vec<Write>,
+    /// Part of the name of the device the touches come in on, where the
+    /// kernel's own direct-touch device is not the one that reports them.
+    touch_device: Option<String>,
+    /// Clockwise rotation from the sensor's axes to the display's, as the
+    /// device description gives it.
+    rotation: u16,
     w: f32,
     h: f32,
 }
 
 impl Inputs {
-    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
+    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>, touch_device: Option<String>, rotation: u16) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error()).context("create inotify instance");
@@ -197,6 +204,8 @@ impl Inputs {
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
+            touch_device,
+            rotation,
             w: w as f32,
             h: h as f32,
         };
@@ -217,12 +226,13 @@ impl Inputs {
                 continue;
             }
             let direct = dev.properties().contains(PropType::DIRECT);
+            let named = self.touch_device.as_deref().is_some_and(|name| dev.name().unwrap_or("").contains(name));
             let mt = dev
                 .supported_absolute_axes()
                 .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X) && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y));
             let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
-            eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
-            if direct && mt && self.panel.is_none() {
+            eprintln!("input {}: {:?} direct={direct} named={named} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
+            if (direct || named) && mt && self.panel.is_none() {
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.panel = Some(Panel::new(path, dev)?);
                 for w in &self.touch_writes {
@@ -274,7 +284,7 @@ impl Inputs {
         }
         let mut out = Vec::new();
         if let Some(panel) = &mut self.panel {
-            match panel.read(self.w, self.h, &mut out) {
+            match panel.read(self.w, self.h, self.rotation, &mut out) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
                     eprintln!("input {}: removed", panel.path.display());

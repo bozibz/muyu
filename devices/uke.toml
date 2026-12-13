@@ -1,0 +1,146 @@
+# Xiaomi Pad 7, HyperOS OS4.0.4.0.XOZCNXM (Android 17).
+# Values below were read from the tablet.
+[device]
+codename = "uke"
+brand = "Xiaomi"
+model = "Xiaomi Pad 7"
+ab = true
+soc = { hans = "第三代骁龙®7+移动平台", hant = "Snapdragon® 7+ Gen 3 行動平台", en = "Snapdragon® 7+ Gen 3 Mobile Platform" }
+os_version_prop = "ro.mi.os.version.incremental"
+
+[display]
+# Neither resting the panel in its own low power mode nor turning the display
+# off gives a picture back on this one: the display keeps running behind a
+# dark backlight instead.
+keep_scanout_on_blank = true
+# panel0-backlight runs to 4095, and the device tree's own normal maximum is
+# on a scale of its own: the slider takes the backlight's whole range.
+max_brightness = 4095
+# Stock wm size / density. The panel's DRM mode is 3200x2136 (landscape);
+# the pages lay themselves out in that surface.
+width = 2136
+height = 3200
+density = 440
+diagonal = 11.2
+corner_radius = 48
+# The 144 Hz mode asks more of the memory than uncompressed frames can feed
+# and underruns every frame; 120 Hz, the panel's own preferred rate, does not.
+max_refresh = 120
+
+# The touchscreen: Novatek NT36532 over SPI, behind Xiaomi's touch layer.
+# The first stage loads the panel's driver but not these.
+[modules]
+sources = ["vendor_boot", "vendor", "system_dlkm"]
+load = ["xiaomi_touch", "nt36532_touch"]
+
+# The controller hands raw THP frames to the phone's own touch service,
+# which turns them into touches on a device of its own, in the panel's
+# landscape coordinates; the kernel's direct-touch device reports nothing
+# once the frames go to that service.
+[touch]
+device = "Xiaomi Touch"
+# The controller reports portrait axes (X 2136, Y 3200) while the panel
+# scans landscape (3200x2136).
+rotation = 270
+writes = [{ path = "/sys/class/touch/touch_dev/enable_touch_raw", value = "0" }]
+
+# The folders the touch service writes its state to, as the phone's init
+# makes them before it starts.
+[[service]]
+path = "/vendor/bin/sh"
+args = ["-c", "mkdir -p /tmp/vendor/mqsas_common /tmp/vendor/touch /tmp/vendor/touch_state /mnt/vendor/persist/touch"]
+oneshot = true
+user = "root"
+groups = ["root"]
+
+# The touch service: Xiaomi's touch feature HAL, which reads the raw frames
+# from /dev/xiaomi-touch and reports the touches. It starts once the panel's
+# driver has made its nodes, as the stock recovery starts it, and needs the
+# ICU and libxml2 libraries the recovery's own ramdisk lacks.
+[[service]]
+path = "/odm/bin/hw/vendor.xiaomi.hw.touchfeature-service"
+libraries = ["/system/lib64", "/vendor/lib64", "/odm/lib64"]
+ready_service = "vendor.xiaomi.hw.touchfeature.ITouchFeature/default"
+user = "root"
+groups = ["root", "system", "input"]
+
+# The modem partition carries the firmware images the drivers ask for,
+# among them the WLAN's WPSS firmware; it is mounted where the phone's own
+# table mounts it and shown at /firmware, whose image folder the recovery's
+# own ueventd looks in.
+[firmware]
+partition = "modem"
+
+[partitions]
+mounted = ["persist"]
+
+# What the phone's own init runs once the system has finished starting, so
+# the CPU clusters are handed to WALT and idle CPUs may power down.
+[[service]]
+path = "/vendor/bin/sh"
+args = ["/vendor/bin/init.kernel.post_boot.sh"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+oneshot = true
+user = "root"
+groups = ["root", "system", "wakelock", "graphics"]
+
+# WLAN: the qca6750 over Qualcomm's integrated driver stack (icnss2), whose
+# firmware and configuration the vendor partition carries.
+[wlan]
+modules = ["rfkill", "qca_cld3_qca6750"]
+# The stock recovery's init binds the firmware partition's image folder over
+# /vendor/firmware, where the WLAN driver reads its settings from; put them
+# where the loader looks first instead, from the vendor partition's own copy.
+firmware = [
+    { name = "wlan/qca_cld/qca6750/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini" },
+]
+# icnss2 leaves the WLAN's own processor (WPSS) off until the host says to
+# start it; the installed system's WLAN wakeup does, and nothing else does.
+# As the phone's own init.vendor.wlan.rc writes them at early boot, in this
+# order: the enable waits a second for the processor, then it is started.
+writes = [
+    { path = "/sys/kernel/icnss/wlan_en_delay", value = "1000" },
+    { path = "/sys/kernel/icnss/wpss_boot", value = "1" },
+]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# Windows 11 on this tablet is installed beside Android: slot B holds the
+# Mu-Silicium UEFI payload as its kernel, and the system itself lives on the
+# esp and win partitions. Nothing of Skyward's is kept in that slot, so the
+# dual boot page only lists it and switches which slot the bootloader starts.
+[other_slot]
+name = "Windows 11"
+slot = "b"
+partitions = ["esp", "win"]
+# A UEFI payload is a few megabytes; the installed system's kernel is not.
+max_kernel = 16777216
+
+[update]
+server = "https://update.miui.com/updates/miotaV3.php"
+
+[stock]
+version = "OS4.0.4.0.XOZCNXM"
+# The full update package of this build; the image is made from the same
+# recovery partition taken out of the phone maker's download of it.
+package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS4.0.4.0.XOZCNXM/uke-ota_full-OS4.0.4.0.XOZCNXM-user-17.0.zip"
+recovery = "ed5de6849c7f896f5a81c1edbc66a68a957b0a1b52ec8ed2cde2d4f387698a36"
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = ["vendor/tzstorage", "vendor/qtee", "vendor/mitee", "vendor/goodix", "vendor/fingerprint", "vendor/fpdata", "vendor/misc/mi_fp"]
+
+[wipe]
+logs = [
+    "/data/miuilog",
+    "/data/vendor/diag",
+    "/data/vendor/bsplog",
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+    "/data/vendor/wlan_logs",
+]

@@ -3910,16 +3910,22 @@ pub fn systems(cx: &Ctx) -> Frame {
             }
         }
     }
-    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::WHAT));
+    // A system Skyward did not install has no root of its own in the data
+    // partition to give back, and none of the boot partitions are kept for
+    // it: only which system starts next is the page's to change.
+    let foreign = systems.other.as_ref().is_some_and(|o| o.foreign);
+    if !foreign {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::WHAT));
+    }
     match systems.held {
         Held::Recorded => {}
         Held::Rewritten => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::REWRITTEN)),
         Held::Unrecorded => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::UNRECORDED)),
     }
-    if systems.other.is_some() && systems.changed {
+    if !foreign && systems.other.is_some() && systems.changed {
         y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::CHANGED));
     }
-    if let Some(other) = &systems.other {
+    if let Some(other) = systems.other.as_ref().filter(|o| !o.foreign) {
         y = widgets::section(&mut c, t, f, y, second_role);
         let size = fmt::bytes(other.size);
         let facts = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::systems::SPACE_USED)).trail(Trail::Text(&size))]);

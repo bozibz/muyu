@@ -47,6 +47,20 @@ pub struct Other {
     pub version: String,
     /// The bytes its root takes in the data partition.
     pub size: u64,
+    /// Whether it starts from the phone's other slot, put there by something
+    /// other than Skyward: the page lists it and switches the slot the
+    /// bootloader starts, and writes no boot image for it.
+    pub foreign: bool,
+    /// The slot it starts from, where it is one Skyward did not install.
+    pub slot: Option<String>,
+}
+
+impl Other {
+    /// Whether the boot partitions hold its boot set as Skyward wrote it,
+    /// which a system it did not install is not kept for.
+    pub fn is_foreign(&self) -> bool {
+        self.foreign
+    }
 }
 
 /// What the installed system calls itself, by its properties: HyperOS by

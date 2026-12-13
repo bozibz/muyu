@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// The slot a system's record letters, as the page writes it.
+fn slot_of(letter: &str) -> Option<Slot> {
+    match letter {
+        "A" => Some(Slot::A),
+        "B" => Some(Slot::B),
+        _ => None,
+    }
+}
+
 impl App {
     /// Carry out a tapped control.
     pub(super) fn act(&mut self, action: Action, now: u64) -> Vec<Effect> {
@@ -972,8 +981,24 @@ impl App {
                 if let (Some(Ok(systems)), Some(pick)) = (&self.state.systems, self.state.system_pick)
                     && pick != starting(systems)
                 {
-                    fx.push(Effect::SwitchSystem(pick));
-                    self.state.systems_work = Some(SystemsWork::Switching(pick));
+                    // A system the phone keeps in its other slot starts by the
+                    // bootloader's choice of slot alone, both ways: nothing of
+                    // either system's boot set is written over the other.
+                    match systems.other.as_ref().filter(|o| o.foreign) {
+                        Some(other) => {
+                            let foreign = other.slot.as_deref().and_then(slot_of);
+                            let to = match (pick, foreign) {
+                                (Who::Other, Some(slot)) => Some(slot),
+                                (Who::Installed, Some(slot)) => Some(slot.other()),
+                                _ => None,
+                            };
+                            fx.extend(to.map(Effect::SetSlot));
+                        }
+                        None => {
+                            fx.push(Effect::SwitchSystem(pick));
+                            self.state.systems_work = Some(SystemsWork::Switching(pick));
+                        }
+                    }
                     self.state.system_pick = None;
                     self.refresh();
                 }

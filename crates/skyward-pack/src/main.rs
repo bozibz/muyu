@@ -68,6 +68,11 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// Extra files to put in the ramdisk, each as <host path>:<path in
+        /// the ramdisk>, for libraries the recovery's own ramdisk lacks and
+        /// no partition of the phone keeps.
+        #[arg(long = "add", value_name = "HOST:RAMDISK")]
+        add: Vec<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,7 +130,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, add, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -155,6 +160,11 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            for extra in &add {
+                let (host, at) = extra.split_once(':').with_context(|| format!("{extra} is not <host path>:<path in the ramdisk>"))?;
+                let data = std::fs::read(host).with_context(|| format!("read {host}"))?;
+                rd.add(at, 0o644, data)?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier

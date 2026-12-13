@@ -515,7 +515,7 @@ pub mod kms {
     }
 
     impl KmsSurface {
-        pub fn open(path: &str) -> Result<Self> {
+        pub fn open(path: &str, cap: Option<u32>) -> Result<Self> {
             let card = open_card(path)?;
             let res = card.resource_handles().context("read KMS resources")?;
 
@@ -536,10 +536,15 @@ pub mod kms {
             // The fastest refresh at the preferred size, the first listed among
             // equals: Android scrolls at it, and the 13 Ultra's touch reports
             // come at the same 120 Hz.
+            // The fastest refresh at the preferred size, up to the one the
+            // device description caps it at: a mode faster than that asks more
+            // of the memory than a recovery's uncompressed frames feed, and
+            // the panel underruns every frame.
             let mode = *conn
                 .modes()
                 .iter()
                 .filter(|m| m.size() == preferred.size())
+                .filter(|m| cap.is_none_or(|cap| m.vrefresh() <= cap))
                 .rev()
                 .max_by_key(|m| m.vrefresh())
                 .expect("the preferred mode itself has the preferred size");

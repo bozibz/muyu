@@ -6,6 +6,8 @@
 use anyhow::{Context, Result};
 use skyward_systems::{install, Overview, State, Who};
 use skyward_vab::Slot;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::os::fd::RawFd;
 use std::sync::mpsc::{self, Sender};
 
@@ -50,7 +52,7 @@ pub fn next_slot() -> Result<Slot> {
 /// dtbo in the slot that starts next changed since the second system was
 /// installed, and what the boot partitions hold, which are those of the
 /// slot the phone started from where nothing is kept of them.
-fn read(version_prop: &str) -> Result<Overview> {
+fn read(version_prop: &str, foreign_slot: Option<&skyward_config::OtherSlot>) -> Result<Overview> {
     let current = skyward_vab::current_slot()?.context("not an A/B phone")?;
     let props = skyward_info::installed_props(current)?;
     let state = install::state()?;
@@ -59,7 +61,72 @@ fn read(version_prop: &str) -> Result<Overview> {
         None => false,
     };
     let held = install::held(&state, current)?;
-    Ok(install::overview(&state, skyward_systems::installed_name(&props, version_prop), changed, held))
+    let mut overview = install::overview(&state, skyward_systems::installed_name(&props, version_prop), changed, held);
+    // A system Skyward did not install, in the other slot: the bootloader
+    // starts it by the slot alone, so the page lists it as the other system
+    // and switching writes no boot image.
+    if overview.other.is_none()
+        && let Some(cfg) = foreign_slot
+    {
+        let next = next_slot();
+        match foreign(cfg, next.as_ref().ok().copied()) {
+            Ok(Some((other, starts))) => {
+                let _ = skyward_sys::kmsg(&format!("the other slot holds {} at {}, starting {} next", other.name, other.slot.as_deref().unwrap_or("?"), if starts { "it is" } else { "it is not" }));
+                overview.other_starts = starts;
+                overview.other = Some(other);
+            }
+            Ok(None) => {
+                let _ = skyward_sys::kmsg(&format!("the other slot holds no system the configuration names (next slot {:?})", next.as_ref().map(|s| s.letter())));
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the other slot could not be read: {e:#}"));
+            }
+        }
+    }
+    Ok(overview)
+}
+
+/// The system the phone keeps in its other slot, where the configuration
+/// names one and the slot holds it: the partitions it is installed on are
+/// there, and its boot image holds a kernel as small as a UEFI payload's,
+/// which the installed system's is not. Whether it is the one that starts
+/// next goes with it.
+fn foreign(cfg: &skyward_config::OtherSlot, next: Option<Slot>) -> Result<Option<(skyward_systems::Other, bool)>> {
+    let slot = Slot::from_suffix(&format!("_{}", cfg.slot)).with_context(|| format!("{} is not a slot", cfg.slot))?;
+    for name in &cfg.partitions {
+        let at = Path::new("/dev/block/by-name").join(name);
+        if !at.exists() {
+            let _ = skyward_sys::kmsg(&format!("the other slot holds {} but {name} is not there", cfg.name));
+            return Ok(None);
+        }
+    }
+    let boot = PathBuf::from(format!("/dev/block/by-name/boot{}", slot.suffix()));
+    if !boot.exists() {
+        let _ = skyward_sys::kmsg(&format!("{} is not there", boot.display()));
+        return Ok(None);
+    }
+    let mut head = [0u8; 16];
+    let read = std::fs::File::open(&boot).with_context(|| format!("open {}", boot.display()))?.read_exact(&mut head);
+    if read.is_err() || head[..8] != *b"ANDROID!" {
+        let _ = skyward_sys::kmsg(&format!("{} does not start with ANDROID!", boot.display()));
+        return Ok(None);
+    }
+    let kernel = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+    if let Some(max) = cfg.max_kernel
+        && kernel >= max
+    {
+        let _ = skyward_sys::kmsg(&format!("{} holds a {kernel} byte kernel, not a UEFI payload", boot.display()));
+        return Ok(None);
+    }
+    let other = skyward_systems::Other {
+        id: format!("other-slot-{}", cfg.slot),
+        name: cfg.name.clone(),
+        version: cfg.version.clone().unwrap_or_else(|| format!("Slot {}", slot.letter())),
+        size: 0,
+        foreign: true,
+        slot: Some(slot.letter().to_string()),
+    };
+    Ok(Some((other, next == Some(slot))))
 }
 
 /// The system whose boot set is in the boot partitions.
@@ -115,7 +182,7 @@ pub struct Worker {
 impl Worker {
     /// Start the thread; `version_prop` is the build property naming the
     /// installed system's version, as the phone's configuration says.
-    pub fn start(version_prop: String) -> Result<Worker> {
+    pub fn start(version_prop: String, other_slot: Option<skyward_config::OtherSlot>) -> Result<Worker> {
         let (tasks, todo) = mpsc::channel::<Task>();
         let worker = skyward_sys::worker::Worker::start("systems", move |tell| {
             for task in todo {
@@ -132,7 +199,7 @@ impl Worker {
                 if let Some(event) = told {
                     tell.tell(event);
                 }
-                tell.tell(Event::Read(read(&version_prop).map_err(|e| format!("{e:#}"))));
+                tell.tell(Event::Read(read(&version_prop, other_slot.as_ref()).map_err(|e| format!("{e:#}"))));
             }
         })?;
         Ok(Worker { tasks, pending: 0, worker })

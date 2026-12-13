@@ -559,6 +559,16 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         let at = skyward_block::fstab::mount(name)?;
         skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?;
     }
+    if !cfg.partitions.unshadow.is_empty() {
+        let back = unshadow(&cfg.partitions.unshadow)?;
+        skyward_sys::kmsg(&format!("{back} folders the phone's own recovery mounts over are its partitions' own again"))?;
+    }
+    for bind in &cfg.partitions.bound {
+        let (from, to) = (Path::new(&bind.from), Path::new(&bind.to));
+        std::fs::create_dir_all(to).with_context(|| format!("make {}", to.display()))?;
+        skyward_block::mount::bind(from, to).with_context(|| format!("bind {} at {}", from.display(), to.display()))?;
+        skyward_sys::kmsg(&format!("{} is shown at {}", from.display(), to.display()))?;
+    }
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
@@ -738,6 +748,39 @@ fn mount_firmware(partition: &str) -> Result<()> {
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
+}
+
+/// Put back a folder of a partition that the phone's own recovery mounts
+/// another folder over: its init binds the firmware partition's image folder
+/// over the vendor partition's own firmware folder, and the drivers then ask
+/// the kernel for files only that folder holds. The partition is mounted
+/// once more beside it, where the folder it keeps is the one the mount over
+/// it hides, and that one is bound in its place.
+#[cfg(target_os = "android")]
+fn unshadow(paths: &[String]) -> Result<usize> {
+    let aside = Path::new("/tmp/skyward-unshadow");
+    let mut done = 0;
+    for path in paths {
+        let at = Path::new(path);
+        if !skyward_block::mount::is_mount_point(at)? {
+            continue;
+        }
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+            anyhow::bail!("{path} is not a folder under another");
+        };
+        std::fs::create_dir_all(aside).with_context(|| format!("make {}", aside.display()))?;
+        if skyward_block::mount::is_mount_point(aside)? {
+            skyward_block::mount::umount(aside)?;
+        }
+        skyward_block::mount::bind(parent, aside).with_context(|| format!("mount {} again at {}", parent.display(), aside.display()))?;
+        let kept = aside.join(name);
+        let bound = skyward_block::mount::bind(&kept, at).with_context(|| format!("bind {} over {path}", kept.display()));
+        // The second mount of the partition was only the way in.
+        let _ = skyward_block::mount::umount(aside);
+        bound?;
+        done += 1;
+    }
+    Ok(done)
 }
 
 /// What the phone's own secure services read to tell the secure world which
