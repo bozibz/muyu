@@ -22,8 +22,8 @@ uke 的 3200×2136 屏正好命中。这个 fork 补的是这台机器特有的�
 
 ## 刷入
 
-镜像是基于 `OS4.0.4.0.XOZCNXM` 的 recovery 分区做的。系统差太多时，触摸、WLAN 这些依赖厂商
-文件的功能可能失配，建议同版本或相近版本。
+镜像是基于 `OS4.0.4.0.XOZCNXM` 的 recovery 分区做的。厂商固件与触摸、WLAN 配置跨版本基本不变，
+同型号设备一般无需改动。
 
 ```
 fastboot flash recovery_a skyward-uke-20261213.img
@@ -39,7 +39,6 @@ fastboot reboot recovery
 
 - **144Hz 不能开**：线性（未压缩）帧缓冲在 144Hz 需要约 3.9GB/s，面板每帧欠载，只出顶部一条。
   已限制到面板首选的 120Hz。
-- **WLAN 依赖装机分区**：配置读自 `/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini`，系统版本不同要改。
 - **槽位 B 进不了 recovery**：bootloader 在 B 槽只启 UEFI 载荷、不看 recovery 分区。从 Windows
   回来要用 Windows 侧的工具，或 `fastboot set_active a`。
 - 别用「安装第二系统」去装 Windows：那套会写 boot 分区，会和 Mu 双系统布局打架。

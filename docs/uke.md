@@ -63,7 +63,8 @@ A QCA6750 on **icnss2** (not the PCIe `cnss2` path), with its own processor at
    over `/vendor/firmware`, which hides the vendor partition's copy. `[wlan] firmware` places it in
    the loader's first folder, `/etc/firmware`, from `/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini`.
    A partition may not be named here: `vendor` is a logical partition in super, and mounting it by
-   name fails with ENOENT - the file is read from the running recovery's own mount instead.
+   name fails with ENOENT - the file is read from the running recovery's own mount instead. The
+   file has stayed the same across the stock builds this port was checked against.
 4. It only works from a cold boot: reloading `icnss2` after the fact does not bring the firmware
    handshake back, so any change here has to be checked across a reboot.
 
