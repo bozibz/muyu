@@ -31,6 +31,10 @@ reported on the kernel's direct-touch device once it runs.
 - `[[service]]` starts that service after the modules, as the stock recovery does: it must not be
   started before the touch nodes exist (`/sys/class/touch/touch_dev/abnormal_event`), or its THP
   daemon gives up for good (`TpThpInitFail`).
+- The service, its three libraries and its configuration are kept in the image (`/skyward/touch`,
+  put there with `--add`), not read from the vendor partition, so touch works even where that
+  partition's own folder is not there. The touch panel's own firmware goes in the loader's first
+  folder (`system/etc/firmware`), where the driver asks for it by name.
 - The service links `libxml2`, which links the ICU libraries. The recovery ramdisk has none of
   them, and no partition keeps them outside an apex a recovery does not mount. They are put into
   the image's `system/lib64` with `skyward-pack recovery --add`; take them from the phone's own
@@ -62,6 +66,13 @@ A QCA6750 on **icnss2** (not the PCIe `cnss2` path), with its own processor at
    name fails with ENOENT - the file is read from the running recovery's own mount instead.
 4. It only works from a cold boot: reloading `icnss2` after the fact does not bring the firmware
    handshake back, so any change here has to be checked across a reboot.
+
+The factory address the installed system uses is in the persist partition
+(`/mnt/vendor/persist/wlan/wlan_mac.bin`, `wlan0=684DB6A662C1` on this tablet); `[wlan] firmware`
+places it in the loader's folder as well, so the recovery's `wlan0` carries the same address as
+Android's (whose per-network address is randomised). A mount name is not used for it: `persist` is
+already mounted, and naming it here makes the mount fail with EBUSY and takes the whole bring-up
+down with it.
 
 `icnss2_qmi: DMS QMI connection not established` appears on the phone's own system too, twice, and
 the WLAN comes up anyway: this is the Wi-Fi-only tablet without a modem subsystem, and DMS is not

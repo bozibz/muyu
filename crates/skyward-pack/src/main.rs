@@ -163,7 +163,17 @@ fn main() -> Result<()> {
             for extra in &add {
                 let (host, at) = extra.split_once(':').with_context(|| format!("{extra} is not <host path>:<path in the ramdisk>"))?;
                 let data = std::fs::read(host).with_context(|| format!("read {host}"))?;
-                rd.add(at, 0o644, data)?;
+                // A program goes in as one: its host's own executable bit says
+                // whether it is to be run.
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = std::fs::metadata(host).with_context(|| format!("read {host}"))?.permissions().mode() & 0o111 != 0;
+                    if exec { 0o755 } else { 0o644 }
+                };
+                #[cfg(not(unix))]
+                let mode = 0o644;
+                rd.add(at, mode, data)?;
             }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is

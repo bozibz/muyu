@@ -55,11 +55,12 @@ groups = ["root"]
 
 # The touch service: Xiaomi's touch feature HAL, which reads the raw frames
 # from /dev/xiaomi-touch and reports the touches. It starts once the panel's
-# driver has made its nodes, as the stock recovery starts it, and needs the
-# ICU and libxml2 libraries the recovery's own ramdisk lacks.
+# driver has made its nodes, as the stock recovery starts it. It is kept in
+# the image with the libraries it links, so it runs even where the vendor
+# partition's own folder is not there.
 [[service]]
-path = "/odm/bin/hw/vendor.xiaomi.hw.touchfeature-service"
-libraries = ["/system/lib64", "/vendor/lib64", "/odm/lib64"]
+path = "/skyward/touch/vendor.xiaomi.hw.touchfeature-service"
+libraries = ["/skyward/touch/lib64", "/system/lib64", "/vendor/lib64", "/odm/lib64"]
 ready_service = "vendor.xiaomi.hw.touchfeature.ITouchFeature/default"
 user = "root"
 groups = ["root", "system", "input"]
@@ -93,6 +94,9 @@ modules = ["rfkill", "qca_cld3_qca6750"]
 # where the loader looks first instead, from the vendor partition's own copy.
 firmware = [
     { name = "wlan/qca_cld/qca6750/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini" },
+    # The factory address the installed system's own host driver uses, kept
+    # in the persist partition; without it the driver makes one of its own.
+    { name = "wlan/qca_cld/qca6750/wlan_mac.bin", path = "/mnt/vendor/persist/wlan/wlan_mac.bin", optional = true },
 ]
 # icnss2 leaves the WLAN's own processor (WPSS) off until the host says to
 # start it; the installed system's WLAN wakeup does, and nothing else does.
