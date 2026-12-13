@@ -22,9 +22,8 @@ uke 的 3200×2136 屏正好命中。这个 fork 补的是这台机器特有的�
 
 ## 刷入
 
-前置：**已解锁 bootloader**。解锁后设备处于 orange 状态，bootloader 不校验 recovery 的 AVB
-——几年前的老 TWRP 照样能启动，所以不存在"版本回滚被拒"。镜像是基于 `OS4.0.4.0.XOZCNXM` 的
-recovery 分区做的，系统差太多时触摸、WLAN 等依赖厂商文件的部分可能失配，建议同版本或相近版本。
+镜像是基于 `OS4.0.4.0.XOZCNXM` 的 recovery 分区做的。系统差太多时，触摸、WLAN 这些依赖厂商
+文件的功能可能失配，建议同版本或相近版本。
 
 ```
 fastboot flash recovery_a skyward-uke-20261213.img
