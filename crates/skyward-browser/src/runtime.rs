@@ -511,6 +511,11 @@ pub fn installed(dir: &Path, expect: &Expectations) -> bool {
 }
 
 fn count_entries(root: &Path) -> Option<u32> {
+    // The files the jail binds into the runtime are the jail's, not the
+    // package's: it makes them empty before binding, and they stay after it
+    // goes. They are left out, or a runtime that has started once would
+    // never look installed again.
+    const JAILED: [&str; 2] = ["usr/share/fonts/skyward/MiSansVF.ttf", "usr/lib/libskyward_wpe_hook.so"];
     // Directories are made as the files need them and are not members, so the
     // count is of everything but them: 445 for the 1.5.6 runtime.
     let mut count = 0u32;
@@ -521,7 +526,7 @@ fn count_entries(root: &Path) -> Option<u32> {
             let item = item.ok()?;
             if item.file_type().ok()?.is_dir() {
                 stack.push(item.path());
-            } else {
+            } else if !JAILED.iter().any(|jailed| item.path() == root.join(jailed)) {
                 count += 1;
             }
         }

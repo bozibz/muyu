@@ -2465,21 +2465,24 @@ pub fn web(cx: &Ctx) -> Frame {
     // reloading and opening another address never need a gesture first.
     let top = m.dp(44.0);
     let bar_h = m.dp(52.0);
+    // The bar sits in the blank the picture leaves under it, and over the
+    // picture where it leaves none. While the keys are up it moves with
+    // them: a resident strip may not be covered by anything. Away for
+    // fullscreen, the picture takes the space it would have.
+    let keys = if s.web.keyboard { widgets::keyboard_height(t) } else { 0.0 };
+    let bar = s.web.bar;
+    let bar_top = m.h as f32 - keys - bar_h;
+    let foot = if bar { bar_top } else { m.h as f32 - keys };
     // The picture: the engine's page across the whole width, from under
     // the bar, a card that says how the engine stands until it has one.
     let full = w * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32;
-    let room = (m.h as f32 - top).max(m.dp(64.0));
+    let room = (foot - top).max(m.dp(64.0));
     let view = if full <= room {
         Rect::new(0.0, top, w, full)
     } else {
         let dw = room * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32;
         Rect::new((w - dw) / 2.0, top, dw, room)
     };
-    // The bar sits in the blank the picture leaves under it, and over the
-    // picture where it leaves none. While the keys are up it moves with
-    // them: a resident strip may not be covered by anything.
-    let keys = if s.web.keyboard { widgets::keyboard_height(t) } else { 0.0 };
-    let bar_top = m.h as f32 - keys - bar_h;
     // The picture takes every touch the bar, the downloads and the keys do
     // not: the page maps it back to the engine's own points. It is laid
     // first, so what is drawn over it answers before it does.
@@ -2558,7 +2561,9 @@ pub fn web(cx: &Ctx) -> Frame {
         }
     }
     // The bar: a white square of each control on a soft grey ground, the
-    // address between them, at the foot of the space above the keys.
+    // address between them, at the foot of the space above the keys. Away
+    // for fullscreen, a strip at the foot brings it back.
+    if bar {
     let mut bar_hits = Vec::new();
     c.fill_rect(0.0, bar_top, w, bar_h, t.pal.track);
     let side = m.dp(5.0);
@@ -2595,6 +2600,7 @@ pub fn web(cx: &Ctx) -> Frame {
         (widgets::WebMark::Keyboard, Action::WebOpen),
         (widgets::WebMark::Download, Action::WebDownloads),
         (widgets::WebMark::Reload, Action::WebReload),
+        (widgets::WebMark::Fullscreen, Action::WebFullscreen),
     ] {
         rx -= btn;
         c.fill_round_rect(rx, by, btn, btn, radius, t.pal.card);
@@ -2635,6 +2641,11 @@ pub fn web(cx: &Ctx) -> Frame {
     }
     bar_hits.push(Hit { rect: field, action: Action::WebOpen });
     out.extend(bar_hits);
+    } else {
+        // The strip the bar leaves behind: a touch anywhere on it brings the
+        // bar back.
+        out.push(Hit { rect: Rect::new(0.0, m.h as f32 - m.dp(16.0), w, m.dp(16.0)), action: Action::WebBar });
+    }
     if s.web.keyboard {
         let kb_top = m.h as f32 - widgets::keyboard_height(t);
         // The keys carry the only way to put them away while they cover the bar.

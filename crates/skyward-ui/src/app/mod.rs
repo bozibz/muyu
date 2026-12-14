@@ -509,6 +509,8 @@ pub enum Action {
     WebTouch,
     /// Bring the compact bar back over the page after it slid away.
     WebBar,
+    /// Take the bar away for the whole screen, or bring it back.
+    WebFullscreen,
     /// Pick a character the Chinese input offered.
     ImePick(char),
     /// A control whose work is not wired up yet; touching it says so.

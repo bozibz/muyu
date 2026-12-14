@@ -3072,6 +3072,8 @@ pub enum WebMark {
     Download,
     /// The keys, shown and taken away.
     Keyboard,
+    /// The page taking the whole screen, or giving the bar back.
+    Fullscreen,
 }
 
 /// `mark` centred on `(cx, cy)`, half its size `r`, its lines `t` wide.
@@ -3117,6 +3119,16 @@ pub fn web_mark(c: &mut Canvas, mark: WebMark, cx: f32, cy: f32, r: f32, t: f32,
             c.line(cx - r * 0.6, tray, cx + r * 0.6, tray, t, ink);
             c.line(cx - r * 0.6, tray, cx - r * 0.6, tray - r * 0.24, t, ink);
             c.line(cx + r * 0.6, tray, cx + r * 0.6, tray - r * 0.24, t, ink);
+        }
+        WebMark::Fullscreen => {
+            // Four corners turned outward: the page taking the whole screen.
+            let k = r * 0.62;
+            let arm = r * 0.34;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (cx + sx * k, cy + sy * k);
+                c.line(x, y, x - sx * arm, y, t, ink);
+                c.line(x, y, x, y - sy * arm, t, ink);
+            }
         }
         WebMark::Keyboard => {
             c.stroke_round_rect(cx - r * 0.78, cy - r * 0.44, r * 1.56, r * 0.88, r * 0.18, t, ink);

@@ -716,6 +716,10 @@ impl App {
                 }
             }
             Action::WebBar => self.state.web.bar = true,
+            Action::WebFullscreen => {
+                self.state.web.bar = !self.state.web.bar;
+                self.refresh();
+            }
             Action::Unavailable(text) => self.say(text, now),
         }
         Vec::new()
