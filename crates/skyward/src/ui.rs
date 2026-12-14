@@ -1,5 +1,6 @@
 use crate::avb;
 use crate::backup;
+use crate::browser;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
 use crate::haptics::Haptics;
@@ -1341,6 +1342,8 @@ struct Pages<'a> {
     /// why it did not come up goes to the kernel log and on screen.
     fastboot: bool,
     port_at: Instant,
+    /// Fetching the page the browser page asks for.
+    browser: Option<browser::Worker>,
     /// File transfer runs while its switch is on, and offers internal
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
@@ -1646,6 +1649,7 @@ impl<'a> Pages<'a> {
             rested_at: None,
             fastboot,
             port_at,
+            browser: None,
             transfer,
             sideloading: false,
             misc: bcb::misc(),
@@ -1895,6 +1899,7 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
+        self.browser_told(now)?;
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
@@ -2528,6 +2533,16 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// How the fetch of the page the browser asked for has come out.
+    fn browser_told(&mut self, now: u64) -> Result<()> {
+        let told = self.browser.as_ref().map(browser::Worker::events).unwrap_or_default();
+        for result in told {
+            self.app.browser_loaded(result, now);
+            self.browser = None;
+        }
+        Ok(())
+    }
+
     /// What the WLAN told; its page scans again now and then while it
     /// shows, as the stock settings do. A system clock set to the time a
     /// server gave shows in the status bar at once.
@@ -3049,6 +3064,11 @@ impl Pages<'_> {
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
             Effect::Wlan(on) => wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off }),
+            Effect::Browse { url } => {
+                // A new address takes over from one still being read. Dropping
+                // the old worker stops its result from reaching the page.
+                self.browser = Some(browser::Worker::start(url, self.servers.clone())?);
+            }
             Effect::ScanWlan => {
                 self.scanned_at = Instant::now();
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);

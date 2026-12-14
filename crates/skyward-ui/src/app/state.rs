@@ -217,6 +217,18 @@ pub struct State {
     pub modules: Option<Result<Vec<ModuleEntry>, String>>,
     /// Whether the modules are being read right now.
     pub modules_loading: bool,
+    /// The address the browser page shows, and the page at it, as the
+    /// runtime last read them.
+    pub browser: Browser,
+    /// The address the Home button opens, kept between starts.
+    pub browser_home: String,
+    /// The size new pages are drawn at, kept between starts.
+    pub browser_default_zoom: f32,
+    /// Whether the browser's address bar is in focus for typing; toggles the
+    /// on-screen keyboard.
+    pub browser_focus: bool,
+    /// Whether the Home field of the browser settings is being typed in.
+    pub browser_home_focus: bool,
     /// The filesystem page's partitions, as the runtime last read them, or
     /// why it could not; none until it has.
     pub filesystems: Option<Result<Vec<FsRow>, String>>,
@@ -359,6 +371,11 @@ impl Default for State {
             avb: None,
             modules: None,
             modules_loading: false,
+            browser: Browser::default(),
+            browser_home: String::new(),
+            browser_default_zoom: 1.0,
+            browser_focus: false,
+            browser_home_focus: false,
             filesystems: None,
             fs_chosen: 0,
             fs_action: FsAction::Repair,

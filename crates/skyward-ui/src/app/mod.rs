@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 mod act;
 mod avb;
 mod backup;
+mod browser;
 mod brightness;
 mod decrypt;
 mod draw;
@@ -73,6 +74,7 @@ mod wlan;
 
 pub use avb::*;
 pub use backup::*;
+pub use browser::*;
 pub use brightness::*;
 pub use decrypt::*;
 pub use entry::*;
@@ -137,6 +139,11 @@ pub enum Screen {
     Avb,
     /// The Magisk/KernelSU modules the installed system keeps.
     Modules,
+    /// The browser the desktop opens to read the web: its address bar up
+    /// under the status bar, and the text of the page at it.
+    Browser,
+    /// The browser's own settings: its Home address and page size.
+    BrowserSettings,
     Files,
     /// One file, and what can be done with it.
     FileInfo,
@@ -350,6 +357,34 @@ pub enum Action {
     SystemSize(usize),
     /// A key of the on-screen keyboard.
     Type(Cap),
+    /// Tap the address bar to bring the keyboard up for typing.
+    BrowserFocus,
+    /// Go to what the address the bar shows names.
+    BrowserGo,
+    /// Go to the address before this one.
+    BrowserBack,
+    /// Go to the address after this one.
+    BrowserForward,
+    /// Read the address shown again.
+    BrowserRefresh,
+    /// Open the browser's own start page.
+    BrowserHome,
+    /// Draw the page larger.
+    BrowserZoomIn,
+    /// Draw the page smaller.
+    BrowserZoomOut,
+    /// Tap the Home field of the browser settings.
+    BrowserHomeFocus,
+    /// Put the default Home address back.
+    BrowserHomeReset,
+    /// Make the default page size larger.
+    BrowserZoomDefaultIn,
+    /// Make the default page size smaller.
+    BrowserZoomDefaultOut,
+    /// Put the default page size back to 100%.
+    BrowserZoomDefaultReset,
+    /// Follow the link at this place in the links the browser page shows.
+    LinkGo(usize),
     /// A key of the terminal's row above the keyboard.
     TermKey(TermKey),
     /// A part of the editor page: a key of its rows above the keyboard, a
@@ -720,6 +755,9 @@ pub enum Effect {
     /// with comes back with [`App::wlan_joined`].
     JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret, hidden: bool },
     LeaveWlan,
+    /// A page the browser wants to read, as its address names: the runtime
+    /// fetches it and gives it back with [`App::browser_loaded`].
+    Browse { url: String },
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
     CheckUpdate,

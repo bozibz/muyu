@@ -12,6 +12,8 @@ mod avb;
 #[cfg(target_os = "android")]
 mod backup;
 #[cfg(target_os = "android")]
+mod browser;
+#[cfg(target_os = "android")]
 mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
@@ -167,6 +169,13 @@ enum Cmd {
         #[arg(long, default_value = "/dev/dri/card0")]
         card: String,
     },
+    /// Read the page at an address as the browser reads it, say what the
+    /// server answered, and save it for `strip`.
+    #[cfg(target_os = "android")]
+    Page { url: String },
+    /// Say what the browser would show for a page saved by `page`.
+    #[cfg(target_os = "android")]
+    Strip { file: PathBuf },
     /// Set the system clock from the RTC and the offset Android keeps on
     /// persist, as the recovery does when it starts, and print the time in
     /// China, whose zone the clock keeps until the installed system's is
@@ -338,6 +347,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(target_os = "android")]
+        Cmd::Page { url } => browser::diagnose(&url),
+        #[cfg(target_os = "android")]
+        Cmd::Strip { file } => browser::diagnose_strip(&file),
         #[cfg(target_os = "android")]
         Cmd::Clock => {
             let ms = skyward_sys::clock::set_from_rtc()?;

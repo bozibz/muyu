@@ -1,12 +1,12 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupField, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
+    Action, BackupAt, BackupEnd, BackupField, BackupJob, Block, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
-    Menu, Missing, Part, Pick, Place, Region, Rows,
+    Menu, Missing, Part, Pick, Pinned, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, HOME, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
 use crate::canvas::Canvas;
-use crate::color::Rgba;
+use crate::color::{mix, Rgba};
 use crate::editor::{self, EditAct, EditPart, Under};
 use crate::files;
 use crate::fmt::{self, Verb};
@@ -94,6 +94,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Relabel => relabel(cx),
         Screen::Avb => avb(cx),
         Screen::Modules => modules(cx),
+        Screen::Browser => browser(cx),
+        Screen::BrowserSettings => browser_settings(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
         Screen::PartWork => part_work(cx),
@@ -165,6 +167,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
 
 /// The home page's large title.
 pub const HOME_TITLE: &str = "Skyward";
+
+/// The browser's title, for its page and its settings'.
+pub const BROWSER_TITLE: Text = tri("浏览器", "瀏覽器", "Browser");
 
 /// Where the phone can restart to, and what is said under the name of one
 /// that wants it.
@@ -322,13 +327,14 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     out.extend(hits(&tools.rows, &tool_screens.map(Action::Open)));
     y = tools.bottom + t.m.card_gap;
     let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
-    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot];
+    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot, Screen::Browser];
     let system_active = active.and_then(|a| system_screens.iter().position(|&s| s == a));
     let system = widgets::list_active(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
         Row::new(l.pick(texts::page::SETTINGS)).icon(SLATE, Icon::Gear),
         Row::new(l.pick(texts::page::REBOOT)).icon(ORANGE, Icon::Power).trail(Trail::Value(target)),
+        Row::new(l.pick(BROWSER_TITLE)).icon(BLUE, Icon::Gear),
     ], system_active);
     out.extend(hits(&system.rows, &system_screens.map(Action::Open)));
     // However little it holds, the page scrolls far enough to fold its bar
@@ -2444,6 +2450,198 @@ pub fn modules(cx: &Ctx) -> Frame {
     }
     let c = fit(c, t, y);
     Frame::new(t, c, out, title, m.content_top)
+}
+
+/// The browser: the address bar and its buttons, the page at the address as
+/// words and pictures, and the links inside it, with a dock of its own
+/// settings and page size.
+pub fn browser(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let top = m.content_top;
+    let mut out = Vec::new();
+
+    // The navigation strip stays under the status bar as the page scrolls.
+    let strip_h = m.dp(58.0);
+    let mut strip = Canvas::new(m.w, strip_h.ceil() as u32);
+    strip.clear(t.pal.bg);
+    let mut strip_hits = Vec::new();
+    let nav_w = m.dp(40.0);
+    let gap = m.dp(6.0);
+    let nav = [
+        (tri("‹", "‹", "‹"), Action::BrowserBack, s.browser.can_go_back()),
+        (tri("›", "›", "›"), Action::BrowserForward, s.browser.can_go_forward()),
+        (tri("⟳", "⟳", "⟳"), Action::BrowserRefresh, true),
+        (tri("⌂", "⌂", "⌂"), Action::BrowserHome, true),
+    ];
+    let mut x = m.margin;
+    for (label, action, on) in nav {
+        let ink = if on { t.pal.text } else { t.pal.subtitle };
+        strip.fill_round_rect(x, 0.0, nav_w, strip_h, m.dp(12.0), if on { t.pal.card } else { mix(t.pal.card, t.pal.bg, 0.55) });
+        strip.text_center_in(&f.heading, l.pick(label), x + nav_w / 2.0, strip_h / 2.0, m.row_title_px, ink, nav_w);
+        if on {
+            strip_hits.push(Hit { rect: Rect::new(x, 0.0, nav_w, strip_h), action });
+        }
+        x += nav_w + gap;
+    }
+    let go_w = m.dp(56.0);
+    let field_w = m.w as f32 - m.margin - go_w - gap - x;
+    strip.fill_round_rect(x, 0.0, field_w, strip_h, m.dp(12.0), t.pal.card);
+    let shown = if s.browser.address.is_empty() {
+        l.pick(tri("输入网址…", "輸入網址…", "Enter an address…"))
+    } else if s.browser.address == HOME {
+        l.pick(tri("Skyward 主页", "Skyward 主頁", "Skyward home"))
+    } else {
+        &s.browser.address
+    };
+    let ink = if s.browser.address.is_empty() { t.pal.subtitle } else { t.pal.text };
+    strip.text_vc(&f.heading, shown, x + m.inner, strip_h / 2.0, m.row_title_px, ink, Some(field_w - m.inner * 2.0));
+    strip_hits.push(Hit { rect: Rect::new(x, 0.0, field_w, strip_h), action: Action::BrowserFocus });
+    let go_x = x + field_w + gap;
+    strip.fill_round_rect(go_x, 0.0, go_w, strip_h, strip_h / 2.0, t.pal.accent);
+    strip.text_center(&f.heading, l.pick(tri("前往", "前往", "Go")), go_x + go_w / 2.0, strip_h / 2.0, m.row_title_px, Rgba::rgb(255, 255, 255));
+    strip_hits.push(Hit { rect: Rect::new(go_x, 0.0, go_w, strip_h), action: Action::BrowserGo });
+    let pinned = Pinned { canvas: strip, top, hits: strip_hits };
+
+    // A keyboard needs the whole screen, so the page does not scroll then.
+    let typing = s.browser_focus;
+    let mut c = if typing { page(cx) } else { long_page(cx) };
+    let mut y = top + strip_h + m.dp(12.0);
+    let z = s.browser.zoom;
+
+    if s.browser.loading {
+        c.fill_round_rect(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(4.0), m.dp(2.0), t.pal.accent);
+        y += m.dp(14.0);
+    }
+
+    if let Some(result) = &s.browser.page {
+        match result {
+            Ok(read) => {
+                c.text(&f.heading, &read.title, m.margin, y, m.row_title_px * z, t.pal.text, None);
+                y += m.sub_pitch * z;
+                for block in &read.blocks {
+                    match block {
+                        Block::Text(text) => {
+                            y = browser_paragraph(&mut c, t, f, y, text, z);
+                            y += m.dp(6.0);
+                        }
+                        Block::Image(image) => {
+                            c.lay(image, m.margin as i32, y.round() as i32, 1.0);
+                            y += image.h as f32 + m.dp(8.0);
+                        }
+                    }
+                }
+                if !read.links.is_empty() {
+                    y = widgets::section(&mut c, t, f, y, l.pick(tri("页面里的链接", "頁面裡的連結", "Links on the page")));
+                    let rows: Vec<Row> = read.links.iter().map(|(label, _)| Row::new(label).trail(Trail::Arrow)).collect();
+                    let list = widgets::list(&mut c, t, f, y, &rows);
+                    out.extend(list.rows.iter().enumerate().map(|(i, &rect)| Hit { rect, action: Action::LinkGo(i) }));
+                    y = list.bottom;
+                }
+            }
+            Err(why) => {
+                y = widgets::footnote(&mut c, t, f, y, l.pick(tri("无法读取页面", "無法讀取頁面", "Couldn't read the page")));
+                let _ = widgets::footnote(&mut c, t, f, y, why);
+            }
+        }
+    } else if !s.online() {
+        y = widgets::section(&mut c, t, f, y, l.pick(tri("需要联网", "需要連網", "Needs a network")));
+        let note = l.pick(tri("没有连接到网络。可以先加入一个 Wi-Fi 网络再回来。", "沒有連接到網路。可以先加入一個 Wi-Fi 網路再回來。", "Not joined to a network. Join a Wi-Fi network first."));
+        y = widgets::footnote(&mut c, t, f, y, note);
+        let join = widgets::button(&mut c, t, f, y + m.dp(8.0), l.pick(tri("加入网络", "加入網路", "Join a network")));
+        out.push(Hit { rect: join, action: Action::Open(Screen::Wlan) });
+    } else {
+        let note = l.pick(tri("输入一个网址，按「前往」就能读它。", "輸入一個網址，按「前往」就能閱讀它。", "Type an address and press Go."));
+        let _ = widgets::footnote(&mut c, t, f, y, note);
+    }
+
+    if typing {
+        keyboard_hits(&mut c, t, f, s, l.pick(tri("前往", "前往", "Go")), &mut out);
+    }
+
+    let dock_labels = [l.pick(tri("设置", "設定", "Settings")), "−", "＋"];
+    let dock_actions = [Action::Open(Screen::BrowserSettings), Action::BrowserZoomOut, Action::BrowserZoomIn];
+    let dock = if typing {
+        None
+    } else {
+        let buttons: Vec<(&str, DockButton)> = dock_labels.iter().map(|&label| (label, DockButton::Plain)).collect();
+        let (dock_canvas, rects) = widgets::dock_bar(t, f, t.pal.bg, None, &buttons);
+        Some(Dock { canvas: dock_canvas, hits: rects.into_iter().zip(dock_actions).map(|(rect, action)| Hit { rect, action }).collect() })
+    };
+    let bottom = y + m.dp(8.0) + dock.as_ref().map_or(0.0, |d| d.canvas.h as f32);
+    let c = if typing { c } else { fit(c, t, bottom) };
+    Frame { back: false, header: false, pinned: Some(pinned), dock, ..Frame::new(t, c, out, l.pick(BROWSER_TITLE), top) }
+}
+
+/// A paragraph of a page, drawn at the size the browser's zoom asks for.
+fn browser_paragraph(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str, zoom: f32) -> f32 {
+    let m = &t.m;
+    let x = m.title_x + m.dp(0.9);
+    let max_w = m.w as f32 - x - m.title_x;
+    let px = m.sub_px * zoom;
+    let mut at = y;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            at += m.sub_pitch * zoom * 0.6;
+            continue;
+        }
+        for wrapped in widgets::wrap(c, &f.body, line, px, max_w) {
+            c.text(&f.body, &wrapped, x, at, px, t.pal.text, None);
+            at += m.sub_pitch * zoom;
+        }
+    }
+    at
+}
+
+/// The browser's own settings: the address Home opens and the size new
+/// pages are drawn at. Changes are kept with the other settings.
+pub fn browser_settings(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let mut y = m.content_top;
+
+    y = widgets::section(&mut c, t, f, y, l.pick(tri("主页", "主頁", "Homepage")));
+    let field = Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(56.0));
+    c.fill_round_rect(field.x, field.y, field.w, field.h, m.card_radius, t.pal.card);
+    let shown = if s.browser_home.is_empty() { HOME } else { &s.browser_home };
+    let ink = if s.browser_home.is_empty() { t.pal.subtitle } else { t.pal.text };
+    c.text_vc(&f.heading, shown, field.x + m.inner, field.y + field.h / 2.0, m.row_title_px, ink, Some(field.w - m.inner * 2.0));
+    out.push(Hit { rect: field, action: Action::BrowserHomeFocus });
+    y = field.y + field.h + m.dp(10.0);
+    let reset = widgets::button(&mut c, t, f, y, l.pick(tri("恢复默认主页", "還原預設主頁", "Use the built-in start page")));
+    out.push(Hit { rect: reset, action: Action::BrowserHomeReset });
+    y = reset.y + reset.h + m.dp(18.0);
+
+    y = widgets::section(&mut c, t, f, y, l.pick(tri("默认页面大小", "預設頁面大小", "Default page size")));
+    let row_h = m.dp(56.0);
+    let btn_w = m.dp(56.0);
+    let gap = m.dp(10.0);
+    c.fill_round_rect(m.margin, y, btn_w, row_h, m.dp(12.0), t.pal.card);
+    c.text_center(&f.heading, "−", m.margin + btn_w / 2.0, y + row_h / 2.0, m.row_title_px, t.pal.text);
+    out.push(Hit { rect: Rect::new(m.margin, y, btn_w, row_h), action: Action::BrowserZoomDefaultOut });
+    let plus_x = m.margin + btn_w + gap;
+    c.fill_round_rect(plus_x, y, btn_w, row_h, m.dp(12.0), t.pal.card);
+    c.text_center(&f.heading, "+", plus_x + btn_w / 2.0, y + row_h / 2.0, m.row_title_px, t.pal.text);
+    out.push(Hit { rect: Rect::new(plus_x, y, btn_w, row_h), action: Action::BrowserZoomDefaultIn });
+    let pct = format!("{}%", (s.browser_default_zoom * 100.0).round() as u32);
+    c.text_vc(&f.heading, &pct, plus_x + btn_w + gap, y + row_h / 2.0, m.row_title_px, t.pal.text, None);
+    let default = widgets::button(&mut c, t, f, y + row_h + m.dp(10.0), l.pick(tri("恢复 100%", "還原 100%", "Reset to 100%")));
+    out.push(Hit { rect: default, action: Action::BrowserZoomDefaultReset });
+    y = default.y + default.h + m.dp(12.0);
+
+    let _ = widgets::footnote(&mut c, t, f, y, l.pick(tri(
+        "设置会自动保存。主页可以是网址，也可以是 skyward://home。",
+        "設定會自動儲存。首頁可以是網址，也可以是 skyward://home。",
+        "Changes save themselves. Home can be an address or skyward://home.",
+    )));
+
+    if s.browser_home_focus {
+        keyboard_hits(&mut c, t, f, s, l.pick(tri("完成", "完成", "Done")), &mut out);
+    }
+    Frame { ..Frame::new(t, c, out, l.pick(tri("浏览器设置", "瀏覽器設定", "Browser settings")), m.content_top) }
 }
 
 /// Giving the data partition's files the SELinux labels the installed

@@ -8,13 +8,27 @@ pub mod modprobe;
 /// Where a module source's files are in the recovery: the vendor_boot
 /// ramdisk's modules under /lib/modules, the vendor_dlkm and vendor
 /// partitions where they are mounted, and the kernel's own modules in
-/// system_dlkm, which it also keeps in one folder.
+/// system_dlkm, kept under the name of the build of this kernel: the
+/// kernel that ships the partition cannot load one of its own modules
+/// built for another. The flat folder is for partitions that keep one
+/// folder of them.
 pub fn source_dir(source: &str) -> Result<PathBuf> {
+    if source == "system_dlkm" {
+        let keep = Path::new("/system_dlkm/lib/modules");
+        if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let at = keep.join(release.trim());
+            if at.is_dir() {
+                return Ok(at);
+            }
+        }
+        // No record of this kernel's name, or no folder of it: the flat
+        // folder, which is what a recovery that kept it in one folder uses.
+        return Ok(PathBuf::from("/system_dlkm/flatten/lib/modules"));
+    }
     Ok(PathBuf::from(match source {
         "vendor_boot" => "/lib/modules",
         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
         "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
         _ => bail!("unknown module source {source:?}"),
     }))
 }

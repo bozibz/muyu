@@ -313,6 +313,69 @@ impl App {
                     return vec![Effect::StopRelabel];
                 }
             }
+            Action::BrowserFocus => {
+                self.state.browser_focus = !self.state.browser_focus;
+                self.dirty = true;
+                if self.state.vibrate {
+                    return vec![Effect::Haptic];
+                }
+                return Vec::new();
+            }
+            Action::BrowserGo => {
+                self.state.browser_focus = false;
+                return self.browser_go_action(now);
+            }
+            Action::BrowserBack => {
+                self.state.browser_focus = false;
+                return self.browser_back(now);
+            }
+            Action::BrowserForward => {
+                self.state.browser_focus = false;
+                return self.browser_forward(now);
+            }
+            Action::BrowserRefresh => {
+                self.state.browser_focus = false;
+                return self.browser_refresh(now);
+            }
+            Action::BrowserHome => {
+                self.state.browser_focus = false;
+                return self.browser_home(now);
+            }
+            Action::BrowserZoomIn => {
+                self.browser_zoom(0.15);
+                return Vec::new();
+            }
+            Action::BrowserZoomOut => {
+                self.browser_zoom(-0.15);
+                return Vec::new();
+            }
+            Action::BrowserHomeFocus => {
+                self.state.browser_home_focus = !self.state.browser_home_focus;
+                self.dirty = true;
+                return Vec::new();
+            }
+            Action::BrowserHomeReset => {
+                self.state.browser_home.clear();
+                self.state.browser_home_focus = false;
+                self.dirty = true;
+                return Vec::new();
+            }
+            Action::BrowserZoomDefaultIn => {
+                self.browser_default_zoom(0.15);
+                return Vec::new();
+            }
+            Action::BrowserZoomDefaultOut => {
+                self.browser_default_zoom(-0.15);
+                return Vec::new();
+            }
+            Action::BrowserZoomDefaultReset => {
+                let zoom = 1.0;
+                self.state.browser_default_zoom = zoom;
+                self.state.browser.zoom = zoom;
+                self.dirty = true;
+                return Vec::new();
+            }
+            Action::LinkGo(idx) => return self.link_follow(idx, now),
             Action::ModuleRefresh => {
                 return vec![Effect::ReadModules];
             }
@@ -727,6 +790,13 @@ impl App {
                     self.state.code.pop();
                 }
             }
+        } else if let Some(field) = self.typing_text() {
+            match ch {
+                Some(ch) => field.push(ch),
+                None => {
+                    field.pop();
+                }
+            }
         } else {
             let field = self.typing().expect("the keyboard types into a field");
             match ch {
@@ -737,6 +807,16 @@ impl App {
             }
         }
         self.edits += 1;
+    }
+
+    /// The field of the pages that hold plain text rather than a [`Line`]:
+    /// the browser's address and Home.
+    fn typing_text(&mut self) -> Option<&mut String> {
+        match self.screen() {
+            Screen::Browser => Some(&mut self.state.browser.address),
+            Screen::BrowserSettings => Some(&mut self.state.browser_home),
+            _ => None,
+        }
     }
 
     /// A key of the on-screen keyboard. A capital lasts one letter; return
@@ -771,6 +851,8 @@ impl App {
                     let code = std::mem::take(&mut self.state.code);
                     return self.unlock(code);
                 }
+                // The browser loads what the bar shows.
+                Screen::Browser => return self.browser_go_action(now),
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {
