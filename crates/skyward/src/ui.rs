@@ -326,6 +326,19 @@ fn usb_link() -> Result<UsbLink> {
     })
 }
 
+/// Put the port back to what it rests at when it holds nothing, which it
+/// should only while neither adb nor file transfer is on: a switch cut off
+/// part way leaves the computer's adb gone until something asks for it
+/// again, and nothing else would.
+fn keep_port() -> Result<()> {
+    let rest = skyward_sys::usb::resting();
+    if rest != "none" && skyward_sys::prop("sys.usb.state").as_deref() == Some("none") {
+        skyward_sys::kmsg(&format!("the USB port held nothing, and is put back to {rest}"))?;
+        skyward_sys::usb::switch(rest, USB_TIMEOUT)?;
+    }
+    Ok(())
+}
+
 /// What a request from misc shows on the pages that answer it.
 fn asked(request: &bcb::Request) -> Asked {
     Asked {
@@ -1401,6 +1414,9 @@ struct Pages<'a> {
     plugged: Option<Plugged>,
     seen: Option<String>,
     drive_at: Instant,
+    /// When the USB port was last checked for having been left holding
+    /// nothing.
+    usb_at: Instant,
 }
 
 impl<'a> Pages<'a> {
@@ -1664,6 +1680,7 @@ impl<'a> Pages<'a> {
             plugged: None,
             seen: None,
             drive_at: Instant::now(),
+            usb_at: Instant::now(),
         })
     }
 
@@ -1857,6 +1874,14 @@ impl<'a> Pages<'a> {
         if self.drive_at.elapsed().as_secs() >= 1 {
             drive_told = look_for_drive(&mut self.plugged, &mut self.seen)?;
             self.drive_at = Instant::now();
+        }
+        // A port left holding nothing while adb or file transfer is wanted
+        // is put back once a second: a switch cut off part way, by a program
+        // that went away or a debug command that asked for "none", must not
+        // take the computer's adb away for good.
+        if self.usb_at.elapsed().as_secs() >= 1 {
+            self.usb_at = Instant::now();
+            keep_port()?;
         }
         self.installer_told(now)?;
         self.eraser_told(now)?;
@@ -2466,13 +2491,21 @@ impl Pages<'_> {
                 }
                 systems::Event::Switched(to) => {
                     skyward_sys::kmsg(&format!("the {to:?} system starts next"))?;
-                    // A switch the system asked for is done with.
+                    // A switch the system asked for is done with: the phone
+                    // restarts into what was asked for.
                     if self.switch_asked {
                         self.done_with_request()?;
+                        self.switch_asked = false;
+                        self.switched = true;
+                        power(Target::System)?;
+                    } else {
+                        // The switch is written. The restart into it is the
+                        // user's to make, on the page that offers it, the
+                        // system chosen already: a switch of the slot alone
+                        // (the foreign system in the other slot) leaves the
+                        // phone in the recovery until they restart.
+                        self.app.restart_page();
                     }
-                    self.switch_asked = false;
-                    self.switched = true;
-                    power(Target::System)?;
                 }
                 systems::Event::Failed(why) => {
                     skyward_sys::kmsg(&format!("work on the systems failed: {why}"))?;
@@ -2919,6 +2952,9 @@ impl Pages<'_> {
                 // again once the slot has changed.
                 if switched {
                     self.systems()?.send(systems::Task::Read);
+                    // The slot picked starts next: restart into it now
+                    // rather than leave the phone sitting in the recovery.
+                    power(Target::System)?;
                 }
             }
             Effect::ReadSystems => self.systems()?.send(systems::Task::Read),

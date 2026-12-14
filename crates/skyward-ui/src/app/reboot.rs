@@ -55,6 +55,13 @@ pub struct Fastboot {
 }
 
 impl App {
+    /// Put the page that restarts the phone up, the system chosen: what a
+    /// switch of the slot leaves behind, its restart the user's to make.
+    pub fn restart_page(&mut self) {
+        self.state.reboot = TARGETS.iter().position(|t| *t == Target::System).unwrap_or(0);
+        self.open(Screen::Reboot);
+    }
+
     /// The runtime read whether fastbootd runs and how far a computer has
     /// the port: keep it and show it if it changed.
     pub fn set_fastboot(&mut self, running: bool, link: UsbLink) {

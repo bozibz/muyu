@@ -46,6 +46,15 @@ pub fn set_mtp(on: bool) {
 /// Ask init for `config` and wait until it is in place. Going to "none"
 /// also waits for adbd to be gone, so its function is free.
 pub fn set(config: &str, timeout: Duration) -> Result<()> {
+    // A port that already offers `config` is left as it is: taking it down
+    // and up again is a re-enumeration the computer sees as the phone
+    // disconnecting, and adb with it.
+    if config != "none" && prop("sys.usb.state").as_deref() == Some(config) {
+        return Ok(());
+    }
+    // Each setting is a re-enumeration the computer sees as a disconnect,
+    // so each is kept in the log beside the disconnects it explains.
+    let _ = crate::kmsg(&format!("the USB port goes to {config}"));
     set_prop("sys.usb.config", config)?;
     wait_prop("sys.usb.state", config, timeout)?;
     if config == "none" {
@@ -64,8 +73,13 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
 /// holds nothing already is not asked for "none" again: init would run its
 /// rule for "none" once more, after `config` is asked for, and the rule's
 /// last line writes whatever is asked for then as the port's state, before
-/// the port is set up.
+/// the port is set up. A port that offers `config` already is not touched
+/// at all, which keeps the computer's adb connection.
 pub fn switch(config: &str, timeout: Duration) -> Result<()> {
+    if config != "none" && prop("sys.usb.state").as_deref() == Some(config) {
+        return Ok(());
+    }
+    let before = prop("sys.usb.state");
     let holds_nothing = [prop("sys.usb.config"), prop("sys.usb.state")].iter().all(|held| held.as_deref() == Some("none"));
     if !holds_nothing {
         set("none", timeout)?;
@@ -73,7 +87,17 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     if config == "none" {
         return Ok(());
     }
-    set(config, timeout)
+    match set(config, timeout) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // The port is put back as it was where it can be: one left
+            // holding nothing takes the computer's adb with it.
+            if let Some(before) = before.filter(|before| before != "none") {
+                let _ = set(&before, timeout);
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

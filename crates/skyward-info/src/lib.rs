@@ -117,7 +117,9 @@ pub struct Cpu {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Storage {
-    /// Size of the userdata partition in bytes.
+    /// Size of the whole disk the userdata partition is on, in bytes: the
+    /// storage the device is sold by, of which another system in the other
+    /// slot may hold a part.
     pub total: u64,
     /// Free bytes on /data, counted like `File.getFreeSpace()`, while /data
     /// is mounted.
@@ -539,7 +541,15 @@ fn storage() -> Result<Storage> {
     let link = Path::new(skyward_block::BY_NAME).join("userdata");
     let dev = fs::canonicalize(&link).with_context(|| format!("resolve {}", link.display()))?;
     let name = dev.file_name().ok_or_else(|| anyhow!("{} has no device name", dev.display()))?;
-    let sectors: u64 = parse(&read(Path::new(SYS_BLOCK).join(name).join("size"))?, "block size")?;
+    // The whole disk the data partition is a slice of, not the slice alone:
+    // the page shows the storage the device is sold by, and another system
+    // in the other slot may hold part of it that Android has not.
+    let node = fs::canonicalize(Path::new(SYS_BLOCK).join(name)).with_context(|| format!("resolve {} in {SYS_BLOCK}", dev.display()))?;
+    let disk = match node.parent() {
+        Some(up) if node.join("partition").exists() => up,
+        _ => node.as_path(),
+    };
+    let sectors: u64 = parse(&read(disk.join("size"))?, "block size")?;
     let data = Path::new("/data");
     let free = if is_mountpoint(data)? { Some(skyward_block::mount::space(data).context("read the room in /data")?.free) } else { None };
     Ok(Storage { total: sectors * 512, free })

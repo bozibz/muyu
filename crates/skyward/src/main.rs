@@ -227,14 +227,17 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    // init starts the recovery service by path with no arguments.
+    // init starts the recovery service by path with no arguments. Given
+    // arguments, the binary is asked for one of its commands instead: a
+    // second recovery started over a running one takes the USB port down
+    // with it, and the computer's adb with it.
     let started_as = std::env::args_os().next().unwrap_or_default();
     let name = Path::new(&started_as).file_name().unwrap_or_default();
-    if name == "recovery" {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if name == "recovery" && args.is_empty() {
         return recovery();
     }
     // Install scripts run the commands linked to this binary by their names.
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(code) = skyward_install::commands::run(name, &args) {
         std::process::exit(code);
     }
@@ -448,6 +451,12 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
+            // The recovery service, already up, holds the panel and the
+            // USB port: a second UI would fight it for both, and has taken
+            // the port down to nothing before.
+            if skyward_sys::prop("init.svc.recovery").as_deref() == Some("running") {
+                anyhow::bail!("the recovery service is running; its own pages hold the screen");
+            }
             let start = if unlock { skyward_ui::app::Screen::Decrypt } else { skyward_ui::app::Screen::Home };
             // The programs the recovery service started for the phone's
             // keys are read from the partitions again, as it read them;

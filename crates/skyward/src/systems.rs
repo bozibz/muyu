@@ -3,7 +3,7 @@
 //! a switch between them, and the second system removed, one task after
 //! another, each ending with the systems read again.
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use skyward_systems::{install, Overview, State, Who};
 use skyward_vab::Slot;
 use std::io::Read;
@@ -148,12 +148,45 @@ fn resume() -> Result<Option<Who>> {
 
 /// Have `to` start next, once a switch cut off before is finished; a
 /// system that starts already is left as it is.
-fn switch(to: Who) -> Result<()> {
+///
+/// A system in the other slot that Skyward did not install has no boot set
+/// of Skyward's to write, and must not have one written over it: the slot
+/// is switched by the boot control's own choice alone, which writes misc
+/// and no boot image. The Mu UEFI payload in slot B would not survive the
+/// installed system's boot set being written into it.
+fn switch(to: Who, foreign_slot: Option<&skyward_config::OtherSlot>) -> Result<Who> {
+    let state = install::state()?;
+    if state.system.is_none()
+        && let Some(cfg) = foreign_slot
+    {
+        let slot = match to {
+            Who::Other => {
+                let slot = Slot::from_suffix(&format!("_{}", cfg.slot)).with_context(|| format!("{} is not a slot", cfg.slot))?;
+                ensure!(foreign(cfg, Some(slot))?.is_some(), "{} is not installed in slot {}", cfg.name, slot.letter());
+                slot
+            }
+            Who::Installed => skyward_vab::current_slot()?.context("not an A/B phone")?,
+        };
+        set_active(slot)?;
+        return Ok(to);
+    }
     install::resume()?;
     if starting(&install::state()?) == to {
-        return Ok(());
+        return Ok(to);
     }
-    install::switch_to(next_slot()?, to)
+    install::switch_to(next_slot()?, to)?;
+    Ok(to)
+}
+
+/// Have the bootloader start `slot` next, writing the boot control alone.
+fn set_active(slot: Slot) -> Result<()> {
+    let update = skyward_vab::snapshot_state()?;
+    ensure!(update == skyward_vab::SnapshotState::None, "an update is in flight ({update:?}), and it set the slot it needs");
+    let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+    let control = skyward_vab::boot::BootControl::open(&binder, &hardware)?;
+    control.set_active(slot)?;
+    skyward_sys::kmsg(&format!("slot {} starts next", slot.letter()))?;
+    Ok(())
 }
 
 /// What a switch tells: the system it went to, or why it did not go.
@@ -192,8 +225,8 @@ impl Worker {
                         Ok(resumed) => resumed.map(Event::Resumed),
                         Err(e) => Some(Event::NotResumed(format!("{e:#}"))),
                     },
-                    Task::Switch(to) => Some(switched(switch(to).map(|()| to))),
-                    Task::SwitchNamed(name) => Some(switched(named(&name).and_then(|to| switch(to).map(|()| to)))),
+                    Task::Switch(to) => Some(switched(switch(to, other_slot.as_ref()))),
+                    Task::SwitchNamed(name) => Some(switched(named(&name).and_then(|to| switch(to, other_slot.as_ref())))),
                     Task::Remove => install::remove().err().map(|e| Event::Failed(format!("{e:#}"))),
                 };
                 if let Some(event) = told {

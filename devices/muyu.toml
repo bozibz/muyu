@@ -1,0 +1,174 @@
+[device]
+codename = "muyu"
+brand = "Xiaomi"
+model = "Xiaomi Pad 7 Pro"
+ab = true
+soc = { hans = "第三代骁龙8s移动平台", hant = "Snapdragon® 8s Gen 3 行動平台", en = "Snapdragon® 8s Gen 3 Mobile Platform" }
+os_version_prop = "ro.mi.os.version.incremental"
+
+# The recovery's own logd loads libsysutils and libcap, which the stock
+# recovery leaves out, so it ends as soon as init starts it, init starts it
+# again every five seconds, and nothing the phone's own programs log is
+# kept. The installed system carries both, built from the same sources.
+[logd]
+libraries = ["/mnt/system/system/lib64/libsysutils.so", "/mnt/system/system/lib64/libcap.so"]
+
+[display]
+# The panel is 3200 x 2136 and is presented as it is: the tablet is held
+# landscape, and the touch driver reports the same 3200 x 2136.
+width = 3200
+height = 2136
+density = 440
+diagonal = 12.1
+corner_radius = 120
+# The display processor cannot light this panel again once it has been
+# turned off: it comes back with its LLCC slices out of step and shows
+# rubbish. A recovery on this tablet keeps the scanout running behind a dark
+# backlight instead of turning the display off.
+keep_scanout_on_blank = true
+# The panel comes up at 120 Hz, and the switch to its fastest refresh,
+# 144 Hz, leaves the display processor underrunning and the picture wrong.
+# The panel is driven at no more than 120 Hz.
+max_refresh = 120
+
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+# Novatek NT36532 behind Xiaomi's touch layer. Its firmware is read from
+# /odm/firmware, which the recovery's ueventd searches; /odm is mounted
+# before the modules load.
+load = ["nt36532_touch"]
+
+# The touchscreen's controller reads the frames of the fingers itself, but
+# it stops reporting them after a while and goes to sleep. The phone's own
+# touch program reads the frames, works out where the touches are, and
+# tells the driver, which keeps the controller awake; a recovery runs that
+# program too, so the frames are read and the controller is told to report
+# them.
+[touch]
+writes = [{ path = "/sys/class/touch/touch_dev/enable_touch_raw", value = "1" }]
+# The controller's axes run the other way round than the panel's: it
+# reports its long axis as Y, the panel's as X. The positions are turned
+# a quarter turn anticlockwise to match the screen.
+rotation = 270
+
+# The touch processing: it reads the frames the controller reads, works out
+# where the touches are, and tells the driver, which reports them to the
+# system. Without it the controller reports nothing after a while.
+[[service]]
+path = "/odm/bin/touch_report_debug"
+libraries = ["/odm/lib64", "/vendor/lib64", "/vendor/lib64/hw", "/system/lib64"]
+user = "root"
+groups = ["root", "system", "input"]
+# The firmware of the WLAN chip, and the apps the secure world loads for the
+# key service, are on the modem partition, which the phone mounts at
+# /vendor/firmware_mnt and its own recovery leaves unmounted.
+[firmware]
+partition = "modem"
+
+# The persist partition, which the phone mounts at /mnt/vendor/persist and
+# its own recovery leaves unmounted. The secure world keeps its own files
+# there through qseecomd's listeners, and the WLAN's MAC address is there.
+[partitions]
+mounted = ["persist"]
+
+# The bundles of libraries the phone's own programs were built against: the
+# runtime's, which holds the loader's own libraries, and the locale's, which
+# holds the one the XML parser of the installed system needs.
+[apexes]
+mounted = ["com.android.runtime", "com.android.i18n"]
+
+# The libraries the phone's own key service needs and the recovery does not
+# carry: the vendor interface's own, and the loader's. They are copied out
+# of the phone's own partitions into the recovery's own folder, which the
+# service is then given. The interface's libraries are of its own version,
+# and the loader's are of the installed system's, which are the two the
+# service was built against.
+[[library]]
+path = "/mnt/system/system/lib64/libvndksupport.so"
+[[library]]
+path = "/apex/com.android.runtime/lib64/bionic/libdl_android.so"
+
+# The secure world reaches back into Android through the listeners this
+# daemon registers; without them the key service cannot use any key.
+[[service]]
+path = "/vendor/bin/qseecomd"
+libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw"]
+ready_property = "vendor.sys.listeners.registered"
+user = "root"
+groups = ["root", "drmrpc"]
+
+# The key service, the credential service and the boot control are started
+# by the recovery from the phone's own partitions, in the order the phone's
+# init starts them, as it does on every other device Skyward runs on: no
+# entry for them is given here.
+
+# WLAN: the WCN7850 on PCIe, driven by qca_cld3_kiwi_v2 over the cnss2
+# platform driver. The vendor's cfg80211 asks for rfkill, one of the
+# kernel's own modules in system_dlkm, which the system loads before the
+# vendor's and a recovery leaves out. Once fs_ready is written, cnss2
+# powers the chip up and loads its firmware from the modem partition, and
+# wlan0 appears. The real settings file is in the vendor partition, and the
+# MAC address is a link to persist; both are given to the firmware loader
+# again under the names the driver asks for. wpa_supplicant runs on the
+# recovery's own libraries and the vendor interface's bundle. Whether a
+# network joined reaches the internet is asked of the page the stock
+# system's NetworkStack overlay names.
+[wlan]
+# rfkill is a GKI module of the kernel; the recovery must load it from the
+# folder of this kernel's own modules (it loads before the vendor ones).
+modules = ["rfkill", "qca_cld3_kiwi_v2"]
+writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
+firmware = [
+    { name = "wlan/qca_cld/kiwi_v2/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/kiwi_v2/WCNSS_qcom_cfg.ini" },
+    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", path = "/mnt/vendor/persist/wlan/wlan_mac.bin" },
+]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/vendor/lib64", "/system/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# Windows 11 on this tablet is installed beside Android: slot B holds the
+# Mu-Silicium UEFI payload as its kernel, and the system itself lives on the
+# esp and win partitions. Nothing of Skyward's is kept in that slot, so the
+# dual boot page only lists it and switches which slot the bootloader starts.
+[other_slot]
+name = "Windows 11"
+slot = "b"
+partitions = ["esp", "win"]
+# A UEFI payload is a few megabytes; the installed system's kernel is not.
+max_kernel = 16777216
+
+# The update server the stock updater of the Chinese system asks.
+[update]
+server = "https://update.miui.com/updates/miotaV3.php"
+
+# The partitions a backup of the baseband and EFS takes: the baseband's
+# settings, with the IMEI, and the sensors' calibration. And what of the
+# data partition a backup leaves out because the secure world keeps it in
+# step with itself.
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/mitee",
+    "vendor/goodix",
+    "vendor/fingerprint",
+    "vendor/fpdata",
+    "vendor/misc/mi_fp",
+]
+
+# Where the phone's own programs keep logs in the data partition.
+[wipe]
+logs = [
+    "/data/miuilog",
+    "/data/vendor/diag",
+    "/data/vendor/bsplog",
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ramdump_ssr",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+    "/data/vendor/wlan_logs",
+]
