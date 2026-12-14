@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use skyward_net::http::{self, Servers};
 use skyward_ui::app::{Block, Page};
+use skyward_ui::canvas::Canvas;
 use std::io::Read;
 use std::path::Path;
 
@@ -17,8 +18,12 @@ const LIMIT: usize = 256;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// How many links the page holds, in order, before more are dropped.
 const MAX_LINKS: usize = 100;
-/// How many pictures of a page are named, before the rest are dropped.
+/// How many pictures of a page are shown, before the rest are not fetched.
 const MAX_IMAGES: usize = 12;
+/// The widest a picture is shown, in pixels.
+const IMAGE_MAX_W: u32 = 800;
+/// The tallest a picture is shown, in pixels, to keep it on the page.
+const IMAGE_MAX_H: u32 = 900;
 /// Max characters per text block; longer pages truncated at this.
 const TEXT_MAX: usize = 200_000;
 
@@ -108,7 +113,7 @@ pub fn diagnose(url: &str) -> Result<()> {
         std::net::Ipv4Addr::new(8, 8, 8, 8),
         std::net::Ipv4Addr::new(1, 1, 1, 1),
     ];
-    let agent = http::agent(servers);
+    let agent = http::agent(servers.clone());
     let mut response = agent
         .get(url)
         .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; muyu) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
@@ -122,8 +127,21 @@ pub fn diagnose(url: &str) -> Result<()> {
     response.body_mut().with_config().limit(4 * 1024 * 1024).reader().read_to_end(&mut buf)?;
     println!("bytes {}", buf.len());
     println!("head {:?}", String::from_utf8_lossy(&buf[..buf.len().min(1600)]));
-    std::fs::write("/data/local/tmp/skyward-page.html", &buf)?;
-    println!("saved /data/local/tmp/skyward-page.html");
+    // /data is not mounted in the recovery, so the page is kept where the
+    // recovery's own files are.
+    match std::fs::write("/tmp/skyward-page.html", &buf) {
+        Ok(()) => println!("saved /tmp/skyward-page.html"),
+        Err(e) => println!("not saved: {e:#}"),
+    }
+    // And what the browser makes of it, pictures decoded and all.
+    let page = fill_in_images(strip(&buf, url)?, url, &servers);
+    for block in &page.blocks {
+        match block {
+            Block::Text(text) => println!("TEXT {:?}", &text[..text.len().min(120)]),
+            Block::Image(image) => println!("IMAGE {}x{}", image.w, image.h),
+        }
+    }
+    println!("links {}", page.links.len());
     Ok(())
 }
 
@@ -446,20 +464,58 @@ fn strip(html: &[u8], base: &str) -> Result<RawPage> {
     Ok(page)
 }
 
-/// Take what the parser made of the page: its pictures named by their alt
-/// text, or their address where they give none, as this recovery's canvas
-/// draws no pictures.
-fn fill_in_images(raw: RawPage, _base: &str, _servers: &Servers) -> Page {
-    let blocks: Vec<Block> = raw
-        .blocks
-        .into_iter()
-        .map(|block| match block {
-            RawBlock::Text(text) => Block::Text(text),
-            RawBlock::Image(url, alt) => Block::Text(match alt.is_empty() {
-                true => format!("（图片：{url}）"),
-                false => format!("（图片：{alt}）"),
-            }),
-        })
-        .collect();
+/// Take what the parser made of the page and fetch the pictures it names,
+/// now deciding whether they are too big or corrupt to show.
+fn fill_in_images(raw: RawPage, _base: &str, servers: &Servers) -> Page {
+    use std::io::Read;
+
+    let agent = http::agent(servers.clone());
+    // Choose ahead so we only make the HTTP requests where we intend to use
+    // what came back.
+    let mut blocks: Vec<Block> = Vec::with_capacity(raw.blocks.len());
+    for block in raw.blocks {
+        match block {
+            RawBlock::Text(text) => blocks.push(Block::Text(text)),
+            RawBlock::Image(url, alt) => {
+                let _ = alt; // An alt text is a page the browser cannot show anyway.
+                let fetch = || -> Result<Canvas> {
+                    let response = agent.get(&url).call().with_context(|| format!("the picture at {url}"))?;
+                    let status = response.status().as_u16();
+                    if status != 200 {
+                        anyhow::bail!("the picture at {url} answered {status}");
+                    }
+                    let bytes = response.into_body().into_reader();
+                    let mut buf = Vec::with_capacity(64 * 1024);
+                    bytes.take(6 * 1024 * 1024).read_to_end(&mut buf)?;
+                    let canvas = Canvas::from_reader(&buf)?;
+                    fit_image(canvas)
+                };
+                match fetch() {
+                    Ok(canvas) => blocks.push(Block::Image(canvas)),
+                    Err(e) => {
+                        let said = format!("（图片无法显示：{e:#}）");
+                        blocks.push(Block::Text(said));
+                    }
+                }
+            }
+        }
+    }
     Page { title: raw.title, blocks, links: raw.links }
+}
+
+/// Shrink a decoded picture to what the screen can hold, keeping its
+/// proportions, never bigger than [`IMAGE_MAX_W`] by [`IMAGE_MAX_H`].
+fn fit_image(img: Canvas) -> Result<Canvas> {
+    let (w, h) = (img.w, img.h);
+    if img.w == 0 || img.h == 0 {
+        anyhow::bail!("the picture is empty");
+    }
+    let scale = ((IMAGE_MAX_W as f32) / w as f32).min((IMAGE_MAX_H as f32) / h as f32).min(1.0);
+    let (nw, nh) = ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32);
+    if (nw, nh) == (w, h) {
+        return Ok(img);
+    }
+    let mut out = Canvas::new(nw, nh);
+    out.blit_scaled(&img, nw as f32, nh as f32);
+    Ok(out)
 }

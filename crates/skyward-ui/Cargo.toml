@@ -23,8 +23,10 @@ icu_locale_core = { version = "2.4.0", features = ["alloc"] }
 icu_plurals = "2.4.0"
 # The recovery carries no time zone files, so the rules come built in.
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-bundle-always"] }
-# Screenshots are saved as PNG.
+# Screenshots are saved as PNG, and the browser's pictures come as PNG or
+# JPEG.
 png = "0.17.16"
+image = { workspace = true }
 # The settings are kept between starts as a JSON file.
 serde = { workspace = true }
 serde_json = "1.0.154"

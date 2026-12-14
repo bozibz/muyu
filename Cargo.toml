@@ -40,6 +40,8 @@ unused_dependencies = "deny"
 libc = "0.2.175"
 anyhow = "1.0.100"
 hex = "0.4.3"
+# The browser's pictures come as whatever the page serves, JPEG or PNG.
+image = { version = "0.25.8", default-features = false, features = ["jpeg", "png"] }
 serde ={ version = "1.0.228", features = ["derive"] }
 toml = "0.9.8"
 
