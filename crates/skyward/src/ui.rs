@@ -2640,8 +2640,11 @@ impl Pages<'_> {
             && self.web_shown.elapsed() >= std::time::Duration::from_millis(16)
         {
             let (w, h) = host.frame_size();
+            // The last line in the log before a crash says how far this went.
+            let _ = skyward_sys::kmsg(&format!("web: frame {sequence} at {w}x{h}"));
             if (w, h) == (FRAME_WIDTH, FRAME_HEIGHT) {
                 self.app.web_frame_copied(sequence, host.frame(sequence));
+                let _ = skyward_sys::kmsg("web: frame copied");
                 self.web_shown = Instant::now();
             }
             self.web_frame_pending = None;

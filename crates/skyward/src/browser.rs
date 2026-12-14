@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 use skyward_browser::runtime::{self, Expectations};
 use skyward_browser::{Browser, Config};
@@ -35,7 +36,8 @@ pub const RUNTIME_URL: &str =
 /// bytes, so the digest this build checks is unaffected. A phone behind a
 /// network that resets plain `github.com` connections — which is what the
 /// first fetch tried — gets through on one of these.
-const RUNTIME_MIRRORS: [&str; 3] = [
+const RUNTIME_MIRRORS: [&str; 4] = [
+    "https://ghfast.top/",
     "https://gh-proxy.com/",
     "https://ghproxy.net/",
     "https://gh-proxy.org/",
@@ -197,6 +199,170 @@ fn fetch_from(
     stop: &AtomicBool,
     told: &mut dyn FnMut(Step),
 ) -> Result<()> {
+    let started = std::time::Instant::now();
+    match ranged(url, package, servers.clone(), stop, told) {
+        Ok(()) => {}
+        Err(e) if e.downcast_ref::<NoRanges>().is_some() => {
+            // The place sends the whole package whatever range is asked for:
+            // one stream it is, the parts given up.
+            let _ = fs::remove_file(package);
+            for k in 0..RUNTIME_STREAMS {
+                let _ = fs::remove_file(part(package, k));
+            }
+            single(url, package, servers, stop, told)?;
+        }
+        Err(e) => return Err(e),
+    }
+    // How fast it came, so one mirror can be told from another.
+    let took = started.elapsed().as_secs_f32().max(0.1);
+    note(&format!("the runtime came from {url} at {:.0} KB/s", RUNTIME_BYTES as f32 / 1024.0 / took));
+    if !whole(package) {
+        let len = fs::metadata(package).map_or(0, |meta| meta.len());
+        bail!(
+            "the browser runtime downloaded from {url} is {len} bytes, not the {RUNTIME_BYTES} this build expects"
+        );
+    }
+    Ok(())
+}
+
+/// How many connections the runtime is fetched over at once: one stream over
+/// a WLAN's round trip fills only part of the link, and each more one adds its
+/// own share.
+const RUNTIME_STREAMS: u64 = 4;
+
+/// A place that answered a range request with the whole package, so the
+/// package cannot be fetched in parts from it.
+#[derive(Debug)]
+struct NoRanges;
+
+impl std::fmt::Display for NoRanges {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("the place does not send ranges")
+    }
+}
+
+impl std::error::Error for NoRanges {}
+
+/// A part's file, beside the package.
+fn part(package: &Path, k: u64) -> PathBuf {
+    package.with_extension(format!("part{k}"))
+}
+
+/// Fetch the package over [`RUNTIME_STREAMS`] connections at once, each a
+/// range of it into a part file of its own, then put the parts together.
+/// A part already there is taken as it is, so a fetch cut off goes on from
+/// where it stopped.
+fn ranged(url: &str, package: &Path, servers: Servers, stop: &AtomicBool, told: &mut dyn FnMut(Step)) -> Result<()> {
+    let len = RUNTIME_BYTES;
+    let streams = RUNTIME_STREAMS.min(len.max(1));
+    let chunk = len.div_ceil(streams);
+    let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let give_up = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    let mut failure: Option<Result<(), NoRanges>> = None;
+    for k in 0..streams {
+        let start = k * chunk;
+        let end = ((k + 1) * chunk).min(len).saturating_sub(1);
+        if start > end {
+            continue;
+        }
+        let path = part(package, k);
+        let have = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let want = end - start + 1;
+        if have >= want {
+            done.fetch_add(want, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        let agent = skyward_net::http::agent(servers.clone());
+        let (url, done, give_up) = (url.to_string(), done.clone(), give_up.clone());
+        let handle = std::thread::Builder::new().name(format!("runtime-part{k}")).spawn(move || {
+            stream(&agent, &url, &path, start + have, end, &done, &give_up)
+        })?;
+        workers.push(handle);
+    }
+    while workers.iter().any(|worker| !worker.is_finished()) {
+        told(Step::Fetching { done: done.load(std::sync::atomic::Ordering::Relaxed), total: Some(len) });
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            give_up.store(true, std::sync::atomic::Ordering::Relaxed);
+            bail!("the browser was closed before its runtime arrived");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if e.downcast_ref::<NoRanges>().is_some() {
+                    failure = Some(Err(NoRanges));
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(_) => anyhow::bail!("a part of the runtime download stopped in a panic"),
+        }
+    }
+    if let Some(no_ranges) = failure {
+        return no_ranges.map_err(anyhow::Error::from);
+    }
+    // The parts, in order, are the package.
+    let mut out = fs::File::create(package).with_context(|| format!("create {}", package.display()))?;
+    for k in 0..streams {
+        let path = part(package, k);
+        if !path.exists() {
+            continue;
+        }
+        let mut from = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        std::io::copy(&mut from, &mut out).with_context(|| format!("put {} together", path.display()))?;
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    out.sync_all().with_context(|| format!("flush {}", package.display()))?;
+    told(Step::Fetching { done: done.load(std::sync::atomic::Ordering::Relaxed), total: Some(len) });
+    Ok(())
+}
+
+/// One range of the package, from `first` to `last` inclusive, into `path`
+/// from its end on.
+fn stream(
+    agent: &ureq::Agent,
+    url: &str,
+    path: &Path,
+    first: u64,
+    last: u64,
+    done: &std::sync::atomic::AtomicU64,
+    give_up: &AtomicBool,
+) -> Result<()> {
+    use std::io::Read;
+    let mut response = agent
+        .get(url)
+        .header("Range", &format!("bytes={first}-{last}"))
+        .call()
+        .with_context(|| format!("ask {url} for bytes {first}-{last}"))?;
+    if response.status().as_u16() != 206 {
+        return Err(anyhow::Error::from(NoRanges));
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let mut body = response.body_mut().with_config().limit(last - first + 1).reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if give_up.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let n = body.read(&mut buf).context("read a part of the runtime")?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut file, &buf[..n]).context("write a part of the runtime")?;
+        done.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Fetch the package from one URL as one stream, the way every download goes.
+fn single(url: &str, package: &Path, servers: Servers, stop: &AtomicBool, told: &mut dyn FnMut(Step)) -> Result<()> {
     let agent = skyward_net::http::agent(servers);
     // The runtime download is not a page's download: it cannot be paused,
     // only given up on, and the page leaving the browser stops it.
@@ -214,14 +380,7 @@ fn fetch_from(
         stop,
         &mut progress,
     )
-    .with_context(|| format!("downloading the browser runtime from {url}"))?;
-    if !whole(package) {
-        let len = fs::metadata(package).map_or(0, |meta| meta.len());
-        bail!(
-            "the browser runtime downloaded from {url} is {len} bytes, not the {RUNTIME_BYTES} this build expects"
-        );
-    }
-    Ok(())
+    .with_context(|| format!("downloading the browser runtime from {url}"))
 }
 
 /// The engine, running from the runtime in a base folder.

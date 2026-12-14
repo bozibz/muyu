@@ -1589,7 +1589,9 @@ impl App {
 
     /// Whether the UI is currently presenting the split view.
     pub(super) fn split_active(&self) -> bool {
-        self.split.is_some() && self.stack[0].0 == Screen::Home
+        // The browser takes the whole screen: a page and its picture want
+        // every pixel, and the sidebar has nothing to say over it.
+        self.split.is_some() && self.stack[0].0 == Screen::Home && self.screen() != Screen::Web
     }
 
     /// Width of the active detail page canvas (`detail_w` in split view, `self.w` otherwise).

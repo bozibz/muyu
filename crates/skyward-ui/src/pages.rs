@@ -2473,38 +2473,22 @@ pub fn web(cx: &Ctx) -> Frame {
     let bar = s.web.bar;
     let bar_top = m.h as f32 - keys - bar_h;
     let foot = if bar { bar_top } else { m.h as f32 - keys };
-    // The picture covers the room between the status bar and the bar: the
-    // engine's page enlarged with its proportions kept, what runs past an
-    // edge cut off. A card says how the engine stands until it has a frame.
+    // The picture keeps the engine's proportions inside the room between
+    // the status bar and the bar, centred: the whole page shows, with the
+    // blank around it where the screen is another shape.
     let area = Rect::new(0.0, top, w, (foot - top).max(m.dp(64.0)));
-    let scale = (area.w / FRAME_WIDTH as f32).max(area.h / FRAME_HEIGHT as f32);
+    let scale = (area.w / FRAME_WIDTH as f32).min(area.h / FRAME_HEIGHT as f32);
     let (dw, dh) = (FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
-    let x0 = area.x + (area.w - dw) / 2.0;
-    let y0 = area.y + (area.h - dh) / 2.0;
-    // The frame's first row that shows, the picture covering the room.
-    let src_y = ((area.y - y0) / scale).max(0.0);
-    let view = WebView { rect: area, src_y, scale };
+    let rect = Rect::new(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh);
+    let src_y = 0.0;
+    let view = WebView { rect, src_y, scale };
     // The picture takes every touch the bar, the downloads and the keys do
     // not: the page maps it back to the engine's own points. It is laid
     // first, so what is drawn over it answers before it does.
     out.push(Hit { rect: view.rect, action: Action::WebTouch });
     match cx.web {
         Some(frame) if frame.pixels.len() == (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize => {
-            // The rows the picture shows, blitted over its room.
-            let stride = FRAME_WIDTH as usize * 4;
-            let first = src_y.floor() as u32;
-            let rows = (((area.h / scale).ceil() as u32) + 1).min(FRAME_HEIGHT - first);
-            let start = first as usize * stride;
-            let end = (first + rows) as usize * stride;
-            c.blit_argb_scaled(
-                &frame.pixels[start..end],
-                FRAME_WIDTH,
-                rows,
-                x0.round() as i32,
-                area.y.round() as i32,
-                dw.round() as i32,
-                area.h.round() as i32,
-            );
+            c.blit_argb_scaled(&frame.pixels, FRAME_WIDTH, FRAME_HEIGHT, rect.x.round() as i32, rect.y.round() as i32, dw.round() as i32, dh.round() as i32);
         }
         _ => {
             let area = view.rect;
