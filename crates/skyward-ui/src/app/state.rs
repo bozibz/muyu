@@ -211,6 +211,12 @@ pub struct State {
     /// Giving the data partition's files their SELinux labels under way, or
     /// how it last ended.
     pub relabel: Option<RelabelJob>,
+    /// Removing AVB's checks, as its page shows it once done.
+    pub avb: Option<AvbOutcome>,
+    /// The Magisk/KernelSU modules the runtime last read, or why not.
+    pub modules: Option<Result<Vec<ModuleEntry>, String>>,
+    /// Whether the modules are being read right now.
+    pub modules_loading: bool,
     /// The filesystem page's partitions, as the runtime last read them, or
     /// why it could not; none until it has.
     pub filesystems: Option<Result<Vec<FsRow>, String>>,
@@ -350,6 +356,9 @@ impl Default for State {
             clash: None,
             job: None,
             relabel: None,
+            avb: None,
+            modules: None,
+            modules_loading: false,
             filesystems: None,
             fs_chosen: 0,
             fs_action: FsAction::Repair,

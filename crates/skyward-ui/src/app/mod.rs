@@ -13,7 +13,7 @@ use crate::focus::{self, Group, Spot, Stop};
 use crate::font::Fonts;
 use crate::geom::Rect;
 use crate::glow::{self, GlowClock};
-use crate::lang::{same, Lang, Text};
+use crate::lang::{same, tri, Lang, Text};
 use crate::line::Line;
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx};
@@ -38,6 +38,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 mod act;
+mod avb;
 mod backup;
 mod brightness;
 mod decrypt;
@@ -50,6 +51,7 @@ mod input;
 mod install;
 mod keys;
 mod manager;
+mod modules;
 mod mount;
 mod nav;
 mod power;
@@ -69,6 +71,7 @@ mod update;
 mod wipe;
 mod wlan;
 
+pub use avb::*;
 pub use backup::*;
 pub use brightness::*;
 pub use decrypt::*;
@@ -77,6 +80,7 @@ pub use filesystem::*;
 pub use frame::*;
 pub use install::*;
 pub use manager::*;
+pub use modules::*;
 pub use mount::*;
 pub use prefs::*;
 pub use reboot::*;
@@ -129,6 +133,10 @@ pub enum Screen {
     BackupJob,
     /// Tools for the experienced: files, a terminal, the logs.
     Advanced,
+    /// Removing AVB's checks, over the vbmeta partitions of both slots.
+    Avb,
+    /// The Magisk/KernelSU modules the installed system keeps.
+    Modules,
     Files,
     /// One file, and what can be done with it.
     FileInfo,
@@ -226,6 +234,8 @@ pub enum Confirm {
     /// Restart to emergency download, which the reboot page asks for apart
     /// from every other place it restarts to.
     Edl,
+    /// Turn AVB's checks off over the vbmeta partitions of both slots.
+    Avb,
     Wipe,
     Flash,
     Backup,
@@ -408,6 +418,13 @@ pub enum Action {
     Resolve(ClashChoice),
     /// Stop giving the data partition's files their labels.
     StopRelabel,
+    /// Read the modules folder again, for the modules page.
+    ModuleRefresh,
+    /// Turn the module at this place in the list on or off.
+    ModuleToggle(usize),
+    /// Mark the module at this place in the list for removal at the next
+    /// boot.
+    ModuleUninstall(usize),
     /// Open the page of the filesystem page's partition at this place.
     OpenFilesystem(usize),
     /// Choose what to do to the partition that page shows.
@@ -644,6 +661,17 @@ pub enum Effect {
     Relabel,
     /// Stop giving the data partition's files their labels.
     StopRelabel,
+    /// Turn AVB's checks off over the vbmeta partitions of both slots,
+    /// telling how it went with [`App::avb_ended`].
+    Avb,
+    /// Read the modules the installed system keeps, telling them with
+    /// [`App::set_modules`].
+    ReadModules,
+    /// Write or take away the `disable` flag of the module at `path`: the
+    /// flag is written when `disable` says so.
+    ModuleToggle { path: String, disable: bool },
+    /// Mark the module at `path` for removal at the next boot.
+    ModuleUninstall { path: String },
     /// Read the partitions for the filesystem page, which has just opened,
     /// telling them with [`App::set_filesystems`].
     ReadFilesystems,

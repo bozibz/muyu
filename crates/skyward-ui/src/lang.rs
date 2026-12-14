@@ -15,6 +15,15 @@ pub const fn same(name: &'static str) -> Text {
     [name; Lang::COUNT]
 }
 
+/// A text the extension's own pages write in the two kinds of Chinese
+/// characters and in English alone: every other language reads the English.
+pub const fn tri(hans: &'static str, hant: &'static str, en: &'static str) -> Text {
+    let mut each = [en; Lang::COUNT];
+    each[Lang::Hans as usize] = hans;
+    each[Lang::Hant as usize] = hant;
+    each
+}
+
 thread_local! {
     /// How each language's numbers choose among the forms a text takes.
     static PLURALS: Vec<PluralRules> = Lang::ALL
@@ -87,6 +96,21 @@ impl Lang {
         }
         Ok(Lang::ALL.into_iter().find(|l| l.locale().id.language.as_str() == language).unwrap_or(Lang::En))
     }
+}
+
+/// A text written in each language, made as [`format!`] makes it of the
+/// values it names:
+/// `tr!(l, "挂载 {base} 失败", "掛載 {base} 失敗", "Couldn't mount {base}")`.
+/// A language the extension's own pages do not write reads the English.
+#[macro_export]
+macro_rules! tr {
+    ($l:expr, $hans:literal, $hant:literal, $en:literal $(,)?) => {
+        match $l {
+            $crate::lang::Lang::Hans => format!($hans),
+            $crate::lang::Lang::Hant => format!($hant),
+            _ => format!($en),
+        }
+    };
 }
 
 #[cfg(test)]

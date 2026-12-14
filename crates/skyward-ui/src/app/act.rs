@@ -313,6 +313,15 @@ impl App {
                     return vec![Effect::StopRelabel];
                 }
             }
+            Action::ModuleRefresh => {
+                return vec![Effect::ReadModules];
+            }
+            Action::ModuleToggle(i) => {
+                return self.module_toggle(i, now);
+            }
+            Action::ModuleUninstall(i) => {
+                return self.module_uninstall(i, now);
+            }
             Action::OpenFilesystem(k) => {
                 self.state.fs_chosen = k;
                 self.state.fs_action = FsAction::Repair;
@@ -865,6 +874,7 @@ impl App {
                     fx.push(Effect::Reboot(target));
                 }
             }
+            Confirm::Avb => fx.push(Effect::Avb),
             Confirm::Wipe => {
                 let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
                 match chosen.is_empty() {

@@ -147,6 +147,9 @@ impl App {
         let l = self.state.lang;
         match screen {
             Screen::Mount => self.state.mount_failure = None,
+            // The AVB page's outcome is put down as it is left: the next
+            // visit asks anew.
+            Screen::Avb => self.state.avb = None,
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
             // So is a system; the page stays while the boot partitions are
@@ -360,6 +363,9 @@ impl App {
         match s {
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            // The modules are read each time their page opens: what the
+            // installed system keeps changes while it runs.
+            Screen::Modules => vec![Effect::ReadModules],
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],

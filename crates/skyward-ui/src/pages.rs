@@ -12,11 +12,12 @@ use crate::files;
 use crate::fmt::{self, Verb};
 use crate::font::Fonts;
 use crate::geom::Rect;
-use crate::lang::{same, Lang, Text};
+use crate::lang::{same, tri, Lang, Text};
 use crate::search;
 use crate::term::{self, Term};
 use crate::texts;
 use crate::theme::Theme;
+use crate::tr;
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, DockButton, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
@@ -91,6 +92,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Unsaved => unsaved(cx),
         Screen::Terminal => terminal(cx),
         Screen::Relabel => relabel(cx),
+        Screen::Avb => avb(cx),
+        Screen::Modules => modules(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
         Screen::PartWork => part_work(cx),
@@ -132,6 +135,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         },
         Confirm::Reboot => (confirm::REBOOT, false),
         Confirm::Edl => (confirm::ENTER_EDL, true),
+        Confirm::Avb => (tri("滑动以去除 AVB 校验", "滑動以去除 AVB 校驗", "Slide to disable AVB verification"), true),
         Confirm::Wipe => (confirm::WIPE, true),
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
@@ -555,6 +559,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     if let Some(r) = &i.android {
         facts.push(Fact { title: l.pick(texts::specs::ANDROID_VERSION), value: r.clone(), link: false });
     }
+    facts.push(Fact { title: "构建者", value: "脖子bz".into(), link: false });
     let summary = widgets::facts(c, t, f, m.dp(490.7), &facts, &tone);
     out.push(Hit { rect: summary.rows[link], action: Action::Open(Screen::Specs) });
 
@@ -622,6 +627,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     if let Some(r) = &i.android {
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::ANDROID_VERSION), fmt::android(l, r, i.security_patch.as_ref()))]);
     }
+    y = widgets::info_card(&mut c, t, f, y + gap, &[("构建者", "脖子bz".to_string())]);
     let mut versions = vec![(l.pick(texts::specs::RECOVERY_VERSION), format!("Skyward {VERSION}"))];
     if let Some(kernel) = &i.kernel {
         versions.push((l.pick(texts::specs::KERNEL_VERSION), kernel.clone()));
@@ -2314,6 +2320,8 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
+        Row::new(l.pick(AVB)).icon(RED, Icon::Shield),
+        Row::new(l.pick(tri("模块管理", "模組管理", "Modules"))).icon(PURPLE, Icon::Gear),
     ]);
     let out = hits(&tools.rows, &[
         Action::Open(Screen::Files),
@@ -2322,8 +2330,120 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Action::Open(Screen::Filesystems),
         Action::Open(Screen::Logs),
         Action::Open(Screen::Update),
+        Action::Open(Screen::Avb),
+        Action::Open(Screen::Modules),
     ]);
     Frame::new(t, c, out, l.pick(texts::page::ADVANCED), top)
+}
+
+/// `AVB`'s title, for the Advanced page and the page itself.
+const AVB: Text = tri("去除 AVB 校验 2.0", "去除 AVB 校驗 2.0", "Disable AVB 2.0");
+
+/// Turning AVB's checks off over the vbmeta partitions of both slots: what
+/// it does, and a swipe to start it; then what became of each partition,
+/// and how it ended.
+pub fn avb(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(AVB);
+    let Some(outcome) = &s.avb else {
+        let what = l.pick(tri("把两侧槽位的 vbmeta、vbmeta_system（以及 vbmeta_vendor、vbmeta_dlkm，如有）头中的 AVB flags 设为 3，同时去掉 verity 与 verification 两个校验。需已解锁 Bootloader，重启后生效。", "把兩側槽位的 vbmeta、vbmeta_system（以及 vbmeta_vendor、vbmeta_dlkm，如有）頭中的 AVB flags 設為 3，同時去掉 verity 與 verification 兩個校驗。需已解鎖 Bootloader，重新啟動後生效。", "Sets the AVB flags in the header of each slot's vbmeta, vbmeta_system (and vbmeta_vendor and vbmeta_dlkm, where they are) to 3, taking away both verity and verification. Needs an unlocked bootloader; takes effect after a reboot."));
+        let mut y = widgets::paragraph(&mut c, t, f, top, what);
+        let note = l.pick(tri("启动校验挡住刷入的系统时用它：去掉校验后，刷入的镜像能直接启动。", "啟動校驗擋住刷入的系統時用它：去掉校驗後，刷入的映像能直接啟動。", "For when AVB holds back a system that was flashed another way: take the checks away and it starts."));
+        y = widgets::footnote(&mut c, t, f, y, note);
+        let (label, danger) = confirm_label(Confirm::Avb, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Avb) });
+        return Frame::new(t, c, out, title, top);
+    };
+    let (heading, detail) = {
+        let n = outcome.lines.len();
+        match outcome.ok {
+            true => (
+                l.pick(tri("AVB 校验已去除", "AVB 校驗已去除", "AVB verification disabled")).to_string(),
+                tr!(l, "共处理 {n} 项分区。", "共處理 {n} 項分割區。", "{n} partitions were handled."),
+            ),
+            false => (
+                l.pick(tri("AVB 校验未能全部去除", "AVB 校驗未能全部去除", "AVB verification could not be disabled")).to_string(),
+                tr!(l, "共处理 {n} 项，其中有未能去除的。", "共處理 {n} 項，其中有未能去除的。", "{n} were handled, and some could not be disabled."),
+            ),
+        }
+    };
+    let y = widgets::progress_card(&mut c, t, f, top, &heading, &detail, None);
+    let mut rows = None;
+    if !outcome.lines.is_empty() {
+        let below = widgets::section(&mut c, t, f, y, l.pick(tri("输出", "輸出", "Output")));
+        rows = Some(Rows { edges: widgets::output_edges(&c, t, f, below, &outcome.lines), action: None });
+    }
+    let note = match outcome.ok {
+        true => l.pick(tri("重启后生效。", "重新啟動後生效。", "Takes effect after a reboot.")),
+        false => l.pick(tri("有分区未能去除，滑动重试也无妨。", "有分區未能去除，向前重新滑也無妨。", "Some could not be disabled; sliding again is harmless.")),
+    };
+    let y = widgets::footnote(&mut c, t, f, y, note);
+    let finish = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::common::DONE)).trail(Trail::None)]);
+    out.extend(hits(&finish.rows, &[Action::Back]));
+    Frame { rows, back: true, ..Frame::new(t, fit(c, t, finish.bottom), out, title, top) }
+}
+
+/// The Magisk/KernelSU modules the installed system keeps, as the Advanced
+/// page shows them. Changes take effect at the next boot.
+pub fn modules(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let mut y = m.content_top;
+    let title = l.pick(tri("模块管理", "模組管理", "Modules"));
+
+    if !matches!(s.data, Data::Open) {
+        y = widgets::section(&mut c, t, f, y, l.pick(tri("需要先打开 data", "需要先開啟 data", "Open data first")));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(tri(
+            "模块保存在 data 分区。先解锁并打开它，才能读取和管理模块。",
+            "模組保存在 data 分割區。先解鎖並開啟它，才能讀取和管理模組。",
+            "Modules live on the data partition. Unlock and open it first.",
+        )));
+        let open = widgets::button(&mut c, t, f, y + m.dp(8.0), l.pick(tri("打开 data", "開啟 data", "Open data")));
+        out.push(Hit { rect: open, action: Action::Open(Screen::Decrypt) });
+        let c = fit(c, t, open.y + open.h);
+        return Frame::new(t, c, out, title, m.content_top);
+    }
+
+    let refresh = widgets::button(&mut c, t, f, y, l.pick(tri("刷新列表", "重新整理", "Refresh")));
+    out.push(Hit { rect: refresh, action: Action::ModuleRefresh });
+    y = refresh.y + refresh.h + m.dp(14.0);
+
+    if s.modules_loading {
+        let _ = widgets::footnote(&mut c, t, f, y, l.pick(tri("正在读取模块…", "正在讀取模組…", "Reading modules…")));
+    } else if let Some(result) = &s.modules {
+        match result {
+            Ok(found) if found.is_empty() => {
+                let _ = widgets::footnote(&mut c, t, f, y, l.pick(tri("没有找到模块。", "找不到模組。", "No modules found.")));
+            }
+            Ok(found) => {
+                let labels: Vec<String> = found.iter().map(|module| format!("{} · {}", module.name, module.version)).collect();
+                let details: Vec<String> = found.iter().map(|module| module.description.clone()).collect();
+                let mut rows = Vec::new();
+                let mut actions = Vec::new();
+                for (i, module) in found.iter().enumerate() {
+                    rows.push(Row::new(&labels[i]).subtitle(&details[i]).trail(Trail::Switch(module.enabled && !module.removal_pending)));
+                    actions.push(Action::ModuleToggle(i));
+                    rows.push(Row::new(l.pick(tri("卸载", "解除安裝", "Uninstall"))).trail(Trail::Arrow));
+                    actions.push(Action::ModuleUninstall(i));
+                }
+                let list = widgets::list(&mut c, t, f, y, &rows);
+                out.extend(list.rows.iter().zip(actions).map(|(&rect, action)| Hit { rect, action }));
+                y = list.bottom;
+            }
+            Err(why) => {
+                let _ = widgets::footnote(&mut c, t, f, y, l.pick(tri("无法读取模块", "無法讀取模組", "Couldn't read modules")));
+                let _ = widgets::footnote(&mut c, t, f, y, why);
+            }
+        }
+    }
+    let c = fit(c, t, y);
+    Frame::new(t, c, out, title, m.content_top)
 }
 
 /// Giving the data partition's files the SELinux labels the installed

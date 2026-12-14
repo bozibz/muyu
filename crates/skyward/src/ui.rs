@@ -1,3 +1,4 @@
+use crate::avb;
 use crate::backup;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
@@ -5,6 +6,7 @@ use crate::haptics::Haptics;
 use crate::relabel;
 use crate::input::{monotonic_ms, Event, Inputs};
 use crate::merge;
+use crate::modules;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
@@ -2998,6 +3000,22 @@ impl Pages<'_> {
             }
             Effect::StopJob => self.worker.as_ref().context("there is no work on files to stop")?.stop(),
             Effect::Relabel => self.relabel(now)?,
+            // The flags go over the vbmeta partitions; how it went is the
+            // AVB page's to say.
+            Effect::Avb => {
+                let (lines, ok) = avb::disable(self.app.state.lang);
+                self.app.avb_ended(lines, ok, now);
+            }
+            Effect::ReadModules => {
+                let found = modules::list().map_err(|e| format!("{e:#}"));
+                self.app.set_modules(found, now);
+            }
+            Effect::ModuleToggle { path, disable } => {
+                modules::set_disabled(&path, disable).with_context(|| format!("change the module at {path}"))?;
+            }
+            Effect::ModuleUninstall { path } => {
+                modules::mark_removed(&path).with_context(|| format!("mark the module at {path} for removal"))?;
+            }
             Effect::StopRelabel => self.relabeler.as_ref().context("there is no relabeling to stop")?.stop(),
             // Partitions that cannot be read are the page's to say.
             Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems().map_err(|e| format!("{e:#}"))),
