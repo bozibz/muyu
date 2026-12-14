@@ -819,8 +819,8 @@ enum Drag {
     /// counts until it lifts.
     Waking,
     /// A finger on the browser's picture, at the logical `x`, `y` of the
-    /// engine's 360 by 700 page it was last sent.
-    Web { x: f32, y: f32, id: u8 },
+    /// engine's 360 by 700 page it was last sent, from where it came down.
+    Web { x: f32, y: f32, id: u8, from: (f32, f32) },
 }
 
 /// A finger on a key of the on-screen keyboard or of the row above it.

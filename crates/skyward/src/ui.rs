@@ -3235,9 +3235,20 @@ impl Pages<'_> {
             // started when it is not running, and an engine already running
             // keeps the page it has.
             Effect::WebStart { url: _ } => {
-                if self.browser.is_none() && !self.web_pending {
+                // The runtime lives in the data partition, where it stays
+                // between starts: the browser is opened once it is open, and
+                // downloaded only the first time.
+                if !self.app.state.data.storage_open() {
+                    let why = self
+                        .app
+                        .state
+                        .lang
+                        .pick(tri("浏览器运行时保存在 data 分区：先在「解密」中打开它", "瀏覽器執行環境保存在 data 分割區：先在「解密」中開啟它", "The browser runtime is kept on the data partition: open it in Decrypt first"))
+                        .to_string();
+                    self.app.web_failed(why);
+                } else if self.browser.is_none() && !self.web_pending {
                     self.web_pending = true;
-                    self.web_worker = Some(WebWorker::start(self.app.state.data.storage_open(), self.servers.clone()));
+                    self.web_worker = Some(WebWorker::start(true, self.servers.clone()));
                     self.app.web_preparing();
                 }
             }

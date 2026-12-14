@@ -62,7 +62,7 @@ pub struct Frame {
     pub menu: Option<Menu>,
     /// The browser's picture on the page, in page coordinates: touches on
     /// it are the engine's, not the page's.
-    pub web_view: Option<Rect>,
+    pub web_view: Option<WebView>,
 }
 
 /// A list open over the page from a round button of the bar: a card and

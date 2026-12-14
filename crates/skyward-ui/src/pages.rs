@@ -3,7 +3,7 @@ use crate::app::{
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
     Menu, Missing, Part, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Web, WebFocus,
-    WebFrame, WebStanding, Wipe,
+    WebFrame, WebStanding, WebView, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, FRAME_HEIGHT, FRAME_WIDTH, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS,
     TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
@@ -2473,39 +2473,53 @@ pub fn web(cx: &Ctx) -> Frame {
     let bar = s.web.bar;
     let bar_top = m.h as f32 - keys - bar_h;
     let foot = if bar { bar_top } else { m.h as f32 - keys };
-    // The picture: the engine's page across the whole width, from under
-    // the bar, a card that says how the engine stands until it has one.
-    let full = w * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32;
-    let room = (foot - top).max(m.dp(64.0));
-    let view = if full <= room {
-        Rect::new(0.0, top, w, full)
-    } else {
-        let dw = room * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32;
-        Rect::new((w - dw) / 2.0, top, dw, room)
-    };
+    // The picture covers the room between the status bar and the bar: the
+    // engine's page enlarged with its proportions kept, what runs past an
+    // edge cut off. A card says how the engine stands until it has a frame.
+    let area = Rect::new(0.0, top, w, (foot - top).max(m.dp(64.0)));
+    let scale = (area.w / FRAME_WIDTH as f32).max(area.h / FRAME_HEIGHT as f32);
+    let (dw, dh) = (FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
+    let x0 = area.x + (area.w - dw) / 2.0;
+    let y0 = area.y + (area.h - dh) / 2.0;
+    // The frame's first row that shows, the picture covering the room.
+    let src_y = ((area.y - y0) / scale).max(0.0);
+    let view = WebView { rect: area, src_y, scale };
     // The picture takes every touch the bar, the downloads and the keys do
     // not: the page maps it back to the engine's own points. It is laid
     // first, so what is drawn over it answers before it does.
-    out.push(Hit { rect: view, action: Action::WebTouch });
+    out.push(Hit { rect: view.rect, action: Action::WebTouch });
     match cx.web {
         Some(frame) if frame.pixels.len() == (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize => {
+            // The rows the picture shows, blitted over its room.
+            let stride = FRAME_WIDTH as usize * 4;
+            let first = src_y.floor() as u32;
+            let rows = (((area.h / scale).ceil() as u32) + 1).min(FRAME_HEIGHT - first);
+            let start = first as usize * stride;
+            let end = (first + rows) as usize * stride;
             c.blit_argb_scaled(
-                &frame.pixels,
+                &frame.pixels[start..end],
                 FRAME_WIDTH,
-                FRAME_HEIGHT,
-                view.x as i32,
-                view.y as i32,
-                view.w as i32,
-                view.h as i32,
+                rows,
+                x0.round() as i32,
+                area.y.round() as i32,
+                dw.round() as i32,
+                area.h.round() as i32,
             );
         }
         _ => {
-            c.fill_round_rect(view.x, view.y, view.w, view.h, m.card_radius, t.pal.card);
+            let area = view.rect;
+            c.fill_round_rect(area.x, area.y, area.w, area.h, m.card_radius, t.pal.card);
             let (title, detail) = web_standing(&s.web, l);
-            let cy = view.y + view.h / 2.0 - m.dp(6.0);
-            c.text_center(&f.heading, title, view.x + view.w / 2.0, cy, m.dp(17.0), t.pal.text);
+            let cy = area.y + area.h / 2.0 - m.dp(6.0);
+            c.text_center(&f.heading, title, area.x + area.w / 2.0, cy, m.dp(17.0), t.pal.text);
             if !detail.is_empty() {
                 widgets::footnote(&mut c, t, f, cy + m.dp(12.0), &detail);
+            }
+            // The runtime is kept on the data partition: until it is open,
+            // the way to it is offered here.
+            if !s.data.storage_open() {
+                let open = widgets::button(&mut c, t, f, cy + m.dp(36.0), l.among("打开 data", "開啟 data", "Open data"));
+                out.push(Hit { rect: open, action: Action::Open(Screen::Decrypt) });
             }
         }
     }
@@ -2513,11 +2527,11 @@ pub fn web(cx: &Ctx) -> Frame {
     if let WebStanding::Running { progress } = s.web.stage
         && progress < 100
     {
-        widgets::progress_bar(&mut c, t, view.x, view.y, view.w, progress as f32 / 100.0);
+        widgets::progress_bar(&mut c, t, view.rect.x, view.rect.y, view.rect.w, progress as f32 / 100.0);
     }
     // A page the engine turned away says so under the picture.
     if let Some(why) = &s.web.error {
-        widgets::footnote(&mut c, t, f, view.y + view.h + m.dp(2.0), why);
+        widgets::footnote(&mut c, t, f, view.rect.y + view.rect.h + m.dp(2.0), why);
     }
     // The engine's downloads, over the foot of the page: the newest two as
     // the browser this page copies lists them, or every one of them with

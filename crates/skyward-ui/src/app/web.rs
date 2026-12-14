@@ -151,6 +151,21 @@ pub struct WebFrame {
     pub pixels: Vec<u8>,
 }
 
+/// Where the engine's frame stands on the page, and which part of it shows:
+/// the picture is enlarged to cover `rect` with its proportions kept, and
+/// what runs past an edge is cut off. A touch on `rect` is a touch on the
+/// engine's page at the point `scale` puts it, from the frame's row
+/// `src_y` on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WebView {
+    /// The part of the screen the picture covers.
+    pub rect: Rect,
+    /// The frame's first row shown, in its own pixels.
+    pub src_y: f32,
+    /// How many screen pixels one frame pixel takes.
+    pub scale: f32,
+}
+
 /// What the runtime tells the page about the browser.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebTold {
