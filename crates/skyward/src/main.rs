@@ -356,8 +356,18 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::BrowserProbe { seconds, url, frame } => {
-            let base = std::path::PathBuf::from("/data/skyward/browser");
+            let data_open = std::fs::read_to_string("/proc/mounts")
+                .map(|mounts| mounts.lines().any(|line| line.split_whitespace().nth(1) == Some("/data")))
+                .unwrap_or(false);
+            let base = crate::browser::base(data_open);
             let servers: skyward_net::http::Servers = Default::default();
+            // The pages get their DNS servers from the joined network; the
+            // probe has no WLAN of its own, so it names the usual ones.
+            *servers.lock().expect("the DNS list is not held") = vec![
+                std::net::Ipv4Addr::new(223, 5, 5, 5),
+                std::net::Ipv4Addr::new(119, 29, 29, 29),
+                std::net::Ipv4Addr::new(8, 8, 8, 8),
+            ];
             let stop = std::sync::atomic::AtomicBool::new(false);
             let mut told = |step: crate::browser::Step| println!("step {step:?}");
             crate::browser::prepare(&base, servers, &stop, &mut told)?;
