@@ -646,7 +646,7 @@ mod tests {
         let message = Message::with_text(Kind::Open, &long);
         assert_eq!(message.text[TEXT_BYTES - 1], 0);
         let text = message.text();
-        assert!(text.len() <= TEXT_BYTES - 1);
+        assert!(text.len() < TEXT_BYTES);
         assert!(long.starts_with(text.as_ref()));
         // Lossy on the way back, never a panic.
         let mut raw = Message::with_text(Kind::Open, "ok");

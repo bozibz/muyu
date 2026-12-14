@@ -1054,7 +1054,7 @@ mod tests {
             assert_eq!(pair[0].code, BPF_JEQ_K);
             assert_eq!(pair[0].k, *number as u32);
             assert_eq!((pair[0].jt, pair[0].jf), (0, 1));
-            assert_eq!(pair[1].k & 0xffff, SECCOMP_RET_ERRNO as u32 | libc::EPERM as u32);
+            assert_eq!(pair[1].k & 0xffff, SECCOMP_RET_ERRNO | libc::EPERM as u32);
         }
         assert_eq!(program.last().unwrap().k, SECCOMP_RET_ALLOW);
         assert!(program.len() < 4096, "under the kernel's instruction limit");

@@ -356,34 +356,27 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::BrowserProbe { seconds, url, frame } => {
-            let base = std::path::Path::new("/data/skyward/browser");
-            let mut config = skyward_browser::Config::new(base.join("rootfs"));
-            config.downloads = base.join("downloads");
-            config.resolv = std::path::Path::new("/etc/resolv.conf").is_file().then(|| "/etc/resolv.conf".into());
-            let font = std::path::Path::new("/skyward/MiSansVF.ttf");
-            if font.is_file() {
-                config = config.with_font(font);
-            }
-            let hook = std::path::Path::new("/skyward/libskyward_wpe_hook.so");
-            if hook.is_file() {
-                config = config.with_hook(hook);
-            }
-            match skyward_browser::Browser::open(&config) {
+            let base = std::path::PathBuf::from("/data/skyward/browser");
+            let servers: skyward_net::http::Servers = Default::default();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut told = |step: crate::browser::Step| println!("step {step:?}");
+            crate::browser::prepare(&base, servers, &stop, &mut told)?;
+            match crate::browser::Host::open(&base, true) {
                 Ok(mut browser) => {
-                    println!("browser opened pid={}", browser.pid());
+                    println!("browser opened");
                     let url = url.unwrap_or_else(|| "https://example.com/".to_string());
-                    if let Err(e) = browser.send(skyward_browser::Out::Open(url)) {
+                    if let Err(e) = browser.send(crate::browser::Out::Open(url)) {
                         println!("send failed: {e}");
                     }
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
                     let (mut frames, mut reports) = (0u32, 0u32);
                     let mut last: Option<Vec<u8>> = None;
                     while std::time::Instant::now() < deadline {
-                        match browser.poll(std::time::Duration::from_millis(200)) {
+                        match browser.poll() {
                             Ok(events) => {
                                 for event in events {
                                     match event {
-                                        skyward_browser::Event::Frame { sequence, .. } => {
+                                        crate::browser::Event::Frame { sequence } => {
                                             frames += 1;
                                             last = Some(browser.frame(sequence).to_vec());
                                         }
@@ -406,7 +399,8 @@ fn main() -> Result<()> {
                         std::fs::write(&path, bytes)?;
                         println!("frame written {} bytes to {}", bytes.len(), path.display());
                     }
-                    println!("frames {frames} progress={} uri={}", browser.state().progress, browser.state().uri);
+                    println!("frames {frames}");
+                    let _ = browser.close();
                 }
                 Err(e) => println!("browser failed: {e}"),
             }

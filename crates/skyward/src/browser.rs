@@ -21,11 +21,6 @@ use skyward_net::http::Servers;
 
 pub use skyward_browser::{DownloadStage, Event, Out, Touch};
 
-/// The hook the fuxi build carries beside the manager APK: it gives the
-/// engine a phone user agent and turns otherwise unsupported navigations into
-/// downloads. The packer copies it in from `assets/root/`.
-pub const HOOK: &str = "/skyward/libskyward_wpe_hook.so";
-
 /// Where the runtime package is fetched from when the phone has no copy.
 ///
 /// The asset is published beside the recovery build, under a tag of its own

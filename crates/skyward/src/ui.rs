@@ -2105,6 +2105,10 @@ impl<'a> Pages<'a> {
         if let Some(i) = &self.installer {
             fds.push(i.fd());
         }
+        // The engine's news wakes the loop rather than a timer waiting for it.
+        if let Some(b) = &self.browser {
+            fds.push(b.fd());
+        }
         if let Some(c) = &self.control {
             fds.push(c.fd());
         }
@@ -2632,15 +2636,15 @@ impl Pages<'_> {
                 self.web_counted = Instant::now();
             }
         }
-        if let Some(sequence) = self.web_frame_pending {
-            if self.web_shown.elapsed() >= std::time::Duration::from_millis(16) {
-                let (w, h) = host.frame_size();
-                if (w, h) == (FRAME_WIDTH, FRAME_HEIGHT) {
-                    self.app.web_frame_copied(sequence, host.frame(sequence));
-                    self.web_shown = Instant::now();
-                }
-                self.web_frame_pending = None;
+        if let Some(sequence) = self.web_frame_pending
+            && self.web_shown.elapsed() >= std::time::Duration::from_millis(16)
+        {
+            let (w, h) = host.frame_size();
+            if (w, h) == (FRAME_WIDTH, FRAME_HEIGHT) {
+                self.app.web_frame_copied(sequence, host.frame(sequence));
+                self.web_shown = Instant::now();
             }
+            self.web_frame_pending = None;
         }
         if closed {
             self.browser = None;

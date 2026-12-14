@@ -4,7 +4,7 @@ use crate::app::{
     Menu, Missing, Part, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Web, WebFocus,
     WebFrame, WebStanding, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, FRAME_HEIGHT, FRAME_WIDTH, HOME, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, FRAME_HEIGHT, FRAME_WIDTH, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS,
     TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
 use crate::canvas::Canvas;
@@ -2571,7 +2571,8 @@ pub fn web(cx: &Ctx) -> Frame {
     let mark = m.dp(8.0);
     let stroke = m.dp(1.6);
     let mut x = side;
-    for (kind, action) in [(widgets::WebMark::Close, Action::WebClose)] {
+    {
+        let (kind, action) = (widgets::WebMark::Close, Action::WebClose);
         c.fill_round_rect(x, by, btn, btn, radius, t.pal.card);
         widgets::web_mark(&mut c, kind, x + btn / 2.0, by + btn / 2.0, mark, stroke, ink);
         bar_hits.push(Hit { rect: Rect::new(x, by, btn, btn), action });

@@ -424,7 +424,7 @@ mod tests {
         let mut seen = Vec::new();
         let size = fetch(
             &memory,
-            &[url.clone()],
+            std::slice::from_ref(&url),
             &dest,
             &hash,
             body.len() as u64,
