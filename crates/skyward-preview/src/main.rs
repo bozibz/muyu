@@ -121,7 +121,14 @@ fn phone_filesystems(open: bool) -> Vec<FsRow> {
 fn two_systems() -> Overview {
     Overview {
         installed: Named { name: "HyperOS 3".into(), version: Some("OS3.0.308.0.WMACNXM".into()) },
-        other: Some(Other { id: "ubuntu-touch".into(), name: "Ubuntu Touch".into(), version: "24.04-1.x".into(), size: 32_000_000_000 }),
+        other: Some(Other {
+            id: "ubuntu-touch".into(),
+            name: "Ubuntu Touch".into(),
+            version: "24.04-1.x".into(),
+            size: 32_000_000_000,
+            foreign: false,
+            slot: None,
+        }),
         other_starts: false,
         changed: false,
         held: skyward_systems::Held::Recorded,

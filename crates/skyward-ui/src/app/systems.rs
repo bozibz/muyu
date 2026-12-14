@@ -165,7 +165,14 @@ mod tests {
     fn two_systems() -> Overview {
         Overview {
             installed: skyward_systems::Named { name: "HyperOS 3".into(), version: Some("OS3.0.308.0.WMACNXM".into()) },
-            other: Some(skyward_systems::Other { id: "ubuntu".into(), name: "Ubuntu Touch".into(), version: "24.04".into(), size: 16 << 30 }),
+            other: Some(skyward_systems::Other {
+                id: "ubuntu".into(),
+                name: "Ubuntu Touch".into(),
+                version: "24.04".into(),
+                size: 16 << 30,
+                foreign: false,
+                slot: None,
+            }),
             other_starts: false,
             changed: false,
             held: skyward_systems::Held::Recorded,

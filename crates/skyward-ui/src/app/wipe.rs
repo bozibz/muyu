@@ -365,7 +365,7 @@ mod tests {
     /// A second system as the systems page reads it.
     fn second_system() -> Overview {
         let installed = skyward_systems::Named { name: "HyperOS".into(), version: None };
-        let other = Other { id: "ubuntu".into(), name: "Ubuntu".into(), version: "24.04".into(), size: 8_000_000_000 };
+        let other = Other { id: "ubuntu".into(), name: "Ubuntu".into(), version: "24.04".into(), size: 8_000_000_000, foreign: false, slot: None };
         Overview { installed, other: Some(other), other_starts: false, changed: false, held: skyward_systems::Held::Recorded }
     }
 
