@@ -34,6 +34,9 @@ impl App {
             self.dirty = true;
             self.darkening = None;
             self.curtain.set(true, now);
+            // A finger down when the panel went out is not lifted to us when
+            // it comes back: the browser's page starts again from none.
+            self.web_fingers = [None; 2];
         }
         self.woke_at = Some(now);
         self.stir(now);

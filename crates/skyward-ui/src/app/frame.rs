@@ -60,6 +60,9 @@ pub struct Frame {
     /// under the round button that opens it. While it is open only its
     /// choices answer, and a touch anywhere else closes it.
     pub menu: Option<Menu>,
+    /// The browser's picture on the page, in page coordinates: touches on
+    /// it are the engine's, not the page's.
+    pub web_view: Option<Rect>,
 }
 
 /// A list open over the page from a round button of the bar: a card and
@@ -235,6 +238,7 @@ impl Frame {
             button: None,
             second: None,
             menu: None,
+            web_view: None,
         }
     }
 

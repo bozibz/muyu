@@ -88,6 +88,8 @@ impl Term {
                     None => ch.to_string().into_bytes(),
                 }
             }
+            // The Chinese input's switch is the browser page's alone.
+            Cap::Ime => Vec::new(),
             Cap::Space if ctrl => vec![0],
             Cap::Space => vec![b' '],
             // What a terminal's backspace sends, which the line discipline

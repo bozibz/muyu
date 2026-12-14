@@ -472,6 +472,72 @@ impl Canvas {
         }
     }
 
+    /// `src` copied into this canvas one pixel for one pixel with its
+    /// top-left corner at (`x`, `y`), red and blue swapped: the browser
+    /// hands back `ARGB8888`, which on a little-endian phone is `B, G, R, A`,
+    /// and this canvas is `R, G, B, A`. The frame is opaque, so alpha
+    /// becomes 255. Pixels outside the rows held are dropped, so a
+    /// scrolled canvas works.
+    pub fn blit_argb(&mut self, src: &[u8], w: u32, h: u32, x: i32, y: i32) {
+        self.blit_argb_scaled(src, w, h, x, y, w as i32, h as i32);
+    }
+
+    /// `src` stretched from `w` × `h` over `dw` × `dh` at (`x`, `y`): each
+    /// pixel of the part held copies the nearest pixel of `src`, red and
+    /// blue swapped. Nearest is enough for a page already drawn at three
+    /// times the logical size, and it is what keeps a frame inside the
+    /// 16 ms a frame has.
+    pub fn blit_argb_scaled(&mut self, src: &[u8], w: u32, h: u32, x: i32, y: i32, dw: i32, dh: i32) {
+        if w == 0 || h == 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        let stride = w as usize * 4;
+        if src.len() < stride * h as usize {
+            return;
+        }
+        let x0 = x.max(self.left as i32);
+        let x1 = (x + dw).min((self.left + self.span) as i32);
+        let y0 = y.max(self.top as i32);
+        let y1 = (y + dh).min(self.bottom as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let columns = (x1 - x0) as usize;
+        if dw == w as i32 && dh == h as i32 {
+            // Each pixel of the part held copies the one below it: the rows
+            // line up, so only the red and blue need swapping, a word at a
+            // time.
+            for dy in y0..y1 {
+                let row = (dy - y) as usize;
+                let at = self.at(x0, dy);
+                let start = row * stride + (x0 - x) as usize * 4;
+                let from = &src[start..start + columns * 4];
+                let to = &mut self.data[at..at + columns * 4];
+                for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
+                    let v = u32::from_le_bytes(*from);
+                    *to = (0xFF00_0000 | (v & 0x0000_FF00) | ((v & 0x0000_00FF) << 16) | ((v & 0x00FF_0000) >> 16)).to_le_bytes();
+                }
+            }
+            return;
+        }
+        // Where each column of the part held lands in `src`, once.
+        let column: Vec<usize> = (0..columns)
+            .map(|i| (((x0 - x) as i64 + i as i64) * w as i64 / dw as i64).clamp(0, w as i64 - 1) as usize * 4)
+            .collect();
+        for dy in y0..y1 {
+            let row = (((dy - y) as i64) * h as i64 / dh as i64).clamp(0, h as i64 - 1) as usize;
+            let source = &src[row * stride..row * stride + stride];
+            let at = self.at(x0, dy);
+            let target = &mut self.data[at..at + columns * 4];
+            for (to, &offset) in target.as_chunks_mut::<4>().0.iter_mut().zip(column.iter()) {
+                to[0] = source[offset + 2];
+                to[1] = source[offset + 1];
+                to[2] = source[offset];
+                to[3] = 255;
+            }
+        }
+    }
+
     /// Where `layer` was laid with its top-left corner at (`x`, `y`), show
     /// `now` instead, `level` of the way: as if `now` had been laid there
     /// over what `layer` covered. `now` is as big as `layer` and covers

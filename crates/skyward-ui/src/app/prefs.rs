@@ -486,7 +486,7 @@ mod tests {
         let said = |app: &App, text: Text| {
             let t = app.theme();
             crate::canvas::watch_texts();
-            pages::render(Screen::Installing, &Ctx { t: &t, f: &f, info: &i, state: &app.state, term: None, band: None });
+            pages::render(Screen::Installing, &Ctx { t: &t, f: &f, info: &i, state: &app.state, term: None, band: None, web: None });
             let drawn: String = crate::canvas::take_watched().drawn.iter().map(|drawn| drawn.text.replace(' ', "")).collect();
             drawn.contains(&app.state.lang.pick(text).replace(' ', ""))
         };

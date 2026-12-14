@@ -1,12 +1,14 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupField, BackupJob, Block, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
+    Action, BackupAt, BackupEnd, BackupField, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
-    Menu, Missing, Part, Pick, Pinned, Place, Region, Rows,
-    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, HOME, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
+    Menu, Missing, Part, Pick, Place, Region, Rows,
+    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Web, WebFocus,
+    WebFrame, WebStanding, Wipe,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, FRAME_HEIGHT, FRAME_WIDTH, HOME, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS,
+    TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
 use crate::canvas::Canvas;
-use crate::color::{mix, Rgba};
+use crate::color::Rgba;
 use crate::editor::{self, EditAct, EditPart, Under};
 use crate::files;
 use crate::fmt::{self, Verb};
@@ -53,6 +55,9 @@ pub struct Ctx<'a> {
     /// The part of the page to draw; all of it if none is given. The page
     /// is laid out whole either way.
     pub band: Option<Band>,
+    /// The browser's newest frame, which its page draws while the engine
+    /// runs.
+    pub web: Option<&'a WebFrame>,
 }
 
 /// Rows `rows` of a page, and of them the columns `cols`, each from the
@@ -94,8 +99,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Relabel => relabel(cx),
         Screen::Avb => avb(cx),
         Screen::Modules => modules(cx),
-        Screen::Browser => browser(cx),
-        Screen::BrowserSettings => browser_settings(cx),
+        Screen::Web => web(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
         Screen::PartWork => part_work(cx),
@@ -167,9 +171,6 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
 
 /// The home page's large title.
 pub const HOME_TITLE: &str = "Skyward";
-
-/// The browser's title, for its page and its settings'.
-pub const BROWSER_TITLE: Text = tri("浏览器", "瀏覽器", "Browser");
 
 /// Where the phone can restart to, and what is said under the name of one
 /// that wants it.
@@ -327,14 +328,14 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     out.extend(hits(&tools.rows, &tool_screens.map(Action::Open)));
     y = tools.bottom + t.m.card_gap;
     let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
-    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot, Screen::Browser];
+    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot, Screen::Web];
     let system_active = active.and_then(|a| system_screens.iter().position(|&s| s == a));
     let system = widgets::list_active(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
         Row::new(l.pick(texts::page::SETTINGS)).icon(SLATE, Icon::Gear),
         Row::new(l.pick(texts::page::REBOOT)).icon(ORANGE, Icon::Power).trail(Trail::Value(target)),
-        Row::new(l.pick(BROWSER_TITLE)).icon(BLUE, Icon::Gear),
+        Row::new(l.pick(tri("浏览器", "瀏覽器", "Browser"))).icon(BLUE, Icon::Gear),
     ], system_active);
     out.extend(hits(&system.rows, &system_screens.map(Action::Open)));
     // However little it holds, the page scrolls far enough to fold its bar
@@ -2452,196 +2453,290 @@ pub fn modules(cx: &Ctx) -> Frame {
     Frame::new(t, c, out, title, m.content_top)
 }
 
-/// The browser: the address bar and its buttons, the page at the address as
-/// words and pictures, and the links inside it, with a dock of its own
-/// settings and page size.
-pub fn browser(cx: &Ctx) -> Frame {
+pub fn web(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let m = &t.m;
-    let top = m.content_top;
-    let mut out = Vec::new();
-
-    // The navigation strip stays under the status bar as the page scrolls.
-    let strip_h = m.dp(58.0);
-    let mut strip = Canvas::new(m.w, strip_h.ceil() as u32);
-    strip.clear(t.pal.bg);
-    let mut strip_hits = Vec::new();
-    let nav_w = m.dp(40.0);
-    let gap = m.dp(6.0);
-    let nav = [
-        (tri("‹", "‹", "‹"), Action::BrowserBack, s.browser.can_go_back()),
-        (tri("›", "›", "›"), Action::BrowserForward, s.browser.can_go_forward()),
-        (tri("⟳", "⟳", "⟳"), Action::BrowserRefresh, true),
-        (tri("⌂", "⌂", "⌂"), Action::BrowserHome, true),
-    ];
-    let mut x = m.margin;
-    for (label, action, on) in nav {
-        let ink = if on { t.pal.text } else { t.pal.subtitle };
-        strip.fill_round_rect(x, 0.0, nav_w, strip_h, m.dp(12.0), if on { t.pal.card } else { mix(t.pal.card, t.pal.bg, 0.55) });
-        strip.text_center_in(&f.heading, l.pick(label), x + nav_w / 2.0, strip_h / 2.0, m.row_title_px, ink, nav_w);
-        if on {
-            strip_hits.push(Hit { rect: Rect::new(x, 0.0, nav_w, strip_h), action });
-        }
-        x += nav_w + gap;
-    }
-    let go_w = m.dp(56.0);
-    let field_w = m.w as f32 - m.margin - go_w - gap - x;
-    strip.fill_round_rect(x, 0.0, field_w, strip_h, m.dp(12.0), t.pal.card);
-    let shown = if s.browser.address.is_empty() {
-        l.pick(tri("输入网址…", "輸入網址…", "Enter an address…"))
-    } else if s.browser.address == HOME {
-        l.pick(tri("Skyward 主页", "Skyward 主頁", "Skyward home"))
-    } else {
-        &s.browser.address
-    };
-    let ink = if s.browser.address.is_empty() { t.pal.subtitle } else { t.pal.text };
-    strip.text_vc(&f.heading, shown, x + m.inner, strip_h / 2.0, m.row_title_px, ink, Some(field_w - m.inner * 2.0));
-    strip_hits.push(Hit { rect: Rect::new(x, 0.0, field_w, strip_h), action: Action::BrowserFocus });
-    let go_x = x + field_w + gap;
-    strip.fill_round_rect(go_x, 0.0, go_w, strip_h, strip_h / 2.0, t.pal.accent);
-    strip.text_center(&f.heading, l.pick(tri("前往", "前往", "Go")), go_x + go_w / 2.0, strip_h / 2.0, m.row_title_px, Rgba::rgb(255, 255, 255));
-    strip_hits.push(Hit { rect: Rect::new(go_x, 0.0, go_w, strip_h), action: Action::BrowserGo });
-    let pinned = Pinned { canvas: strip, top, hits: strip_hits };
-
-    // A keyboard needs the whole screen, so the page does not scroll then.
-    let typing = s.browser_focus;
-    let mut c = if typing { page(cx) } else { long_page(cx) };
-    let mut y = top + strip_h + m.dp(12.0);
-    let z = s.browser.zoom;
-
-    if s.browser.loading {
-        c.fill_round_rect(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(4.0), m.dp(2.0), t.pal.accent);
-        y += m.dp(14.0);
-    }
-
-    if let Some(result) = &s.browser.page {
-        match result {
-            Ok(read) => {
-                c.text(&f.heading, &read.title, m.margin, y, m.row_title_px * z, t.pal.text, None);
-                y += m.sub_pitch * z;
-                for block in &read.blocks {
-                    match block {
-                        Block::Text(text) => {
-                            y = browser_paragraph(&mut c, t, f, y, text, z);
-                            y += m.dp(6.0);
-                        }
-                        Block::Image(image) => {
-                            c.lay(image, m.margin as i32, y.round() as i32, 1.0);
-                            y += image.h as f32 + m.dp(8.0);
-                        }
-                    }
-                }
-                if !read.links.is_empty() {
-                    y = widgets::section(&mut c, t, f, y, l.pick(tri("页面里的链接", "頁面裡的連結", "Links on the page")));
-                    let rows: Vec<Row> = read.links.iter().map(|(label, _)| Row::new(label).trail(Trail::Arrow)).collect();
-                    let list = widgets::list(&mut c, t, f, y, &rows);
-                    out.extend(list.rows.iter().enumerate().map(|(i, &rect)| Hit { rect, action: Action::LinkGo(i) }));
-                    y = list.bottom;
-                }
-            }
-            Err(why) => {
-                y = widgets::footnote(&mut c, t, f, y, l.pick(tri("无法读取页面", "無法讀取頁面", "Couldn't read the page")));
-                let _ = widgets::footnote(&mut c, t, f, y, why);
-            }
-        }
-    } else if !s.online() {
-        y = widgets::section(&mut c, t, f, y, l.pick(tri("需要联网", "需要連網", "Needs a network")));
-        let note = l.pick(tri("没有连接到网络。可以先加入一个 Wi-Fi 网络再回来。", "沒有連接到網路。可以先加入一個 Wi-Fi 網路再回來。", "Not joined to a network. Join a Wi-Fi network first."));
-        y = widgets::footnote(&mut c, t, f, y, note);
-        let join = widgets::button(&mut c, t, f, y + m.dp(8.0), l.pick(tri("加入网络", "加入網路", "Join a network")));
-        out.push(Hit { rect: join, action: Action::Open(Screen::Wlan) });
-    } else {
-        let note = l.pick(tri("输入一个网址，按「前往」就能读它。", "輸入一個網址，按「前往」就能閱讀它。", "Type an address and press Go."));
-        let _ = widgets::footnote(&mut c, t, f, y, note);
-    }
-
-    if typing {
-        keyboard_hits(&mut c, t, f, s, l.pick(tri("前往", "前往", "Go")), &mut out);
-    }
-
-    let dock_labels = [l.pick(tri("设置", "設定", "Settings")), "−", "＋"];
-    let dock_actions = [Action::Open(Screen::BrowserSettings), Action::BrowserZoomOut, Action::BrowserZoomIn];
-    let dock = if typing {
-        None
-    } else {
-        let buttons: Vec<(&str, DockButton)> = dock_labels.iter().map(|&label| (label, DockButton::Plain)).collect();
-        let (dock_canvas, rects) = widgets::dock_bar(t, f, t.pal.bg, None, &buttons);
-        Some(Dock { canvas: dock_canvas, hits: rects.into_iter().zip(dock_actions).map(|(rect, action)| Hit { rect, action }).collect() })
-    };
-    let bottom = y + m.dp(8.0) + dock.as_ref().map_or(0.0, |d| d.canvas.h as f32);
-    let c = if typing { c } else { fit(c, t, bottom) };
-    Frame { back: false, header: false, pinned: Some(pinned), dock, ..Frame::new(t, c, out, l.pick(BROWSER_TITLE), top) }
-}
-
-/// A paragraph of a page, drawn at the size the browser's zoom asks for.
-fn browser_paragraph(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str, zoom: f32) -> f32 {
-    let m = &t.m;
-    let x = m.title_x + m.dp(0.9);
-    let max_w = m.w as f32 - x - m.title_x;
-    let px = m.sub_px * zoom;
-    let mut at = y;
-    for line in text.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            at += m.sub_pitch * zoom * 0.6;
-            continue;
-        }
-        for wrapped in widgets::wrap(c, &f.body, line, px, max_w) {
-            c.text(&f.body, &wrapped, x, at, px, t.pal.text, None);
-            at += m.sub_pitch * zoom;
-        }
-    }
-    at
-}
-
-/// The browser's own settings: the address Home opens and the size new
-/// pages are drawn at. Changes are kept with the other settings.
-pub fn browser_settings(cx: &Ctx) -> Frame {
-    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let m = &t.m;
+    let w = m.w as f32;
     let mut c = page(cx);
     let mut out = Vec::new();
-    let mut y = m.content_top;
-
-    y = widgets::section(&mut c, t, f, y, l.pick(tri("主页", "主頁", "Homepage")));
-    let field = Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(56.0));
-    c.fill_round_rect(field.x, field.y, field.w, field.h, m.card_radius, t.pal.card);
-    let shown = if s.browser_home.is_empty() { HOME } else { &s.browser_home };
-    let ink = if s.browser_home.is_empty() { t.pal.subtitle } else { t.pal.text };
-    c.text_vc(&f.heading, shown, field.x + m.inner, field.y + field.h / 2.0, m.row_title_px, ink, Some(field.w - m.inner * 2.0));
-    out.push(Hit { rect: field, action: Action::BrowserHomeFocus });
-    y = field.y + field.h + m.dp(10.0);
-    let reset = widgets::button(&mut c, t, f, y, l.pick(tri("恢复默认主页", "還原預設主頁", "Use the built-in start page")));
-    out.push(Hit { rect: reset, action: Action::BrowserHomeReset });
-    y = reset.y + reset.h + m.dp(18.0);
-
-    y = widgets::section(&mut c, t, f, y, l.pick(tri("默认页面大小", "預設頁面大小", "Default page size")));
-    let row_h = m.dp(56.0);
-    let btn_w = m.dp(56.0);
-    let gap = m.dp(10.0);
-    c.fill_round_rect(m.margin, y, btn_w, row_h, m.dp(12.0), t.pal.card);
-    c.text_center(&f.heading, "−", m.margin + btn_w / 2.0, y + row_h / 2.0, m.row_title_px, t.pal.text);
-    out.push(Hit { rect: Rect::new(m.margin, y, btn_w, row_h), action: Action::BrowserZoomDefaultOut });
-    let plus_x = m.margin + btn_w + gap;
-    c.fill_round_rect(plus_x, y, btn_w, row_h, m.dp(12.0), t.pal.card);
-    c.text_center(&f.heading, "+", plus_x + btn_w / 2.0, y + row_h / 2.0, m.row_title_px, t.pal.text);
-    out.push(Hit { rect: Rect::new(plus_x, y, btn_w, row_h), action: Action::BrowserZoomDefaultIn });
-    let pct = format!("{}%", (s.browser_default_zoom * 100.0).round() as u32);
-    c.text_vc(&f.heading, &pct, plus_x + btn_w + gap, y + row_h / 2.0, m.row_title_px, t.pal.text, None);
-    let default = widgets::button(&mut c, t, f, y + row_h + m.dp(10.0), l.pick(tri("恢复 100%", "還原 100%", "Reset to 100%")));
-    out.push(Hit { rect: default, action: Action::BrowserZoomDefaultReset });
-    y = default.y + default.h + m.dp(12.0);
-
-    let _ = widgets::footnote(&mut c, t, f, y, l.pick(tri(
-        "设置会自动保存。主页可以是网址，也可以是 skyward://home。",
-        "設定會自動儲存。首頁可以是網址，也可以是 skyward://home。",
-        "Changes save themselves. Home can be an address or skyward://home.",
-    )));
-
-    if s.browser_home_focus {
-        keyboard_hits(&mut c, t, f, s, l.pick(tri("完成", "完成", "Done")), &mut out);
+    // The bar the browser this page copies puts over its page: a row of
+    // controls at the foot of the screen, over the blank the picture leaves
+    // where it fits. It stays there: a resident strip, so that going back,
+    // reloading and opening another address never need a gesture first.
+    let top = m.dp(44.0);
+    let bar_h = m.dp(52.0);
+    // The picture: the engine's page across the whole width, from under
+    // the bar, a card that says how the engine stands until it has one.
+    let full = w * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32;
+    let room = (m.h as f32 - top).max(m.dp(64.0));
+    let view = if full <= room {
+        Rect::new(0.0, top, w, full)
+    } else {
+        let dw = room * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32;
+        Rect::new((w - dw) / 2.0, top, dw, room)
+    };
+    // The bar sits in the blank the picture leaves under it, and over the
+    // picture where it leaves none. While the keys are up it moves with
+    // them: a resident strip may not be covered by anything.
+    let keys = if s.web.keyboard { widgets::keyboard_height(t) } else { 0.0 };
+    let bar_top = m.h as f32 - keys - bar_h;
+    // The picture takes every touch the bar, the downloads and the keys do
+    // not: the page maps it back to the engine's own points. It is laid
+    // first, so what is drawn over it answers before it does.
+    out.push(Hit { rect: view, action: Action::WebTouch });
+    match cx.web {
+        Some(frame) if frame.pixels.len() == (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize => {
+            c.blit_argb_scaled(
+                &frame.pixels,
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                view.x as i32,
+                view.y as i32,
+                view.w as i32,
+                view.h as i32,
+            );
+        }
+        _ => {
+            c.fill_round_rect(view.x, view.y, view.w, view.h, m.card_radius, t.pal.card);
+            let (title, detail) = web_standing(&s.web, l);
+            let cy = view.y + view.h / 2.0 - m.dp(6.0);
+            c.text_center(&f.heading, title, view.x + view.w / 2.0, cy, m.dp(17.0), t.pal.text);
+            if !detail.is_empty() {
+                widgets::footnote(&mut c, t, f, cy + m.dp(12.0), &detail);
+            }
+        }
     }
-    Frame { ..Frame::new(t, c, out, l.pick(tri("浏览器设置", "瀏覽器設定", "Browser settings")), m.content_top) }
+    // A load under way draws its bar across the top of the picture.
+    if let WebStanding::Running { progress } = s.web.stage
+        && progress < 100
+    {
+        widgets::progress_bar(&mut c, t, view.x, view.y, view.w, progress as f32 / 100.0);
+    }
+    // A page the engine turned away says so under the picture.
+    if let Some(why) = &s.web.error {
+        widgets::footnote(&mut c, t, f, view.y + view.h + m.dp(2.0), why);
+    }
+    // The engine's downloads, over the foot of the page: the newest two as
+    // the browser this page copies lists them, or every one of them with
+    // the bar's own button.
+    let listed = s.web.downloads_open;
+    if !s.web.downloads.is_empty() && (!s.web.keyboard || listed) && !s.web.ime {
+        let most = if listed { s.web.downloads.len().min(4) } else { s.web.downloads.len().min(2) };
+        let row_h = m.dp(52.0);
+        let card = Rect::new(
+            m.margin,
+            (bar_top - row_h * most as f32 - m.dp(12.0)).max(top + m.dp(8.0)),
+            w - m.margin * 2.0,
+            row_h * most as f32 + m.dp(8.0),
+        );
+        if listed {
+            // A touch beside the list puts it away, and the list itself
+            // takes what is on it.
+            out.push(Hit { rect: Rect::new(0.0, top, w, m.h as f32 - top), action: Action::WebDownloads });
+        }
+        c.fill_round_rect(card.x, card.y, card.w, card.h, m.card_radius, t.pal.card);
+        for (k, download) in s.web.downloads.iter().rev().take(most).enumerate() {
+            let y = card.y + m.dp(4.0) + k as f32 * row_h;
+            let mut name = download.name.as_str();
+            while !name.is_empty() && c.text_width(&f.body, name, m.sub_px) > card.w - m.dp(96.0) {
+                let mut rest = name.chars();
+                rest.next();
+                name = rest.as_str();
+            }
+            c.text_vc(&f.body, name, card.x + m.dp(12.0), y + m.dp(16.0), m.sub_px, t.pal.text, None);
+            let said = match (download.running, download.percent) {
+                (true, pct) => format!("{pct}% · {} / {}", fmt::file_size(download.got_kib * 1024), fmt::file_size(download.total_kib * 1024)),
+                (false, 100) => l.among("已下载", "已下載", "Downloaded").to_string(),
+                (false, _) => l.among("已停止", "已停止", "Stopped").to_string(),
+            };
+            c.text_vc(&f.body, &said, card.x + m.dp(12.0), y + m.dp(35.0), m.sub_px * 0.85, t.pal.placeholder, None);
+            if download.running {
+                let cancel = Rect::new(card.x + card.w - m.dp(76.0), y, m.dp(76.0), row_h);
+                c.text_center(&f.body, l.among("取消", "取消", "Cancel"), cancel.x + cancel.w / 2.0, y + row_h / 2.0, m.sub_px, t.pal.accent);
+                out.push(Hit { rect: cancel, action: Action::WebDownloadCancel(download.id) });
+            }
+        }
+    }
+    // The bar: a white square of each control on a soft grey ground, the
+    // address between them, at the foot of the space above the keys.
+    let mut bar_hits = Vec::new();
+    c.fill_rect(0.0, bar_top, w, bar_h, t.pal.track);
+    let side = m.dp(5.0);
+    let gap = m.dp(4.0);
+    let btn = m.dp(32.0);
+    let by = bar_top + (bar_h - btn) / 2.0;
+    let radius = m.dp(9.0);
+    let ink = t.pal.text;
+    let dim = t.pal.placeholder;
+    let mark = m.dp(8.0);
+    let stroke = m.dp(1.6);
+    let mut x = side;
+    for (kind, action) in [(widgets::WebMark::Close, Action::WebClose)] {
+        c.fill_round_rect(x, by, btn, btn, radius, t.pal.card);
+        widgets::web_mark(&mut c, kind, x + btn / 2.0, by + btn / 2.0, mark, stroke, ink);
+        bar_hits.push(Hit { rect: Rect::new(x, by, btn, btn), action });
+        x += btn + gap;
+    }
+    for (kind, action, live) in [
+        (widgets::WebMark::Back, Action::WebBack, s.web.can_back),
+        (widgets::WebMark::Forward, Action::WebForward, s.web.can_forward),
+    ] {
+        c.fill_round_rect(x, by, btn, btn, radius, t.pal.card);
+        widgets::web_mark(&mut c, kind, x + btn / 2.0, by + btn / 2.0, mark, stroke, if live { ink } else { dim });
+        if live {
+            bar_hits.push(Hit { rect: Rect::new(x, by, btn, btn), action });
+        }
+        x += btn + gap;
+    }
+    let field_x = x + m.dp(2.0);
+    let mut rx = w - side;
+    for (kind, action) in [
+        (widgets::WebMark::Keyboard, Action::WebOpen),
+        (widgets::WebMark::Download, Action::WebDownloads),
+        (widgets::WebMark::Reload, Action::WebReload),
+    ] {
+        rx -= btn;
+        c.fill_round_rect(rx, by, btn, btn, radius, t.pal.card);
+        widgets::web_mark(&mut c, kind, rx + btn / 2.0, by + btn / 2.0, mark, stroke, ink);
+        bar_hits.push(Hit { rect: Rect::new(rx, by, btn, btn), action });
+        rx -= gap;
+    }
+    let field = Rect::new(field_x, by, (rx + gap - m.dp(2.0)) - field_x, btn);
+    c.fill_round_rect(field.x, field.y, field.w, field.h, radius, t.pal.search);
+    let typing = s.web.keyboard && s.web.focus == WebFocus::Address;
+    // Told what is typed while the keys are up, and the page's own name
+    // otherwise, as the browser this page copies does.
+    let site = web_site(&s.web.uri);
+    let empty = if typing {
+        s.web.url.trim().is_empty() && site.is_empty()
+    } else {
+        site.is_empty()
+    };
+    let mut text = if empty {
+        l.among("输入网址", "輸入網址", "Enter an address")
+    } else if typing {
+        s.web.url.as_str()
+    } else {
+        site.as_str()
+    };
+    let px = m.dp(14.0);
+    let room = field.w - m.dp(24.0);
+    while !text.is_empty() && c.text_width(&f.body, text, px) > room {
+        let mut rest = text.chars();
+        rest.next();
+        text = rest.as_str();
+    }
+    let ink = if empty { dim } else { t.pal.text };
+    c.text_vc(&f.body, text, field.x + m.dp(12.0), field.y + field.h / 2.0, px, ink, None);
+    if typing {
+        let caret = field.x + m.dp(12.0) + c.text_width(&f.body, text, px) + m.dp(1.0);
+        c.fill_round_rect(caret, field.y + m.dp(8.0), m.dp(1.5), field.h - m.dp(16.0), m.dp(0.75), t.pal.accent);
+    }
+    bar_hits.push(Hit { rect: field, action: Action::WebOpen });
+    out.extend(bar_hits);
+    if s.web.keyboard {
+        let kb_top = m.h as f32 - widgets::keyboard_height(t);
+        // The keys carry the only way to put them away while they cover the bar.
+        let close = Rect::new(w - m.margin - m.dp(44.0), kb_top - bar_h - m.dp(48.0), m.dp(44.0), m.dp(44.0));
+        c.fill_round_rect(close.x, close.y, close.w, close.h, m.dp(22.0), t.pal.card);
+        widgets::web_mark(&mut c, widgets::WebMark::Close, close.x + close.w / 2.0, close.y + close.h / 2.0, m.dp(8.0), m.dp(1.6), t.pal.text);
+        out.push(Hit { rect: close, action: Action::WebKeysOff });
+        // The Chinese input's line, over the keys: the pinyin read so far
+        // and the characters it can stand for.
+        if s.web.ime && !s.web.ime_text.is_empty() {
+            let strip = Rect::new(m.margin, kb_top - bar_h - m.dp(46.0), w - m.margin * 2.0 - m.dp(56.0), m.dp(40.0));
+            c.fill_round_rect(strip.x, strip.y, strip.w, strip.h, m.card_radius, t.pal.card);
+            let cy = strip.y + strip.h / 2.0;
+            let mut cx0 = strip.x + m.dp(12.0);
+            c.text_vc(&f.body, &s.web.ime_text, cx0, cy, m.sub_px, t.pal.placeholder, None);
+            cx0 += c.text_width(&f.body, &s.web.ime_text, m.sub_px) + m.dp(12.0);
+            let cands = crate::pinyin::lookup(&s.web.ime_text);
+            for ch in cands.chars().take(8) {
+                let glyph = ch.to_string();
+                let width = c.text_width(&f.heading, &glyph, m.dp(19.0));
+                if cx0 + width > strip.x + strip.w - m.dp(8.0) {
+                    break;
+                }
+                c.text_center(&f.heading, &glyph, cx0 + width / 2.0, cy, m.dp(19.0), t.pal.text);
+                out.push(Hit { rect: Rect::new(cx0 - m.dp(4.0), strip.y, width + m.dp(8.0), strip.h), action: Action::ImePick(ch) });
+                cx0 += width + m.dp(10.0);
+            }
+        }
+        let face = if s.web.ime { "中" } else { "abc" };
+        keyboard_hits_ime(&mut c, t, f, s, l.among("打开", "開啟", "Open"), Some(face), &mut out);
+    }
+    let mut done = Frame::new(t, c, out, l.among("浏览器", "瀏覽器", "Browser"), top);
+    done.header = false;
+    done.back = false;
+    done.web_view = Some(view);
+    done
+}
+
+/// The name of the site an address leads to, without the scheme or the
+/// path, as the bar shows it while nothing is typed: `cn.bing.com`.
+fn web_site(uri: &str) -> String {
+    let rest = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    let host = rest.split('/').next().unwrap_or(rest);
+    host.trim().to_string()
+}
+
+/// What the browser page says of the engine while it has no picture to
+/// show: how far it has come, or what stopped it.
+fn web_standing(web: &Web, l: Lang) -> (&'static str, String) {
+    let share = |done: u64, total: Option<u64>| match total {
+        Some(total) if total > 0 => {
+            let percent = (done.min(total) * 100 / total).min(100);
+            format!("{percent}% · {}", fmt::file_size(done))
+        }
+        _ => fmt::file_size(done),
+    };
+    match &web.stage {
+        WebStanding::Idle => (
+            l.among("浏览器尚未启动", "瀏覽器尚未啟動", "The browser is not running"),
+            l.among(
+                "打开这个页面会取回浏览器运行时，第一次需要下载约 53 MB。",
+                "開啟這個頁面會取回瀏覽器執行環境，第一次需要下載約 53 MB。",
+                "Opening this page fetches the browser runtime; the first time is a download of about 53 MB.")
+            .to_string(),
+        ),
+        WebStanding::Fetching { done, total } => (
+            l.among("正在下载浏览器运行时", "正在下載瀏覽器執行環境", "Fetching the browser runtime"),
+            share(*done, *total),
+        ),
+        WebStanding::Unpacking => (
+            l.among("正在展开浏览器运行时", "正在展開瀏覽器執行環境", "Unpacking the browser runtime"),
+            l.among(
+                "约 201 MB，会校验后展开到存放目录。",
+                "約 201 MB，會校驗後展開到存放目錄。",
+                "About 201 MB, checked and expanded into its directory.")
+            .to_string(),
+        ),
+        WebStanding::Prepared => (
+            l.among("正在启动浏览器", "正在啟動瀏覽器", "Starting the browser"),
+            String::new(),
+        ),
+        WebStanding::Running { progress } => (
+            l.among("正在载入网页", "正在載入網頁", "Loading the page"),
+            format!("{progress}%"),
+        ),
+        WebStanding::Stopped(why) => (
+            l.among("浏览器已停止", "瀏覽器已停止", "The browser stopped"),
+            why.clone(),
+        ),
+        WebStanding::Failed(why) => (
+            l.among("浏览器无法启动", "瀏覽器無法啟動", "The browser could not start"),
+            why.clone(),
+        ),
+    }
+}
+
+
+/// The keyboard with the Chinese input's switch where it is, its face
+/// given when it is: the switch is the browser page's, and the keys are the
+/// ones every page has.
+fn keyboard_hits_ime(c: &mut Canvas, t: &Theme, f: &Fonts, s: &State, enter: &str, ime: Option<&str>, out: &mut Vec<Hit>) -> f32 {
+    let _ = ime;
+    keyboard_hits(c, t, f, s, enter, out)
 }
 
 /// Giving the data partition's files the SELinux labels the installed

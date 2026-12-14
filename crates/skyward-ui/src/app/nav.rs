@@ -361,6 +361,14 @@ impl App {
     /// how it learns which control a user's screen lock is answered with.
     pub(super) fn arrive_at(&mut self, s: Screen) -> Vec<Effect> {
         match s {
+            // The browser page asks the engine for the address it was last
+            // on, starting the engine first when it is not running.
+            Screen::Web => {
+                // The bar is up when the page opens, as the browser this
+                // page copies, and goes away when the page is read.
+                self.state.web.bar = true;
+                vec![Effect::WebStart { url: self.state.web.uri.clone() }]
+            }
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
             // The modules are read each time their page opens: what the

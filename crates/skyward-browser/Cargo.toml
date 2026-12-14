@@ -1,0 +1,25 @@
+[package]
+name = "skyward-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host side of the AERA WPE browser worker: protocol, sandbox jail, runtime install."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+zstd = { version = "0.14.3", default-features = false }
+
+# The jail, the socket pair, the shared frame mapping and pidfd are all raw
+# Linux calls; nothing of the crate above this line needs them.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"

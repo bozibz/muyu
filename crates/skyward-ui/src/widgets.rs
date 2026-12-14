@@ -3057,6 +3057,81 @@ fn fitted_px(c: &Canvas, face: &Face, text: &str, most: f32, least: f32, room: f
     }
 }
 
+/// The marks on the browser's bar, drawn as lines so they take the theme's
+/// ink at any size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebMark {
+    /// The cross that leaves the browser.
+    Close,
+    /// The chevrons either side of the address.
+    Back,
+    Forward,
+    /// The arrow round the circle that loads the page again.
+    Reload,
+    /// The arrow into a tray: what the engine has downloaded.
+    Download,
+    /// The keys, shown and taken away.
+    Keyboard,
+}
+
+/// `mark` centred on `(cx, cy)`, half its size `r`, its lines `t` wide.
+pub fn web_mark(c: &mut Canvas, mark: WebMark, cx: f32, cy: f32, r: f32, t: f32, ink: Rgba) {
+    match mark {
+        WebMark::Close => {
+            let k = r * 0.62;
+            c.line(cx - k, cy - k, cx + k, cy + k, t, ink);
+            c.line(cx - k, cy + k, cx + k, cy - k, t, ink);
+        }
+        WebMark::Back | WebMark::Forward => {
+            let (k, lean) = (r * 0.5, r * 0.36);
+            let dir = if mark == WebMark::Back { 1.0 } else { -1.0 };
+            c.line(cx + dir * lean, cy - k, cx - dir * lean, cy, t, ink);
+            c.line(cx - dir * lean, cy, cx + dir * lean, cy + k, t, ink);
+        }
+        WebMark::Reload => {
+            // Three quarters of a circle, with an arrow on the end that
+            // turns the way the page comes round again.
+            let start = -2.25f32;
+            let sweep = 4.71f32;
+            c.stroke_arc(cx, cy, r * 0.62, start, sweep, t, ink);
+            let end = start + sweep;
+            let (ex, ey) = (cx + r * 0.62 * end.cos(), cy + r * 0.62 * end.sin());
+            let (tx, ty) = (-end.sin(), end.cos());
+            let (px, py) = (end.cos(), end.sin());
+            let head = r * 0.34;
+            c.fill_convex(
+                &[
+                    (ex + tx * head, ey + ty * head),
+                    (ex + px * head * 0.8, ey + py * head * 0.8),
+                    (ex - px * head * 0.8, ey - py * head * 0.8),
+                ],
+                ink,
+            );
+        }
+        WebMark::Download => {
+            let (top, foot) = (cy - r * 0.62, cy + r * 0.2);
+            c.line(cx, top, cx, foot, t, ink);
+            c.line(cx - r * 0.34, foot - r * 0.3, cx, foot, t, ink);
+            c.line(cx + r * 0.34, foot - r * 0.3, cx, foot, t, ink);
+            let tray = cy + r * 0.56;
+            c.line(cx - r * 0.6, tray, cx + r * 0.6, tray, t, ink);
+            c.line(cx - r * 0.6, tray, cx - r * 0.6, tray - r * 0.24, t, ink);
+            c.line(cx + r * 0.6, tray, cx + r * 0.6, tray - r * 0.24, t, ink);
+        }
+        WebMark::Keyboard => {
+            c.stroke_round_rect(cx - r * 0.78, cy - r * 0.44, r * 1.56, r * 0.88, r * 0.18, t, ink);
+            let dot = (t * 0.62).max(1.0);
+            for row in 0..2 {
+                for k in -2..=2 {
+                    let ox = if row == 0 { 0.0 } else { r * 0.13 };
+                    c.fill_circle(cx + k as f32 * r * 0.26 + ox, cy - r * 0.16 + row as f32 * r * 0.26, dot, ink);
+                }
+            }
+            c.fill_rect(cx - r * 0.3, cy + r * 0.24, r * 0.6, t * 0.9, ink);
+        }
+    }
+}
+
 /// Which keys the on-screen keyboard shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
@@ -3079,6 +3154,8 @@ pub enum Cap {
     Enter,
     /// Show another layer.
     Show(Layer),
+    /// Take the Chinese input away, or bring it back.
+    Ime,
 }
 
 /// The keys between the side keys of each row, per layer. Together the
@@ -3199,6 +3276,9 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
             Cap::Show(Layer::Digits) => c.text_center(&f.heading, "123", cx, cy, m.sub_px, ink),
             Cap::Show(Layer::Symbols) => c.text_center(&f.heading, "#+=", cx, cy, m.sub_px, ink),
             Cap::Show(_) => c.text_center(&f.heading, "abc", cx, cy, m.sub_px, ink),
+            // The Chinese input's switch, its face drawn by the page that
+            // asks for it.
+            Cap::Ime => {}
             Cap::Shift => {
                 // An upward arrow, solid while the next letter is a capital.
                 let s = m.dp(9.0);

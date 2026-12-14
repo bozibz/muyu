@@ -217,18 +217,6 @@ pub struct State {
     pub modules: Option<Result<Vec<ModuleEntry>, String>>,
     /// Whether the modules are being read right now.
     pub modules_loading: bool,
-    /// The address the browser page shows, and the page at it, as the
-    /// runtime last read them.
-    pub browser: Browser,
-    /// The address the Home button opens, kept between starts.
-    pub browser_home: String,
-    /// The size new pages are drawn at, kept between starts.
-    pub browser_default_zoom: f32,
-    /// Whether the browser's address bar is in focus for typing; toggles the
-    /// on-screen keyboard.
-    pub browser_focus: bool,
-    /// Whether the Home field of the browser settings is being typed in.
-    pub browser_home_focus: bool,
     /// The filesystem page's partitions, as the runtime last read them, or
     /// why it could not; none until it has.
     pub filesystems: Option<Result<Vec<FsRow>, String>>,
@@ -245,6 +233,9 @@ pub struct State {
     /// The WLAN, as the runtime last told it; none on a phone whose WLAN the
     /// recovery does not bring up.
     pub wlan: Option<Wlan>,
+    /// The browser page: its address, what the engine draws, and how far
+    /// the engine has come to drawing it.
+    pub web: Web,
     /// The WLAN's switch as it was last turned, which is kept between
     /// starts: the WLAN comes on again with the recovery where it was on.
     pub wlan_on: bool,
@@ -371,17 +362,13 @@ impl Default for State {
             avb: None,
             modules: None,
             modules_loading: false,
-            browser: Browser::default(),
-            browser_home: String::new(),
-            browser_default_zoom: 1.0,
-            browser_focus: false,
-            browser_home_focus: false,
             filesystems: None,
             fs_chosen: 0,
             fs_action: FsAction::Repair,
             part_work: None,
             update: Standing::None,
             wlan: None,
+            web: Web::default(),
             wlan_on: false,
             saved: SavedNetworks::default(),
             left: Vec::new(),

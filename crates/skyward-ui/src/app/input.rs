@@ -171,6 +171,27 @@ impl App {
                     return fx;
                 }
                 let hit = self.hit_at(&t, x, y, scroll);
+                // The strip the bar leaves behind brings it back as soon as
+                // the finger lands, and the lift must not fall through to
+                // the page under the bar that has just appeared.
+                if let Some((Action::WebBar, _)) = hit {
+                    self.state.web.bar = true;
+                    self.dirty = true;
+                    self.drag = Drag::Idle;
+                    return fx;
+                }
+                // The browser's picture takes the finger itself: the engine
+                // wants the press, every move and the lift, at the point of
+                // its own 360 by 700 page the finger is over, so nothing
+                // scrolls under it.
+                if let Some((Action::WebTouch, _)) = hit
+                    && let Some((lx, ly)) = self.frame.as_ref().and_then(|fr| web_point(fr, x, y + scroll))
+                {
+                    self.drag = Drag::Web { x: lx as f32, y: ly as f32, id: WEB_TOUCH };
+                    self.web_fingers[usize::from(WEB_TOUCH)] = Some((lx, ly));
+                    fx.push(Effect::WebSend(WebOut::TouchDown { x: lx, y: ly, id: WEB_TOUCH }));
+                    return fx;
+                }
                 // A finger on a key holds that key, and leaves the page to
                 // the next finger.
                 if let Some((key, rect)) = hit.filter(|&(action, _)| typing::is_key(action)) {
@@ -334,6 +355,22 @@ impl App {
                     self.drag = Drag::Thumb { grab };
                 }
                 Drag::Caret { field, next, .. } => self.drag = self.drag_caret(field, x, next),
+                Drag::Web { x: x0, y: y0, id } => {
+                    // Only a move that reaches a new point of the engine's
+                    // page is worth sending, and past the picture the point
+                    // stays at its edge.
+                    if let Some((lx, ly)) = self.frame.as_ref().and_then(|fr| web_point(fr, x, y + scroll)) {
+                        if (lx as f32, ly as f32) != (x0, y0) {
+                            self.web_fingers[usize::from(id)] = Some((lx, ly));
+                            fx.push(Effect::WebSend(WebOut::TouchMove { x: lx, y: ly, id }));
+                            self.drag = Drag::Web { x: lx as f32, y: ly as f32, id };
+                        } else {
+                            self.drag = Drag::Web { x: x0, y: y0, id };
+                        }
+                    } else {
+                        self.drag = Drag::Web { x: x0, y: y0, id };
+                    }
+                }
                 Drag::Waking => self.drag = Drag::Waking,
                 Drag::Held => self.drag = Drag::Held,
                 Drag::Idle => {}
@@ -411,6 +448,14 @@ impl App {
                     }
                 }
                 Drag::Pattern => fx.extend(self.drawn(now)),
+                // The finger came up on the browser's picture: the engine
+                // gets the lift where it was last seen.
+                Drag::Web { x, y, id } => {
+                    if let Some(slot) = self.web_fingers.get_mut(usize::from(id)) {
+                        *slot = None;
+                    }
+                    fx.push(Effect::WebSend(WebOut::TouchUp { x: x as i16, y: y as i16, id }));
+                }
                 // Let go, the strength slider taps the motor as strongly as
                 // it was left at.
                 Drag::Slider(Slider::Vibration, _) if self.state.vibrate => fx.push(Effect::Haptic),
@@ -674,6 +719,20 @@ impl App {
         }
         self.layer = None;
     }
+}
+
+/// Where a touch on the page at (`x`, `y`) falls in the browser's picture, in
+/// the engine's 360 by 700 logical view, or none where it is not on it. The
+/// picture is the frame's `web_view`, and each of its pixels is a third of a
+/// logical point.
+fn web_point(fr: &Frame, x: f32, y: f32) -> Option<(i16, i16)> {
+    let view = fr.web_view?;
+    if !view.contains(x, y) {
+        return None;
+    }
+    let lx = ((x - view.x) / view.w * PAGE_WIDTH as f32).clamp(0.0, PAGE_WIDTH as f32 - 1.0) as i16;
+    let ly = ((y - view.y) / view.h * PAGE_HEIGHT as f32).clamp(0.0, PAGE_HEIGHT as f32 - 1.0) as i16;
+    Some((lx, ly))
 }
 
 #[cfg(test)]

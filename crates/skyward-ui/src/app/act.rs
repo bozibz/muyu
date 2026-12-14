@@ -313,69 +313,6 @@ impl App {
                     return vec![Effect::StopRelabel];
                 }
             }
-            Action::BrowserFocus => {
-                self.state.browser_focus = !self.state.browser_focus;
-                self.dirty = true;
-                if self.state.vibrate {
-                    return vec![Effect::Haptic];
-                }
-                return Vec::new();
-            }
-            Action::BrowserGo => {
-                self.state.browser_focus = false;
-                return self.browser_go_action(now);
-            }
-            Action::BrowserBack => {
-                self.state.browser_focus = false;
-                return self.browser_back(now);
-            }
-            Action::BrowserForward => {
-                self.state.browser_focus = false;
-                return self.browser_forward(now);
-            }
-            Action::BrowserRefresh => {
-                self.state.browser_focus = false;
-                return self.browser_refresh(now);
-            }
-            Action::BrowserHome => {
-                self.state.browser_focus = false;
-                return self.browser_home(now);
-            }
-            Action::BrowserZoomIn => {
-                self.browser_zoom(0.15);
-                return Vec::new();
-            }
-            Action::BrowserZoomOut => {
-                self.browser_zoom(-0.15);
-                return Vec::new();
-            }
-            Action::BrowserHomeFocus => {
-                self.state.browser_home_focus = !self.state.browser_home_focus;
-                self.dirty = true;
-                return Vec::new();
-            }
-            Action::BrowserHomeReset => {
-                self.state.browser_home.clear();
-                self.state.browser_home_focus = false;
-                self.dirty = true;
-                return Vec::new();
-            }
-            Action::BrowserZoomDefaultIn => {
-                self.browser_default_zoom(0.15);
-                return Vec::new();
-            }
-            Action::BrowserZoomDefaultOut => {
-                self.browser_default_zoom(-0.15);
-                return Vec::new();
-            }
-            Action::BrowserZoomDefaultReset => {
-                let zoom = 1.0;
-                self.state.browser_default_zoom = zoom;
-                self.state.browser.zoom = zoom;
-                self.dirty = true;
-                return Vec::new();
-            }
-            Action::LinkGo(idx) => return self.link_follow(idx, now),
             Action::ModuleRefresh => {
                 return vec![Effect::ReadModules];
             }
@@ -748,6 +685,37 @@ impl App {
                     return vec![Effect::StopSkywardUpdate];
                 }
             }
+            // The browser page: the engine is asked for what the controls
+            // say, and the address bar is typed on below.
+            Action::WebOpen => self.web_address(),
+            Action::WebKeysOff => self.web_keys_off(),
+            Action::ImePick(ch) => {
+                self.state.web.ime_text.clear();
+                return self.ime_took(ch);
+            }
+            Action::WebDownloads => {
+                self.state.web.downloads_open = !self.state.web.downloads_open;
+                self.refresh();
+            }
+            Action::WebBack => return vec![Effect::WebSend(WebOut::Back)],
+            Action::WebForward => return vec![Effect::WebSend(WebOut::Forward)],
+            Action::WebReload => return vec![Effect::WebSend(WebOut::Reload)],
+            Action::WebStop => return vec![Effect::WebSend(WebOut::Stop)],
+            Action::WebDownloadCancel(id) => return vec![Effect::WebSend(WebOut::CancelDownload(id))],
+            Action::WebClose => {
+                let mut effects = self.back(now);
+                effects.push(Effect::WebClose);
+                return effects;
+            }
+            // A finger on the picture is the engine's, and the runtime
+            // sends it as it moves; a picture with no engine behind it,
+            // after a stop or a failure, is asked for again.
+            Action::WebTouch => {
+                if matches!(self.state.web.stage, WebStanding::Idle | WebStanding::Stopped(_) | WebStanding::Failed(_)) {
+                    return vec![Effect::WebStart { url: self.state.web.uri.clone() }];
+                }
+            }
+            Action::WebBar => self.state.web.bar = true,
             Action::Unavailable(text) => self.say(text, now),
         }
         Vec::new()
@@ -813,16 +781,68 @@ impl App {
     /// the browser's address and Home.
     fn typing_text(&mut self) -> Option<&mut String> {
         match self.screen() {
-            Screen::Browser => Some(&mut self.state.browser.address),
-            Screen::BrowserSettings => Some(&mut self.state.browser_home),
+            Screen::Web => Some(&mut self.state.web.url),
             _ => None,
         }
+    }
+
+    /// The Chinese character picked, into the page's field or the address
+    /// bar: where the keys were writing.
+    fn ime_took(&mut self, ch: char) -> Vec<Effect> {
+        if self.state.web.focus == WebFocus::Page {
+            vec![Effect::WebSend(WebOut::Key(ch))]
+        } else {
+            if self.state.web.fresh {
+                self.state.web.url.clear();
+                self.state.web.fresh = false;
+            }
+            self.state.web.url.push(ch);
+            self.edits += 1;
+            self.refresh();
+            Vec::new()
+        }
+    }
+
+    /// A key while the browser page's own field has the keys: it goes to the
+    /// engine, not to the address bar. None where the key is the page's own,
+    /// such as a shift.
+    fn web_key_cap(&mut self, cap: Cap, now: u64) -> Option<Vec<Effect>> {
+        let _ = now;
+        if self.state.web.focus != WebFocus::Page {
+            return None;
+        }
+        if self.state.web.ime
+            && let Cap::Char(ch) = cap
+        {
+            self.state.web.ime_text.push(ch);
+            self.refresh();
+            return Some(Vec::new());
+        }
+        let out = match cap {
+            Cap::Char(ch) => WebOut::Key(if self.state.layer == Layer::Shifted { ch.to_ascii_uppercase() } else { ch }),
+            Cap::Space => WebOut::Key(' '),
+            Cap::Backspace => WebOut::Key('\u{8}'),
+            Cap::Enter => WebOut::Key('\r'),
+            Cap::Ime => {
+                self.state.web.ime = !self.state.web.ime;
+                self.state.web.ime_text.clear();
+                self.refresh();
+                return Some(Vec::new());
+            }
+            Cap::Shift | Cap::Show(_) => return None,
+        };
+        Some(vec![Effect::WebSend(out)])
     }
 
     /// A key of the on-screen keyboard. A capital lasts one letter; return
     /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
         let (l, layer) = (self.state.lang, self.state.layer);
+        if self.screen() == Screen::Web
+            && let Some(fx) = self.web_key_cap(cap, now)
+        {
+            return fx;
+        }
         if self.screen() == Screen::Decrypt {
             self.entering();
         }
@@ -834,6 +854,9 @@ impl App {
                     self.state.layer = Layer::Letters;
                 }
             }
+            // The Chinese input's switch is the browser page's alone, taken
+            // before this.
+            Cap::Ime => {}
             Cap::Space => self.typed(Some(' ')),
             Cap::Backspace => self.typed(None),
             Cap::Shift => {
@@ -852,7 +875,8 @@ impl App {
                     return self.unlock(code);
                 }
                 // The browser loads what the bar shows.
-                Screen::Browser => return self.browser_go_action(now),
+                // The browser page loads what its bar shows.
+                Screen::Web => return self.web_go(now),
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {

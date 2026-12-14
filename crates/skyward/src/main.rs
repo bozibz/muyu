@@ -169,13 +169,20 @@ enum Cmd {
         #[arg(long, default_value = "/dev/dri/card0")]
         card: String,
     },
-    /// Read the page at an address as the browser reads it, say what the
-    /// server answered, and save it for `strip`.
+    /// Run the browser engine headlessly so its jail can be tested without
+    /// the panel: open it, load a page, and keep it up for a while.
     #[cfg(target_os = "android")]
-    Page { url: String },
-    /// Say what the browser would show for a page saved by `page`.
-    #[cfg(target_os = "android")]
-    Strip { file: PathBuf },
+    BrowserProbe {
+        /// How long to keep the engine up after it starts.
+        #[arg(long, default_value_t = 3)]
+        seconds: u64,
+        /// The page to load; example.com when left out.
+        #[arg(long)]
+        url: Option<String>,
+        /// Write the last frame here, as B, G, R, A pixels.
+        #[arg(long)]
+        frame: Option<std::path::PathBuf>,
+    },
     /// Set the system clock from the RTC and the offset Android keeps on
     /// persist, as the recovery does when it starts, and print the time in
     /// China, whose zone the clock keeps until the installed system's is
@@ -348,9 +355,63 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(target_os = "android")]
-        Cmd::Page { url } => browser::diagnose(&url),
-        #[cfg(target_os = "android")]
-        Cmd::Strip { file } => browser::diagnose_strip(&file),
+        Cmd::BrowserProbe { seconds, url, frame } => {
+            let base = std::path::Path::new("/data/skyward/browser");
+            let mut config = skyward_browser::Config::new(base.join("rootfs"));
+            config.downloads = base.join("downloads");
+            config.resolv = std::path::Path::new("/etc/resolv.conf").is_file().then(|| "/etc/resolv.conf".into());
+            let font = std::path::Path::new("/skyward/MiSansVF.ttf");
+            if font.is_file() {
+                config = config.with_font(font);
+            }
+            let hook = std::path::Path::new("/skyward/libskyward_wpe_hook.so");
+            if hook.is_file() {
+                config = config.with_hook(hook);
+            }
+            match skyward_browser::Browser::open(&config) {
+                Ok(mut browser) => {
+                    println!("browser opened pid={}", browser.pid());
+                    let url = url.unwrap_or_else(|| "https://example.com/".to_string());
+                    if let Err(e) = browser.send(skyward_browser::Out::Open(url)) {
+                        println!("send failed: {e}");
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+                    let (mut frames, mut reports) = (0u32, 0u32);
+                    let mut last: Option<Vec<u8>> = None;
+                    while std::time::Instant::now() < deadline {
+                        match browser.poll(std::time::Duration::from_millis(200)) {
+                            Ok(events) => {
+                                for event in events {
+                                    match event {
+                                        skyward_browser::Event::Frame { sequence, .. } => {
+                                            frames += 1;
+                                            last = Some(browser.frame(sequence).to_vec());
+                                        }
+                                        other => {
+                                            if reports < 20 {
+                                                println!("event {other:?}");
+                                                reports += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                println!("poll failed: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(path), Some(bytes)) = (frame, &last) {
+                        std::fs::write(&path, bytes)?;
+                        println!("frame written {} bytes to {}", bytes.len(), path.display());
+                    }
+                    println!("frames {frames} progress={} uri={}", browser.state().progress, browser.state().uri);
+                }
+                Err(e) => println!("browser failed: {e}"),
+            }
+            Ok(())
+        }
         #[cfg(target_os = "android")]
         Cmd::Clock => {
             let ms = skyward_sys::clock::set_from_rtc()?;

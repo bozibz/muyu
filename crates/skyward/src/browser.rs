@@ -1,521 +1,471 @@
-//! The browser the desktop opens to read the web: the runtime
-//! asks for the page at the address, then gives the screen the words of
-//! it, the page's own title, and the links inside it in page order. The
-//! pictures the page shows are fetched too, as a recovery can, and shown
-//! where the page has them. Scripts it does not run; style sheets it reads
-//! the words of.
+//! The browser engine, and the runtime package it runs from.
+//!
+//! The engine is a WPE WebKit built for the recovery's own libraries, and it
+//! is not in the ramdisk: it is a runtime package of about 52 MB that is
+//! fetched the first time the browser page is opened, checked against the
+//! digest this build was made with, and expanded to about 201 MB under
+//! [`base`]. This module owns the package on the phone and the engine running
+//! from it; the pages themselves are `skyward_ui` and the loop is
+//! `crate::ui`.
 
-use anyhow::{Context, Result};
-use skyward_net::http::{self, Servers};
-use skyward_ui::app::{Block, Page};
-use skyward_ui::canvas::Canvas;
-use std::io::Read;
-use std::path::Path;
+use anyhow::{bail, ensure, Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+use skyward_browser::runtime::{self, Expectations};
+use skyward_browser::{Browser, Config};
+use skyward_net::download::{self, Progress};
+use skyward_net::http::Servers;
 
-/// How long an address is kept for.
-const LIMIT: usize = 256;
-/// How many bytes of a page are read before the rest is dropped.
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// How many links the page holds, in order, before more are dropped.
-const MAX_LINKS: usize = 100;
-/// How many pictures of a page are shown, before the rest are not fetched.
-const MAX_IMAGES: usize = 12;
-/// The widest a picture is shown, in pixels.
-const IMAGE_MAX_W: u32 = 800;
-/// The tallest a picture is shown, in pixels, to keep it on the page.
-const IMAGE_MAX_H: u32 = 900;
-/// Max characters per text block; longer pages truncated at this.
-const TEXT_MAX: usize = 200_000;
+pub use skyward_browser::{DownloadStage, Event, Out, Touch};
 
-/// A way to ask for what is at an address, as the module holds it: the
-/// worker thread `load`s it and `events` takes what it last made of it.
-pub struct Worker {
-    rx: std::sync::mpsc::Receiver<Result<Page, String>>,
+/// The hook the fuxi build carries beside the manager APK: it gives the
+/// engine a phone user agent and turns otherwise unsupported navigations into
+/// downloads. The packer copies it in from `assets/root/`.
+pub const HOOK: &str = "/skyward/libskyward_wpe_hook.so";
+
+/// Where the runtime package is fetched from when the phone has no copy.
+///
+/// The asset is published beside the recovery build, under a tag of its own
+/// (`runtime-v1.5.8`), so that publishing a recovery does not move it.
+pub const RUNTIME_URL: &str =
+    "https://github.com/Remoparrot/skyward-vermeer/releases/download/runtime-v1.5.8/runtime.zst";
+
+/// Mirrors in front of [`RUNTIME_URL`], tried in order when the phone cannot
+/// reach GitHub itself.
+///
+/// They take the release's URL after their own host and hand back the same
+/// bytes, so the digest this build checks is unaffected. A phone behind a
+/// network that resets plain `github.com` connections — which is what the
+/// first fetch tried — gets through on one of these.
+const RUNTIME_MIRRORS: [&str; 3] = [
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://gh-proxy.org/",
+];
+
+/// Every URL the package is fetched from, the release itself first.
+fn runtime_urls() -> Vec<String> {
+    let mut urls = vec![RUNTIME_URL.to_string()];
+    urls.extend(RUNTIME_MIRRORS.iter().map(|base| format!("{base}{RUNTIME_URL}")));
+    urls
 }
 
-impl Worker {
-    pub fn start(url: String, servers: Servers) -> Result<Worker> {
-        let url = if url.len() > LIMIT { url[..LIMIT].to_string() } else { url };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let page = load(&url, servers);
-            let _ = tx.send(page.map_err(|e| format!("{e:#}")));
-        });
-        Ok(Worker { rx })
-    }
+/// The package this build was made against: 61,915,813 bytes, sha256
+/// `36bb30c218de082fe3c49dfdd34e8ce48524790a0a1d1a7a076668f38ac82a3a`.
+/// What it expands to is what [`expectations`] checks, member by member.
+pub const RUNTIME_BYTES: u64 = 61_915_813;
 
-    /// What the worker made of the page, once it is done.
-    pub fn events(&self) -> Vec<Result<Page, String>> {
-        let mut out = Vec::new();
-        while let Ok(result) = self.rx.try_recv() {
-            out.push(result);
+/// The runtime version the expectations were taken from.
+const RUNTIME_VERSION: &str = "1.5.8";
+/// sha256 of the 240,725,909 bytes the package expands to.
+const EXPANDED_SHA256: &str = "70c26a234b0e74d2da397e64718022e675987345caceeb80ca4393da571215be";
+/// The expanded size those bytes make: `expanded_bytes` in the manifest.
+const EXPANDED_BYTES: u64 = 240_725_909;
+/// How many members the package holds: directories are not members.
+const ENTRIES: u32 = 464;
+
+/// The package's name inside [`base`].
+const PACKAGE: &str = "runtime.zst";
+/// Where the browser writes what it did and what went wrong, as the build
+/// this port follows does: on the phone's own storage, so it can be read
+/// after the recovery has gone.
+const LOG: &str = "/sdcard/Skyward/browser.log";
+
+/// Add a line to [`LOG`], and to the kernel log, best effort: a phone whose
+/// storage is not mounted still gets the kernel's copy.
+pub fn note(line: &str) {
+    let _ = skyward_sys::kmsg(&format!("browser: {line}"));
+    let path = Path::new(LOG);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    use std::io::Write;
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+/// Where the runtime and the engine's own files live once the data
+/// partition is open.
+const DATA: &str = "/data/skyward/browser";
+/// Where they live before it is: the cache partition has room, and the
+/// package is fetched again another start.
+const CACHE: &str = "/cache/skyward/browser";
+
+/// How long one poll waits for the engine to have something to say. Short
+/// enough that the page a finger works is never held up by it.
+pub const POLL: Duration = Duration::ZERO;
+
+/// The runtime the engine must be started from, as this build expects it.
+pub fn expectations() -> Expectations {
+    Expectations {
+        version: RUNTIME_VERSION.into(),
+        expanded_sha256: EXPANDED_SHA256.into(),
+        expanded_size: EXPANDED_BYTES,
+        entries: ENTRIES,
+    }
+}
+
+/// Where the runtime is kept: the data partition when it is open, since a
+/// package there survives restarts, and the cache partition until it is.
+pub fn base(data_open: bool) -> PathBuf {
+    PathBuf::from(if data_open { DATA } else { CACHE })
+}
+
+/// How far fetching and unpacking the runtime has come, told to the page as
+/// it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The package is being downloaded: `done` of `total` bytes, when the
+    /// server says how many.
+    Fetching { done: u64, total: Option<u64> },
+    /// The package is whole, and is being checked and expanded.
+    Unpacking,
+    /// The runtime is in place and the engine can be started.
+    Ready,
+}
+
+/// Make sure the runtime is in `base`: download the package when it is not
+/// there or not whole, check and expand it. `stop` ends the download early.
+///
+/// A runtime already installed is taken as it is; the check of the stamp is
+/// the check of every byte, and the expanded members are counted again, so a
+/// package half expanded by an earlier start is expanded again rather than
+/// trusted.
+pub fn prepare(base: &Path, servers: Servers, stop: &AtomicBool, told: &mut dyn FnMut(Step)) -> Result<()> {
+    let expect = expectations();
+    if runtime::installed(base, &expect) {
+        note(&format!("runtime already under {}", base.display()));
+        told(Step::Ready);
+        return Ok(());
+    }
+    fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
+    let package = base.join(PACKAGE);
+    if !whole(&package) {
+        // A package shorter than the one expected is a download cut short,
+        // not one to unpack: start it again.
+        if package.exists() {
+            fs::remove_file(&package).with_context(|| format!("removing {}", package.display()))?;
         }
-        out
+        fetch(&package, servers, stop, told)?;
     }
-}
-
-/// Find what is at `url`: fetch the page and strip it to its words, its
-/// title, its links and its pictures, in page order.
-pub fn load(url: &str, servers: Servers) -> Result<Page> {
-    let expanded = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
-    let agent = http::agent(servers.clone());
-    let mut response = agent
-        .get(&expanded)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; muyu) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .call()
-        .with_context(|| format!("the server answered the request for {expanded}"))?;
-    let status = response.status().as_u16();
-    if status != 200 && status != 201 {
-        anyhow::bail!("the server answered {status}");
-    }
-    let content_type = response
-        .headers()
-        .get("Content-Type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .unwrap_or_default();
-    let kind = content_type.to_ascii_lowercase();
-    if ["javascript", "json", "octet-stream", "pdf", "zip", "image/"].iter().any(|s| kind.contains(s)) {
-        anyhow::bail!("the site answered {} rather than a web page", content_type);
-    }
-    let plain = kind.contains("text/plain");
-
-    // Read at most MAX_BYTES, whatever the page says; a page bigger
-    // than that is not made for a recovery to read.
-    let mut body = response.body_mut().with_config().limit(MAX_BYTES).reader();
-    let mut buf = Vec::with_capacity(MAX_BYTES as usize);
-    body.read_to_end(&mut buf)?;
-
-    if plain {
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        return Ok(Page { title: url.to_string(), blocks: vec![Block::Text(text)], links: Vec::new() });
-    }
-
-    // Some sites answer a browserless request with a whole script of their
-    // own. It is not a page: do not pour its source out as the page's words.
-    let head = String::from_utf8_lossy(&buf[..buf.len().min(8192)]).to_ascii_lowercase();
-    if !["<!doctype", "<html", "<head", "<body", "<div", "<title"].iter().any(|s| head.contains(s)) {
-        anyhow::bail!("the site answered something that is not a web page");
-    }
-
-    let raw = strip(&buf, url)?;
-    Ok(fill_in_images(raw, url, &servers))
-}
-
-/// Print what the server answers for `url`, to see what the page reader
-/// is given when a page does not read as it should.
-pub fn diagnose(url: &str) -> Result<()> {
-    let servers: skyward_net::http::Servers = Default::default();
-    *servers.lock().expect("the DNS list is not held") = vec![
-        std::net::Ipv4Addr::new(223, 5, 5, 5),
-        std::net::Ipv4Addr::new(8, 8, 8, 8),
-        std::net::Ipv4Addr::new(1, 1, 1, 1),
-    ];
-    let agent = http::agent(servers.clone());
-    let mut response = agent
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; muyu) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .call()
-        .with_context(|| format!("request {url}"))?;
-    println!("status {}", response.status().as_u16());
-    println!("content-type {:?}", response.headers().get("Content-Type").and_then(|v| v.to_str().ok()));
-    let mut buf = Vec::new();
-    response.body_mut().with_config().limit(4 * 1024 * 1024).reader().read_to_end(&mut buf)?;
-    println!("bytes {}", buf.len());
-    println!("head {:?}", String::from_utf8_lossy(&buf[..buf.len().min(1600)]));
-    // /data is not mounted in the recovery, so the page is kept where the
-    // recovery's own files are.
-    match std::fs::write("/tmp/skyward-page.html", &buf) {
-        Ok(()) => println!("saved /tmp/skyward-page.html"),
-        Err(e) => println!("not saved: {e:#}"),
-    }
-    // And what the browser makes of it, pictures decoded and all.
-    let page = fill_in_images(strip(&buf, url)?, url, &servers);
-    for block in &page.blocks {
-        match block {
-            Block::Text(text) => println!("TEXT {:?}", &text[..text.len().min(120)]),
-            Block::Image(image) => println!("IMAGE {}x{}", image.w, image.h),
-        }
-    }
-    println!("links {}", page.links.len());
+    note(&format!("unpacking {} into {}", package.display(), base.display()));
+    told(Step::Unpacking);
+    let durable = base.starts_with(DATA);
+    runtime::install(&package, base, Some(&expect), durable).with_context(|| {
+        format!(
+            "expanding the browser runtime {} (sha256 {EXPANDED_SHA256})",
+            package.display()
+        )
+    })?;
+    note(&format!("runtime ready under {}", base.display()));
+    told(Step::Ready);
     Ok(())
 }
 
-/// Print what the page reader would show for a page saved by `fetch`.
-pub fn diagnose_strip(path: &Path) -> Result<()> {
-    let buf = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let raw = strip(&buf, "https://www.bing.com/")?;
-    for block in &raw.blocks {
-        match block {
-            RawBlock::Text(text) => println!("TEXT {:?}", &text[..text.len().min(400)]),
-            RawBlock::Image(src, alt) => println!("IMAGE {src} {alt}"),
+/// Whether `package` is all of the runtime's bytes, as far as its length
+/// says: the digest itself is checked while it is expanded.
+fn whole(package: &Path) -> bool {
+    fs::metadata(package).is_ok_and(|meta| meta.len() == RUNTIME_BYTES)
+}
+
+/// Download the runtime package to `package`, telling how far it is.
+///
+/// The release is tried first and each mirror in turn after it: the first
+/// place that hands back all of the package's bytes wins, and the digest is
+/// still checked when the package is expanded.
+fn fetch(package: &Path, servers: Servers, stop: &AtomicBool, told: &mut dyn FnMut(Step)) -> Result<()> {
+    let mut last: Option<anyhow::Error> = None;
+    for url in runtime_urls() {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("the browser was closed before its runtime arrived");
+        }
+        told(Step::Fetching { done: 0, total: Some(RUNTIME_BYTES) });
+        match fetch_from(&url, package, servers.clone(), stop, told) {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                last = Some(failure);
+                let _ = fs::remove_file(package);
+            }
         }
     }
-    println!("links {}", raw.links.len());
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no place to fetch the browser runtime from")))
+}
+
+/// Fetch the package from one URL, telling how far it is.
+fn fetch_from(
+    url: &str,
+    package: &Path,
+    servers: Servers,
+    stop: &AtomicBool,
+    told: &mut dyn FnMut(Step),
+) -> Result<()> {
+    let agent = skyward_net::http::agent(servers);
+    // The runtime download is not a page's download: it cannot be paused,
+    // only given up on, and the page leaving the browser stops it.
+    let mut progress = |step: Progress| match step {
+        Progress::Checking { done, total } | Progress::Downloading { done, total } => {
+            told(Step::Fetching { done, total: Some(total) });
+        }
+    };
+    download::fetch(
+        &agent,
+        url,
+        package,
+        &download::Sum::Sha256("36bb30c218de082fe3c49dfdd34e8ce48524790a0a1d1a7a076668f38ac82a3a".into()),
+        Some(RUNTIME_BYTES),
+        stop,
+        &mut progress,
+    )
+    .with_context(|| format!("downloading the browser runtime from {url}"))?;
+    if !whole(package) {
+        let len = fs::metadata(package).map_or(0, |meta| meta.len());
+        bail!(
+            "the browser runtime downloaded from {url} is {len} bytes, not the {RUNTIME_BYTES} this build expects"
+        );
+    }
     Ok(())
 }
 
-/// Where the page at `url` is rooted: the scheme, host and port it goes
-/// to.
-fn origin(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")? + 3;
-    let host_end = url[scheme_end..].find('/').map(|i| scheme_end + i)?;
-    Some(&url[..host_end])
+/// The engine, running from the runtime in a base folder.
+pub struct Host {
+    browser: Browser,
 }
 
-/// The address an attribute of a tag carries, as the page writes it;
-/// `href`, `src` and `srcset` go by different names and different shapes.
-fn resolve(base: &str, href: &str) -> Option<String> {
-    match (
-        href.starts_with("http://") || href.starts_with("https://"),
-        href.starts_with('/'),
-        href.starts_with("//"),
-    ) {
-        (true, _, _) => Some(href.to_string()),
-        (_, false, true) => Some(format!("https:{href}")),
-        (_, true, false) => Some(format!("{}{}", origin(base)?, href)),
-        _ => None.or_else(|| Some(resolve_rel(base, href))),
-    }
-}
-
-/// Where a relative image reference resolves, from `base`.
-fn resolve_rel(base: &str, path: &str) -> String {
-    match origin(base) {
-        Some(o) => {
-            let base_path = &base[o.len()..];
-            // /x where base is https://host/a/b
-            let dir = match base_path.rfind('/') {
-                Some(i) => &base_path[..=i],
-                None => "/",
-            };
-            if path.starts_with('/') {
-                format!("{o}{path}")
-            } else {
-                format!("{o}{dir}{path}")
-            }
-        }
-        None => path.to_string(),
-    }
-}
-
-/// A block as the parser writes it, with the images by their addresses
-/// still to fetch.
-enum RawBlock {
-    Text(String),
-    Image(String, String), // address, alt text
-}
-
-struct RawPage {
-    title: String,
-    blocks: Vec<RawBlock>,
-    links: Vec<(String, String)>,
-}
-
-/// A page the browser keeps for itself, its images still to fetch.
-fn strip(html: &[u8], base: &str) -> Result<RawPage> {
-    let text = String::from_utf8_lossy(html);
-    let mut title = String::new();
-    let mut page = RawPage { title: String::new(), blocks: Vec::new(), links: Vec::new() };
-    let mut out = String::with_capacity(text.len() / 2);
-
-    let mut skip: Option<&'static str> = None;   // Inside <script>, <style> or <noscript>.
-    let mut in_title = false;                    // Between <title> and </title>.
-    let mut in_anchor = false;                   // Between <a href=...> and </a>.
-    let mut anchor_url = String::new();
-    let mut anchor_text = String::new();
-    let mut at_tag;
-    let mut token = String::new();               // Whitespace-collapsed text pending flush.
-    let mut fresh = true;
-
-    let flush_word = |fresh: &mut bool, token: &mut String, out: &mut String| {
-        if token.is_empty() { return; }
-        if !*fresh { out.push(' '); }
-        out.push_str(token);
-        *fresh = false;
-        token.clear();
-    };
-    // End the text block, once it says anything, and start a new one at
-    // the next word.
-    let flush_block = |fresh: &mut bool, token: &mut String, out: &mut String, blocks: &mut Vec<RawBlock>| {
-        flush_word(fresh, token, out);
-        if !out.trim().is_empty() {
-            blocks.push(RawBlock::Text(std::mem::take(out)));
+impl Host {
+    /// Start the engine from the runtime under `base`, in its jail, with its
+    /// own profile beside it.
+    ///
+    /// Where the engine's downloads land follows the data partition: the
+    /// phone's own `Download` folder while it is open, and the runtime's own
+    /// folder until it is, since the jail cannot bind a folder that is not
+    /// there.
+    pub fn open(base: &Path, data_open: bool) -> Result<Host> {
+        ensure_gpu();
+        let mut config = Config::new(base.join(runtime::ROOTFS));
+        let downloads = if data_open {
+            PathBuf::from("/sdcard/Download/Skyward")
         } else {
-            out.clear();
+            base.join("downloads")
+        };
+        fs::create_dir_all(&downloads).with_context(|| format!("creating {}", downloads.display()))?;
+        let downloads_shown = downloads.display().to_string();
+        config.downloads = downloads;
+        // The pages speak every language the recovery does; the font the
+        // ramdisk already carries makes the ones it does not embed readable.
+        let font = Path::new("/skyward/MiSansVF.ttf");
+        if font.is_file() {
+            config = config.with_font(font);
         }
-        *fresh = true;
-    };
+        // The hook the runtime does not carry: the mobile user agent and the
+        // navigation-to-download policy of the browser this port follows.
+        let hook = Path::new("/skyward/libskyward_wpe_hook.so");
+        if hook.is_file() {
+            config = config.with_hook(hook);
+        }
+        note(&format!("starting the engine from {} (downloads {downloads_shown})", base.display()));
+        let browser = Browser::open(&config).map_err(|e| {
+            note(&format!("the engine did not start: {e}"));
+            anyhow::anyhow!("{e}")
+        })?;
+        note(&format!("engine started, {} bytes a frame", browser.frame_size().0 * browser.frame_size().1 * 4));
+        Ok(Host { browser })
+    }
 
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Index by bytes, but read whole characters: a page in Chinese
-        // keeps its words by their UTF-8 characters, not their bytes.
-        let ch = text[i..].chars().next().expect("the index stays on a character boundary");
-        let step = ch.len_utf8();
-        // Inside a script, style, noscript, iframe or svg only a tag matters:
-        // it may be the one that ends the block. Every other character is
-        // for the machine, not a word for the page.
-        if skip.is_some() && ch != '<' {
-            i += step;
+    /// What the engine has to say, waiting at most [`POLL`] for it. Each
+    /// frame told of here is acknowledged, and stays valid until the next
+    /// poll.
+    pub fn poll(&mut self) -> Result<Vec<Event>> {
+        self.browser.poll(POLL).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// The socket the engine answers on, readable when it has news: the
+    /// loop waits on it along with everything else, so a frame wakes it
+    /// rather than a timer.
+    pub fn fd(&self) -> i32 {
+        self.browser.fd()
+    }
+
+    /// Tell the engine what the page asks of it.
+    pub fn send(&mut self, out: Out) -> Result<()> {
+        self.browser.send(out).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// The frame with this sequence, as `B, G, R, A` pixels.
+    pub fn frame(&self, sequence: u32) -> &[u8] {
+        self.browser.frame(sequence)
+    }
+
+    /// How big a frame is.
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.browser.frame_size()
+    }
+
+    /// Stop the engine, waiting for it to go.
+    pub fn close(self) -> Result<()> {
+        self.browser.close().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+/// Make the GPU usable before the engine starts.
+///
+/// The recovery kernel does not bring the GPU up on its own: the driver is a
+/// `vendor_dlkm` module, and its firmware lives in the vendor image's
+/// `firmware` directory, which the vfat `firmware_mnt` mount hides from the
+/// kernel's search path. Turnip opens `/dev/kgsl-3d0`, so copy the GPU's
+/// firmware out of the vendor image into `/lib/firmware` and load the module
+/// before the jail is built.
+fn ensure_gpu() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = Path::new("/dev/kgsl-3d0");
+    if opens(node) {
+        let _ = fs::set_permissions(node, fs::Permissions::from_mode(0o666));
+        return;
+    }
+    if let Err(e) = prepare_gpu() {
+        let _ = skyward_sys::kmsg(&format!("browser: the GPU is not ready: {e:#}"));
+        return;
+    }
+    // devtmpfs makes the node while the driver probes; give it a moment.
+    for _ in 0..20 {
+        if opens(node) {
+            let _ = fs::set_permissions(node, fs::Permissions::from_mode(0o666));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = skyward_sys::kmsg("browser: /dev/kgsl-3d0 still does not open; the page will say so");
+}
+
+/// Copy the GPU's firmware out of the vendor image and load `msm_kgsl`.
+fn prepare_gpu() -> Result<()> {
+    let firmware = Path::new("/lib/firmware");
+    fs::create_dir_all(firmware).with_context(|| format!("make {}", firmware.display()))?;
+
+    // The vendor image is mounted at /vendor, but its `firmware` directory is
+    // covered by the firmware_mnt vfat mount; mount the image once more at a
+    // private point and copy what the GPU driver asks for.
+    if let Some(source) = block_source_of("/vendor") {
+        let mount_point = Path::new("/skyward/run/vendor");
+        fs::create_dir_all(mount_point).with_context(|| format!("make {}", mount_point.display()))?;
+        let _ = Command::new("/system/bin/umount").arg(mount_point).status();
+        let mounted = Command::new("/system/bin/mount")
+            .arg("-o")
+            .arg("ro")
+            .arg(&source)
+            .arg(mount_point)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if mounted {
+            if let Err(e) = copy_gpu_firmware(&mount_point.join("firmware"), firmware) {
+                let _ = skyward_sys::kmsg(&format!("browser: copying the GPU firmware: {e:#}"));
+            }
+            let _ = Command::new("/system/bin/umount").arg(mount_point).status();
+        } else {
+            let _ = skyward_sys::kmsg(&format!(
+                "browser: could not mount {source} at {}",
+                mount_point.display()
+            ));
+        }
+    }
+    // Some devices expose the files directly; take them when they are there.
+    if !has_gpu_firmware(firmware) {
+        let _ = copy_gpu_firmware(Path::new("/vendor/firmware"), firmware);
+    }
+    // The kernel's compiled-in search path does not always include
+    // /lib/firmware; the loader's own path parameter does.
+    let _ = fs::write(
+        "/sys/module/firmware_class/parameters/path",
+        firmware.to_string_lossy().as_bytes(),
+    );
+
+    if !module_loaded("msm_kgsl") {
+        let module = ["/vendor_dlkm/lib/modules/msm_kgsl.ko", "/vendor/lib/modules/msm_kgsl.ko"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .context("no msm_kgsl.ko under /vendor_dlkm/lib/modules or /vendor/lib/modules")?;
+        let status = Command::new("/system/bin/insmod")
+            .arg(module)
+            .status()
+            .with_context(|| format!("run insmod {}", module.display()))?;
+        ensure!(status.success(), "insmod {} failed ({status})", module.display());
+    }
+    Ok(())
+}
+
+/// Whether a device node can be opened for reading and writing.
+fn opens(path: &Path) -> bool {
+    fs::OpenOptions::new().read(true).write(true).open(path).is_ok()
+}
+
+/// Whether `/proc/modules` lists a module.
+fn module_loaded(name: &str) -> bool {
+    fs::read_to_string("/proc/modules")
+        .map(|modules| modules.lines().any(|line| line.split(' ').next() == Some(name)))
+        .unwrap_or(false)
+}
+
+/// The block device behind a mount point, from `/proc/mounts`.
+fn block_source_of(target: &str) -> Option<String> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let source = fields.next()?;
+        let point = fields.next()?;
+        if point == target && source.starts_with("/dev/block/") {
+            return Some(source.to_string());
+        }
+    }
+    None
+}
+
+/// Whether the directory holds at least one file the GPU driver asks for.
+fn has_gpu_firmware(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|entries| entries.flatten().any(|entry| is_gpu_firmware(&entry.file_name().to_string_lossy())))
+        .unwrap_or(false)
+}
+
+/// Copy the files the GPU driver asks for; returns how many were new.
+fn copy_gpu_firmware(from: &Path, to: &Path) -> Result<usize> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut copied = 0;
+    let entries = fs::read_dir(from).with_context(|| format!("read {}", from.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !is_gpu_firmware(&name.to_string_lossy()) {
             continue;
         }
-        if ch == '<' {
-            // End the text before a tag, once it says anything.
-            flush_word(&mut fresh, &mut token, &mut out);
-            let mut j = i + 1;
-            if j < bytes.len() && bytes[j] == b'!' || j < bytes.len() && bytes[j] == b'?' {
-                // Comment or declaration.
-                while j < bytes.len() && bytes[j] != b'>' { j += 1; }
-                i = j.saturating_add(1);
-                continue;
-            }
-            while j < bytes.len() && bytes[j] != b'>' { j += 1; }
-            let tag = &text[i..j.min(text.len())];
-            at_tag = Some(tag.to_string());
-            i = j.saturating_add(1);
-
-            let Some(tag) = at_tag else { continue };
-            let tag = tag.trim();
-
-            // Close or switch skipping. The tag holds its opening `<`; take
-            // that off before the slash and the name.
-            let body = tag.trim().trim_start_matches('<');
-            let closing = body.starts_with('/');
-            let name = body
-                .trim_start_matches('/')
-                .split([' ', '\t', '\r', '\n'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if skip.is_some() {
-                if closing && name == skip.unwrap() {
-                    skip = None;
-                }
-                // Whatever the tag inside a script/style/noscript block is,
-                // it is for the machine, not for us; it says nothing.
-                continue;
-            }
-            match name.as_str() {
-                "script" | "style" | "noscript" | "iframe" | "svg" => { skip = Some(match name.as_str() {
-                    "script" => "script",
-                    "style" => "style",
-                    "noscript" => "noscript",
-                    "iframe" => "iframe",
-                    "svg" => "svg",
-                    _ => unreachable!(),
-                }); continue; }
-                _ => {}
-            }
-
-            match (closing, name.as_str()) {
-                (false, "title") => { in_title = true; continue; }
-                (true, "title") => { in_title = false; continue; }
-                (true, "a") => {
-                    if in_anchor && !anchor_url.is_empty() && page.links.len() < MAX_LINKS {
-                        let label = anchor_text.trim().to_string();
-                        page.links.push((label, anchor_url.clone()));
-                    }
-                    in_anchor = false;
-                    anchor_url.clear();
-                    anchor_text.clear();
-                    continue;
-                }
-                (false, "a") => {
-                    in_anchor = true;
-                    anchor_text.clear();
-                    let href = tag
-                        .split([' ', '\t', '\r', '\n'])
-                        .find_map(|part| part.strip_prefix("href=\"").or_else(|| part.strip_prefix("href='")).map(str::to_string))
-                        .and_then(|rest| rest.split(['"', '\'', '>']).next().map(str::to_string))
-                        .map(|s| s.replace("&amp;", "&"))
-                        .unwrap_or_default();
-                    let full = match (href.starts_with("http://") || href.starts_with("https://"), href.starts_with('/')) {
-                        (true, _) => href,
-                        (false, true) => origin(base).map(|o| format!("{o}{href}")).unwrap_or_default(),
-                        _ => String::new(),
-                    };
-                    anchor_url = full;
-                    continue;
-                }
-                // Pictures: pick up the address they want to show.
-                (false, "img") => {
-                    let src = tag
-                        .split([' ', '\t', '\r', '\n'])
-                        .find_map(|part| part.strip_prefix("src=\"").or_else(|| part.strip_prefix("src='")).map(str::to_string))
-                        .and_then(|rest| rest.split(['"', '\'', '>']).next().map(str::to_string))
-                        .map(|s| s.replace("&amp;", "&"))
-                        .unwrap_or_default();
-                    let alt = tag
-                        .split([' ', '\t', '\r', '\n'])
-                        .find_map(|part| part.strip_prefix("alt=\"").or_else(|| part.strip_prefix("alt='")).map(str::to_string))
-                        .and_then(|rest| rest.split(['"', '\'', '>']).next().map(str::to_string))
-                        .unwrap_or_else(|| "图片".to_string());
-                    let src = resolve(base, &src).unwrap_or_default();
-                    if !src.is_empty() && page.blocks.iter().filter(|b| matches!(b, RawBlock::Image(..))).count() < MAX_IMAGES {
-                        flush_block(&mut fresh, &mut token, &mut out, &mut page.blocks);
-                        page.blocks.push(RawBlock::Image(src, alt));
-                    }
-                    let _ = in_anchor; // images inside anchors are left where they are; the link is just the words.
-                    continue;
-                }
-                // Line-breaking block elements: start a new line.
-                (false, "p") | (false, "br") | (false, "li") | (false, "tr") | (false, "td") | (false, "th")
-                | (false, "h1") | (false, "h2") | (false, "h3") | (false, "h4") | (false, "h5") | (false, "h6")
-                | (false, "article") | (false, "section") | (false, "div") | (false, "pre") | (false, "ul") | (false, "ol") => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                        fresh = true;
-                    }
-                    continue;
-                }
-                (true, "p") | (true, "h1") | (true, "h2") | (true, "h3") | (true, "h4") | (true, "h5") | (true, "h6")
-                | (true, "article") | (true, "section") | (true, "ul") | (true, "ol") | (true, "li") => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                        fresh = true;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
+        let dest = to.join(&name);
+        if dest.is_file() {
             continue;
-        } else if ch == '&' && i + 1 < bytes.len() {
-            // An entity: decode it to what it is.
-            let mut j = i;
-            let mut entity = String::new();
-            while j < bytes.len() && bytes[j] != b';' && j - i < 10 {
-                entity.push(bytes[j] as char);
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b';' {
-                let decode = match entity.to_ascii_lowercase().as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "mdash" | "#8212" => Some('—'),
-                    "ndash" | "#8211" => Some('–'),
-                    "middot" => Some('·'),
-                    "copy" => Some('©'),
-                    "hellip" => Some('…'),
-                    "lsquo" | "#8216" => Some('\''),
-                    "rsquo" | "#8217" => Some('\''),
-                    "ldquo" | "#8220" => Some('"'),
-                    "rdquo" | "#8221" => Some('"'),
-                    _ => entity
-                        .strip_prefix('#')
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .and_then(char::from_u32),
-                };
-                match decode {
-                    Some(ch) => {
-                        if in_title { title.push(ch); } else if in_anchor { anchor_text.push(ch); }
-                        else if out.len() < TEXT_MAX {
-                            if ch == ' ' { token.push(' '); } else { token.push(ch); }
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                    None => { token.push('&'); token.push_str(&entity); i = j + 1; continue; }
-                }
-            } else {
-                token.push('&');
-                i += step;
-                continue;
-            }
-        } else if ch.is_ascii_whitespace() || token.len() < TEXT_MAX {
-            // A character of the text.
-            if ch.is_ascii_whitespace() && token.is_empty() && fresh {
-                // Leading space on a new line; skip it.
-            } else if ch.is_ascii_whitespace() {
-                token.push(' ');
-            } else if in_title {
-                title.push(ch);
-            } else if in_anchor {
-                anchor_text.push(ch);
-            } else {
-                token.push(ch);
-            }
-        } else {
-            // The page has run out of room.
-            break;
         }
-        i += step;
+        fs::copy(entry.path(), &dest)
+            .with_context(|| format!("copy {} to {}", entry.path().display(), dest.display()))?;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+        copied += 1;
     }
-    flush_block(&mut fresh, &mut token, &mut out, &mut page.blocks);
-
-    // Combine all the text-only blocks into one path if the parser had to
-    // split for images. Lose the trailing paragraph newline so the renderer
-    // owns the line endings.
-    if page.blocks.is_empty() && !out.trim().is_empty() {
-        page.blocks.push(RawBlock::Text(std::mem::take(&mut out)));
-    }
-
-    page.title = title.trim().to_string();
-    if page.title.is_empty() { page.title = base.to_string(); }
-    Ok(page)
+    Ok(copied)
 }
 
-/// Take what the parser made of the page and fetch the pictures it names,
-/// now deciding whether they are too big or corrupt to show.
-fn fill_in_images(raw: RawPage, _base: &str, servers: &Servers) -> Page {
-    use std::io::Read;
-
-    let agent = http::agent(servers.clone());
-    // Choose ahead so we only make the HTTP requests where we intend to use
-    // what came back.
-    let mut blocks: Vec<Block> = Vec::with_capacity(raw.blocks.len());
-    for block in raw.blocks {
-        match block {
-            RawBlock::Text(text) => blocks.push(Block::Text(text)),
-            RawBlock::Image(url, alt) => {
-                let _ = alt; // An alt text is a page the browser cannot show anyway.
-                let fetch = || -> Result<Canvas> {
-                    let response = agent.get(&url).call().with_context(|| format!("the picture at {url}"))?;
-                    let status = response.status().as_u16();
-                    if status != 200 {
-                        anyhow::bail!("the picture at {url} answered {status}");
-                    }
-                    let bytes = response.into_body().into_reader();
-                    let mut buf = Vec::with_capacity(64 * 1024);
-                    bytes.take(6 * 1024 * 1024).read_to_end(&mut buf)?;
-                    let canvas = Canvas::from_reader(&buf)?;
-                    fit_image(canvas)
-                };
-                match fetch() {
-                    Ok(canvas) => blocks.push(Block::Image(canvas)),
-                    Err(e) => {
-                        let said = format!("（图片无法显示：{e:#}）");
-                        blocks.push(Block::Text(said));
-                    }
-                }
-            }
-        }
-    }
-    Page { title: raw.title, blocks, links: raw.links }
-}
-
-/// Shrink a decoded picture to what the screen can hold, keeping its
-/// proportions, never bigger than [`IMAGE_MAX_W`] by [`IMAGE_MAX_H`].
-fn fit_image(img: Canvas) -> Result<Canvas> {
-    let (w, h) = (img.w, img.h);
-    if img.w == 0 || img.h == 0 {
-        anyhow::bail!("the picture is empty");
-    }
-    let scale = ((IMAGE_MAX_W as f32) / w as f32).min((IMAGE_MAX_H as f32) / h as f32).min(1.0);
-    let (nw, nh) = ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32);
-    if (nw, nh) == (w, h) {
-        return Ok(img);
-    }
-    let mut out = Canvas::new(nw, nh);
-    out.blit_scaled(&img, nw as f32, nh as f32);
-    Ok(out)
+/// The names the Adreno driver asks the firmware loader for.
+///
+/// The shader engine's `_sqe.fw` and management unit's `_gmu.bin` were the
+/// whole list on the GPUs of the first devices; the newer ones (gen80000 and
+/// on) also ask for an `_aqe.fw`, and every generation's `_zap.` image is
+/// worth having: without it the driver takes the path up, but a later stage
+/// fails or the node stops opening.
+fn is_gpu_firmware(name: &str) -> bool {
+    name.ends_with("_sqe.fw")
+        || name.ends_with("_aqe.fw")
+        || name.starts_with("gmu_gen")
+        || name.ends_with("_gmu.bin")
+        || name.contains("_zap.")
 }

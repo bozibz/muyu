@@ -56,12 +56,6 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
-    /// The browser's Home address and the size it draws new pages, left
-    /// out while they are still at their defaults.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_zoom: Option<f32>,
     /// A computer connected over USB gets a root shell over adb.
     pub adb: bool,
     /// The WLAN's switch is on, and the WLAN comes on again with the
@@ -148,8 +142,6 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
-            browser_home: (!state.browser_home.is_empty()).then(|| state.browser_home.clone()),
-            browser_zoom: (state.browser_default_zoom != 1.0).then_some(state.browser_default_zoom),
             adb: state.adb,
             wlan: state.wlan_on,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
@@ -214,13 +206,6 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
-        if let Some(home) = &self.browser_home {
-            state.browser_home = home.clone();
-        }
-        if let Some(zoom) = self.browser_zoom {
-            state.browser_default_zoom = zoom;
-            state.browser.zoom = zoom;
-        }
         state.adb = self.adb;
         state.wlan_on = self.wlan;
         state.check_signature = self.install.check_signature;

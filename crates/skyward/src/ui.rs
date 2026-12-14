@@ -43,11 +43,12 @@ use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
     FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources,
     Missing, MountFailure, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target,
-    Touch, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS, INSTALL_UNFINISHED, USB_DRIVE,
+    Touch, UsbDrive, UsbLink, WebOut, WebStanding, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS, FRAME_HEIGHT, FRAME_WIDTH, INSTALL_UNFINISHED, USB_DRIVE,
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::{Keeper, Kept};
 use skyward_ui::surface::kms::KmsSurface;
+use skyward_ui::lang::tri;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
 use skyward_vab::{Merge, Standing};
 use std::collections::{BTreeSet, VecDeque};
@@ -55,7 +56,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long init may take to hand the USB port to another function: the
@@ -1343,7 +1345,23 @@ struct Pages<'a> {
     fastboot: bool,
     port_at: Instant,
     /// Fetching the page the browser page asks for.
-    browser: Option<browser::Worker>,
+    /// The browser engine, once its runtime is in place and it is started.
+    browser: Option<browser::Host>,
+    /// Fetching and unpacking the browser's runtime, and starting the engine
+    /// from it, before the page can ask it for anything.
+    web_worker: Option<WebWorker>,
+    /// The page asked for the engine and is waiting for its runtime.
+    web_pending: bool,
+    /// When the newest engine frame was handed to the page. The panel is
+    /// drawn at most thirty times a second, so a frame arriving sooner waits
+    /// for a later turn instead of being replaced before it is seen.
+    web_shown: Instant,
+    /// The newest engine frame not yet drawn, when the rate limit held it.
+    web_frame_pending: Option<u32>,
+    /// How many engine frames came in since `web_counted`, to tell the
+    /// engine's own pace in the log.
+    web_frames: u32,
+    web_counted: Instant,
     /// File transfer runs while its switch is on, and offers internal
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
@@ -1650,6 +1668,12 @@ impl<'a> Pages<'a> {
             fastboot,
             port_at,
             browser: None,
+            web_worker: None,
+            web_pending: false,
+            web_shown: Instant::now(),
+            web_frame_pending: None,
+            web_frames: 0,
+            web_counted: Instant::now(),
             transfer,
             sideloading: false,
             misc: bcb::misc(),
@@ -1856,6 +1880,11 @@ impl<'a> Pages<'a> {
             self.app.set_fastboot(running, link);
             self.port_at = Instant::now();
         }
+        // The browser page takes the engine's news before the page is drawn,
+        // so the frame that just came is the one that goes to the panel.
+        if self.app.screen() == Screen::Web {
+            self.web_poll();
+        }
         let (lit, shown) = self.show(now)?;
         self.wait(sleeper, uevents, now, lit, shown)?;
         let now = monotonic_ms();
@@ -1899,7 +1928,7 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
-        self.browser_told(now)?;
+        self.web_told();
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
@@ -2066,6 +2095,11 @@ impl<'a> Pages<'a> {
         // A resting panel turns off once its rest is over.
         let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
         let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000)) };
+        // A page being read paints on the engine's own clock: a frame is
+        // worth a look the moment it lands, not after the next whole second
+        // the loop would otherwise sleep.
+        let running = self.app.screen() == Screen::Web && self.browser.is_some();
+        let timeout = if running { timeout.min(16) } else { timeout };
         sleeper.allow(self.may_sleep()?);
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(i) = &self.installer {
@@ -2533,14 +2567,142 @@ impl Pages<'_> {
         Ok(())
     }
 
-    /// How the fetch of the page the browser asked for has come out.
-    fn browser_told(&mut self, now: u64) -> Result<()> {
-        let told = self.browser.as_ref().map(browser::Worker::events).unwrap_or_default();
-        for result in told {
-            self.app.browser_loaded(result, now);
+    /// Take the browser engine's news, and hand its newest frame to the
+    /// page.
+    ///
+    /// A frame is valid until the engine is polled again, so its pixels are
+    /// copied here, before the next poll: the page draws them later in the
+    /// turn.
+    fn web_poll(&mut self) {
+        let Some(host) = &mut self.browser else {
+            return;
+        };
+        let events = match host.poll() {
+            Ok(events) => events,
+            Err(e) => {
+                self.app.web_failed(format!("{e:#}"));
+                self.browser = None;
+                return;
+            }
+        };
+        let mut closed = false;
+        let mut newest = None;
+        let mut received = false;
+        for event in events {
+            match event {
+                // Only the newest frame of a batch is drawn: the ones before
+                // it would be replaced before the panel sees them.
+                browser::Event::Frame { sequence } => {
+                    newest = Some(sequence);
+                    received = true;
+                }
+                browser::Event::Status { progress, can_back, can_forward, uri } => {
+                    self.app.web_status(progress, can_back, can_forward, uri);
+                }
+                browser::Event::Error(why) => self.app.web_error(why),
+                browser::Event::Keyboard { show, purpose } => {
+                    self.app.web_keyboard(show, purpose.min(u8::MAX as u32) as u8);
+                }
+                // The engine's own downloads land in the phone's Download
+                // folder, and the page lists them as they come.
+                browser::Event::Download(download) => {
+                    let running = matches!(download.stage, browser::DownloadStage::Started | browser::DownloadStage::Progress);
+                    self.app.web_download(download.id, download.name.clone(), download.percent, download.total_kib, download.got_kib, running);
+                }
+                browser::Event::Cleared(outcome) => {
+                    if let Err(why) = outcome {
+                        self.app.web_error(why);
+                    }
+                }
+                browser::Event::Closed { reason } => {
+                    closed = true;
+                    self.app.web_closed(reason);
+                }
+            }
+        }
+        if let Some(sequence) = newest {
+            self.web_frame_pending = Some(sequence);
+        }
+        if received {
+            self.web_frames += 1;
+            if self.web_counted.elapsed() >= std::time::Duration::from_secs(2) {
+                let seconds = self.web_counted.elapsed().as_secs_f32().max(0.5);
+                eprintln!("web fps {:.1}", self.web_frames as f32 / seconds);
+                self.web_frames = 0;
+                self.web_counted = Instant::now();
+            }
+        }
+        if let Some(sequence) = self.web_frame_pending {
+            if self.web_shown.elapsed() >= std::time::Duration::from_millis(16) {
+                let (w, h) = host.frame_size();
+                if (w, h) == (FRAME_WIDTH, FRAME_HEIGHT) {
+                    self.app.web_frame_copied(sequence, host.frame(sequence));
+                    self.web_shown = Instant::now();
+                }
+                self.web_frame_pending = None;
+            }
+        }
+        if closed {
+            self.browser = None;
+            self.web_frame_pending = None;
+        }
+    }
+
+    /// What fetching, unpacking and starting the engine has said since the
+    /// last turn.
+    fn web_told(&mut self) {
+        let Some(worker) = &mut self.web_worker else {
+            return;
+        };
+        let mut tolds = Vec::new();
+        let mut gone = false;
+        loop {
+            match worker.events.try_recv() {
+                Ok(told) => tolds.push(told),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        let mut ready = None;
+        let mut failed = None;
+        for told in tolds {
+            match told {
+                WebTold::Step(step) => self.app.web_stage(web_standing(step)),
+                WebTold::Ready(host) => ready = Some(host),
+                WebTold::Failed(why) => failed = Some(why),
+            }
+        }
+        if let Some(host) = ready {
+            self.web_worker = None;
+            self.web_pending = false;
+            self.browser = Some(host);
+            self.app.web_ready();
+            let url = self.app.state.web.uri.clone();
+            self.web_send(browser::Out::Open(url));
+        } else if let Some(why) = failed {
+            self.web_worker = None;
+            self.web_pending = false;
+            self.app.web_failed(why);
+        } else if gone {
+            self.web_worker = None;
+            self.web_pending = false;
+            self.app.web_failed("the browser runtime's thread went away".into());
+        }
+    }
+
+    /// Tell the engine something, and say on the page when it could not be
+    /// told.
+    fn web_send(&mut self, out: browser::Out) {
+        let Some(host) = &mut self.browser else {
+            return;
+        };
+        if let Err(e) = host.send(out) {
+            self.app.web_error(format!("{e:#}"));
             self.browser = None;
         }
-        Ok(())
     }
 
     /// What the WLAN told; its page scans again now and then while it
@@ -3064,10 +3226,57 @@ impl Pages<'_> {
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
             Effect::Wlan(on) => wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off }),
-            Effect::Browse { url } => {
-                // A new address takes over from one still being read. Dropping
-                // the old worker stops its result from reaching the page.
-                self.browser = Some(browser::Worker::start(url, self.servers.clone())?);
+            // The browser page runs the engine from a runtime package that
+            // is fetched the first time it is needed. The engine is only
+            // started when it is not running, and an engine already running
+            // keeps the page it has.
+            Effect::WebStart { url: _ } => {
+                if self.browser.is_none() && !self.web_pending {
+                    self.web_pending = true;
+                    self.web_worker = Some(WebWorker::start(self.app.state.data.storage_open(), self.servers.clone()));
+                    self.app.web_preparing();
+                }
+            }
+            // A touch or a control: the engine answers with status and
+            // frames, which the next turn takes.
+            Effect::WebSend(out) => {
+                if self.browser.is_some() {
+                    self.web_send(browser_out(out));
+                }
+            }
+            // Stopping the page: the engine stops loading, and a runtime
+            // still downloading is given up on.
+            Effect::WebStop => {
+                if self.browser.is_some() {
+                    self.web_send(browser::Out::Stop);
+                }
+                if self.web_pending {
+                    self.web_pending = false;
+                    if let Some(worker) = self.web_worker.take() {
+                        worker.stop();
+                    }
+                    let why = self
+                        .app
+                        .state
+                        .lang
+                        .pick(tri("已停止下载浏览器运行时", "已停止下載瀏覽器執行環境", "Stopped fetching the browser runtime"))
+                        .to_string();
+                    self.app.web_stage(WebStanding::Stopped(why));
+                }
+            }
+            // Closing: the engine is stopped and the memory it held let go.
+            Effect::WebClose => {
+                if let Some(host) = self.browser.take()
+                    && let Err(e) = host.close()
+                {
+                    self.app.web_error(format!("{e:#}"));
+                }
+                if let Some(worker) = self.web_worker.take() {
+                    worker.stop();
+                }
+                self.web_pending = false;
+                self.web_frame_pending = None;
+                self.app.web_closed(None);
             }
             Effect::ScanWlan => {
                 self.scanned_at = Instant::now();
@@ -3601,6 +3810,97 @@ impl Pages<'_> {
             self.app.report(&format!("{e:#}"), now);
         }
         Ok(())
+    }
+}
+
+/// What fetching, unpacking and starting the browser's runtime says to the
+/// loop.
+enum WebTold {
+    /// How far the runtime has come.
+    Step(browser::Step),
+    /// The engine is started from the runtime, in its jail.
+    Ready(browser::Host),
+    /// The runtime could not be fetched or unpacked, or the engine could not
+    /// be started, and why.
+    Failed(String),
+}
+
+/// Fetching and unpacking the browser's runtime, and starting the engine
+/// from it, on a thread of its own: the jail's diagnosis and the engine's
+/// start take long enough that the page would show them as a freeze.
+struct WebWorker {
+    events: mpsc::Receiver<WebTold>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WebWorker {
+    /// Fetch the runtime, for a data partition open or not, unpack it, and
+    /// start the engine from it.
+    fn start(data_open: bool, servers: Servers) -> WebWorker {
+        let (tx, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = stop.clone();
+        let base = browser::base(data_open);
+        let thread = std::thread::Builder::new()
+            .name("browser-runtime".into())
+            .spawn(move || {
+                let outcome = {
+                    let mut told = |step: browser::Step| {
+                        let _ = tx.send(WebTold::Step(step));
+                    };
+                    browser::prepare(&base, servers, &stopper, &mut told).and_then(|()| browser::Host::open(&base, data_open))
+                };
+                let told = match outcome {
+                    Ok(host) => WebTold::Ready(host),
+                    Err(e) => WebTold::Failed(format!("{e:#}")),
+                };
+                let _ = tx.send(told);
+            })
+            .expect("a browser-runtime thread");
+        WebWorker { events, stop, thread: Some(thread) }
+    }
+
+    /// Give up on the fetch: the download stops at its next piece, and the
+    /// engine is never started.
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for WebWorker {
+    fn drop(&mut self) {
+        // The download notices the stop at its next piece, but a stalled
+        // socket may take a while to: the thread is let go rather than
+        // joined, so giving up on the runtime does not hold the page's turn.
+        self.stop();
+        let _ = self.thread.take();
+    }
+}
+
+/// The browser runtime's steps, as the page says them.
+fn web_standing(step: browser::Step) -> WebStanding {
+    match step {
+        browser::Step::Fetching { done, total } => WebStanding::Fetching { done, total },
+        browser::Step::Unpacking => WebStanding::Unpacking,
+        browser::Step::Ready => WebStanding::Prepared,
+    }
+}
+
+/// What the page asks of the engine, as the engine hears it.
+fn browser_out(out: WebOut) -> browser::Out {
+    match out {
+        WebOut::Open(url) => browser::Out::Open(url),
+        WebOut::Back => browser::Out::Back,
+        WebOut::Forward => browser::Out::Forward,
+        WebOut::Reload => browser::Out::Reload,
+        WebOut::Stop => browser::Out::Stop,
+        WebOut::CancelDownload(id) => browser::Out::CancelDownload(id),
+        WebOut::Key(ch) => browser::Out::Key(ch),
+        WebOut::TouchDown { x, y, id } => browser::Out::TouchDown(browser::Touch { x: x.into(), y: y.into(), id }),
+        WebOut::TouchMove { x, y, id } => browser::Out::TouchMove(browser::Touch { x: x.into(), y: y.into(), id }),
+        WebOut::TouchUp { x, y, id } => browser::Out::TouchUp(browser::Touch { x: x.into(), y: y.into(), id }),
+        WebOut::Close => browser::Out::Close,
     }
 }
 

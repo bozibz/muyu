@@ -40,7 +40,6 @@ use std::collections::BTreeSet;
 mod act;
 mod avb;
 mod backup;
-mod browser;
 mod brightness;
 mod decrypt;
 mod draw;
@@ -69,12 +68,12 @@ mod terminal;
 mod testing;
 mod typing;
 mod update;
+mod web;
 mod wipe;
 mod wlan;
 
 pub use avb::*;
 pub use backup::*;
-pub use browser::*;
 pub use brightness::*;
 pub use decrypt::*;
 pub use entry::*;
@@ -92,6 +91,7 @@ pub use state::*;
 pub use systems::*;
 pub use terminal::*;
 pub use update::*;
+pub use web::*;
 pub use wipe::*;
 pub use wlan::*;
 
@@ -139,11 +139,6 @@ pub enum Screen {
     Avb,
     /// The Magisk/KernelSU modules the installed system keeps.
     Modules,
-    /// The browser the desktop opens to read the web: its address bar up
-    /// under the status bar, and the text of the page at it.
-    Browser,
-    /// The browser's own settings: its Home address and page size.
-    BrowserSettings,
     Files,
     /// One file, and what can be done with it.
     FileInfo,
@@ -233,6 +228,8 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    /// The browser: an address bar, its controls, and the engine's page.
+    Web,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,34 +354,6 @@ pub enum Action {
     SystemSize(usize),
     /// A key of the on-screen keyboard.
     Type(Cap),
-    /// Tap the address bar to bring the keyboard up for typing.
-    BrowserFocus,
-    /// Go to what the address the bar shows names.
-    BrowserGo,
-    /// Go to the address before this one.
-    BrowserBack,
-    /// Go to the address after this one.
-    BrowserForward,
-    /// Read the address shown again.
-    BrowserRefresh,
-    /// Open the browser's own start page.
-    BrowserHome,
-    /// Draw the page larger.
-    BrowserZoomIn,
-    /// Draw the page smaller.
-    BrowserZoomOut,
-    /// Tap the Home field of the browser settings.
-    BrowserHomeFocus,
-    /// Put the default Home address back.
-    BrowserHomeReset,
-    /// Make the default page size larger.
-    BrowserZoomDefaultIn,
-    /// Make the default page size smaller.
-    BrowserZoomDefaultOut,
-    /// Put the default page size back to 100%.
-    BrowserZoomDefaultReset,
-    /// Follow the link at this place in the links the browser page shows.
-    LinkGo(usize),
     /// A key of the terminal's row above the keyboard.
     TermKey(TermKey),
     /// A part of the editor page: a key of its rows above the keyboard, a
@@ -517,6 +486,31 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
+    /// Put the keys up for the browser's address bar.
+    WebOpen,
+    /// Put the keys away, whichever field asked for them.
+    WebKeysOff,
+    /// Show the engine's downloads over the page, or put them away.
+    WebDownloads,
+    /// Call off the browser's download of this id.
+    WebDownloadCancel(u32),
+    /// Go back one page in the browser.
+    WebBack,
+    /// Go forward one page in the browser.
+    WebForward,
+    /// Load the browser's address again.
+    WebReload,
+    /// Stop the browser loading.
+    WebStop,
+    /// Close the browser and leave its page.
+    WebClose,
+    /// A finger on the browser's picture: the press, the moves and the lift
+    /// are the runtime's to send, at the point the finger is on.
+    WebTouch,
+    /// Bring the compact bar back over the page after it slid away.
+    WebBar,
+    /// Pick a character the Chinese input offered.
+    ImePick(char),
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }
@@ -755,9 +749,6 @@ pub enum Effect {
     /// with comes back with [`App::wlan_joined`].
     JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret, hidden: bool },
     LeaveWlan,
-    /// A page the browser wants to read, as its address names: the runtime
-    /// fetches it and gives it back with [`App::browser_loaded`].
-    Browse { url: String },
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
     CheckUpdate,
@@ -776,6 +767,15 @@ pub enum Effect {
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
     Merge,
+    /// Show the browser: fetch and unpack its runtime if it is not on the
+    /// phone yet, then start the engine on `url`.
+    WebStart { url: String },
+    /// Tell the browser's engine what the page asks of it.
+    WebSend(WebOut),
+    /// Stop the browser loading, but keep the engine running.
+    WebStop,
+    /// Close the browser's engine.
+    WebClose,
 }
 
 enum Drag {
@@ -816,6 +816,9 @@ enum Drag {
     /// A finger that landed just after the panel lit; nothing it does
     /// counts until it lifts.
     Waking,
+    /// A finger on the browser's picture, at the logical `x`, `y` of the
+    /// engine's 360 by 700 page it was last sent.
+    Web { x: f32, y: f32, id: u8 },
 }
 
 /// A finger on a key of the on-screen keyboard or of the row above it.
@@ -1328,6 +1331,13 @@ pub struct App {
     /// scrolled and where the keys are on it.
     stack: Vec<(Screen, f32, Focus)>,
     frame: Option<Frame>,
+    /// The engine's newest frame, which the browser page draws while it
+    /// runs; none until the engine sends one.
+    web_frame: Option<WebFrame>,
+    /// The fingers on the browser's picture besides the first, at the
+    /// points of the engine's own page they were last sent: none where a
+    /// finger is not down.
+    web_fingers: [Option<(i16, i16)>; 2],
     /// The controls of the page drawn, in the order the keys go through
     /// them.
     spots: Option<Vec<Spot>>,
@@ -1504,6 +1514,8 @@ impl App {
             state: State::default(),
             stack,
             frame: None,
+            web_frame: None,
+            web_fingers: [None; 2],
             spots: None,
             // The touchscreen may run from the partitions fastboot leaves
             // out, so its page starts worked with the keys.

@@ -43,7 +43,7 @@ pub(super) fn sidebar_section(screen: Screen, of_restore: bool) -> Option<Screen
         | Screen::TimeZones(_)
         | Screen::SkywardUpdate => Some(Screen::Settings),
         Screen::Reboot => Some(Screen::Reboot),
-        Screen::Home | Screen::Search | Screen::Fastboot | Screen::CantStart | Screen::Unhandled | Screen::Avb | Screen::Modules | Screen::Browser | Screen::BrowserSettings => None,
+        Screen::Home | Screen::Search | Screen::Fastboot | Screen::CantStart | Screen::Unhandled | Screen::Avb | Screen::Modules | Screen::Web => None,
     }
 }
 
@@ -291,7 +291,7 @@ impl App {
                 sp.row_press = None;
             }
             if sp.frame.is_none() {
-                let cx = Ctx { t: &t, f, info, state: &self.state, term, band: None };
+                let cx = Ctx { t: &t, f, info, state: &self.state, term, band: None, web: None };
                 let frame = pages::home_with_active(&cx, desired_active);
                 sp.height = frame.height(&t);
                 sp.frame = Some(frame);
@@ -328,7 +328,7 @@ impl App {
             let (x, y, rw, rh) = row_part(press.rect, page);
             let pressed = t.pressed();
             let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
-            let cx = Ctx { t: &pressed, f, info, state, term, band: Some(band) };
+            let cx = Ctx { t: &pressed, f, info, state, term, band: Some(band), web: None };
             let down = pages::home_with_active(&cx, desired_active).canvas;
             assert_eq!((down.w, down.h), (page.w, page.h), "a sidebar row held down lays out identically");
             sp.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
