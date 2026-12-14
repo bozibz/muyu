@@ -560,6 +560,9 @@ impl Station {
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
         *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
+        // The programs that run outside this process - the browser engine in
+        // its jail above all - find the network's DNS servers only here.
+        write_resolv(&lease.dns);
         let mut link = Link::new(&lease, r.mac);
         // An address kept keeps how far its network was found to reach; a
         // new one has it looked at.
@@ -667,6 +670,9 @@ impl Station {
             self.tell.tell(Report::Traffic(Traffic::default()));
         }
         self.servers.lock().expect("the DNS servers are not held by a thread that panicked").clear();
+        // With the network left, the servers it gave are gone from the file
+        // as they are from here.
+        let _ = std::fs::remove_file("/etc/resolv.conf");
     }
 
     fn timers(&mut self) {
@@ -873,4 +879,12 @@ fn end(child: &mut Child, control: Option<&Control>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Write the network's DNS servers where programs that are not this process
+/// look for them, one a line, as Android's own resolv.conf stands: the
+/// browser engine in its jail reads this file and nothing else.
+fn write_resolv(dns: &[Ipv4Addr]) {
+    let text: String = dns.iter().map(|ip| format!("nameserver {ip}\n")).collect();
+    let _ = std::fs::write("/etc/resolv.conf", text);
 }
