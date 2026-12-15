@@ -968,6 +968,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     extract_script()?;
     shell_at_sbin()?;
+    toolbox_at_sbin()?;
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
     detach_once(ctx)?;
@@ -1040,6 +1041,35 @@ fn shell_at_sbin() -> Result<()> {
     let dir = link.parent().expect("the link is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     symlink(SHELL, link).with_context(|| format!("link {SBIN_SHELL} to {SHELL}"))
+}
+
+/// Give scripts the standard commands a stock recovery answers from its own
+/// recovery binary, as dd, od and tr: Skyward's binary runs none of them, so
+/// every link to it that names a toybox applet is pointed at toybox instead.
+fn toolbox_at_sbin() -> Result<()> {
+    let toybox = Path::new("/system/bin/toybox");
+    let Ok(out) = std::process::Command::new(toybox).output() else { return Ok(()) };
+    let applets: HashSet<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect();
+    let ours: HashSet<&str> = skyward_config::ramdisk::COMMANDS.iter().filter_map(|c| c.rsplit('/').next()).collect();
+    let mut linked = Vec::new();
+    for entry in fs::read_dir("/system/bin").context("read /system/bin")?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if ours.contains(name) || !applets.contains(name) {
+            continue;
+        }
+        let is_recovery = fs::read_link(entry.path()).is_ok_and(|t| t == Path::new("recovery") || t == Path::new("/system/bin/recovery"));
+        if !is_recovery {
+            continue;
+        }
+        fs::remove_file(entry.path()).with_context(|| format!("take away the link to {name}"))?;
+        symlink(toybox, entry.path()).with_context(|| format!("link {name} to toybox"))?;
+        linked.push(name.to_string());
+    }
+    if !linked.is_empty() {
+        kmsg(&format!("install: scripts run {} from toybox", linked.join(", ")))?;
+    }
+    Ok(())
 }
 
 /// A line one of the install script's outputs gave.
