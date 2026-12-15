@@ -494,15 +494,21 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     for s in services.iter().filter(|s| !s.oneshot) {
         let Some(pid) = running(&s.path) else { continue };
         let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
-        for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
-            if let MMapPath::Path(p) = map.pathname {
-                files.insert(p);
-            }
-        }
-        for fd in process.fd().with_context(|| format!("read the files {} has open", s.path))? {
-            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {} has open", s.path))?.target {
-                files.insert(p);
-            }
+        files.extend(used_files(&process).with_context(|| format!("read the files {} uses", s.path))?);
+    }
+    // A program a service started has files of the installed system too,
+    // and so may one that is no service: whatever holds a partition keeps
+    // it from coming off whole, so its files are kept as well.
+    let mut holding = BTreeSet::new();
+    for m in mounted {
+        let number = skyward_block::devnum(&m.device)?;
+        holding.extend(skyward_block::mount::holding(number)?.into_iter().map(|(pid, _)| pid));
+    }
+    for pid in holding {
+        let Ok(process) = Process::new(pid) else { continue };
+        // It may end while it is read, as a short-lived child does.
+        if let Ok(used) = used_files(&process) {
+            files.extend(used);
         }
     }
     let mut busy: Vec<PathBuf> = Vec::new();
@@ -518,6 +524,22 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(busy)
+}
+
+/// The files `process` has mapped or open.
+fn used_files(process: &Process) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for map in process.maps().context("read its mappings")? {
+        if let MMapPath::Path(p) = map.pathname {
+            files.push(p);
+        }
+    }
+    for fd in process.fd().context("read the files it has open")? {
+        if let FDTarget::Path(p) = fd.context("read a file it has open")?.target {
+            files.push(p);
+        }
+    }
+    Ok(files)
 }
 
 /// Map `path` whole and lock the mapping: its pages then stay in memory

@@ -484,8 +484,14 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
         if busy.contains(&m.mount_point) {
             mount::umount_detach_over(&m.mount_point)?;
         } else {
-            mount::umount_over(&m.mount_point)?;
-            snapshots::unmap_snapshot(&m.partition)?;
+            match mount::umount_over(&m.mount_point) {
+                Ok(()) => snapshots::unmap_snapshot(&m.partition)?,
+                // A program took a file of it after the files in use were
+                // looked for: it goes off the tree with that file still
+                // open, as one whose files were kept does.
+                Err(e) => mount::umount_detach_over(&m.mount_point)
+                    .with_context(|| format!("{e:#}, and taking {} off the tree did not work either", m.mount_point.display()))?,
+            }
         }
     }
     Ok(())
