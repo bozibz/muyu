@@ -70,7 +70,6 @@ pub const ENTRIES: &[Entry] = &[
         same("quchuavbjiayan qcvjy avb verity verification vbmeta yanzheng yz"),
     ),
     entry(tri("模块管理", "模組管理", "Modules"), ADVANCED, Screen::Modules, same("mokuai guanli mkgl modules magisk kernelsu")),
-    entry(tri("浏览器", "瀏覽器", "Browser"), HOME, Screen::Web, same("liulanqi llq browser web")),
     entry(SETTINGS, HOME, Screen::Settings, keys::SETTINGS),
     entry(texts::settings::DARK_MODE, SETTINGS, Screen::Settings, keys::DARK_MODE),
     entry(texts::settings::SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, keys::BRIGHTNESS),

@@ -100,6 +100,13 @@ impl Jail {
             ("XDG_DATA_HOME".to_owned(), "/profile/data".to_owned()),
             ("XDG_RUNTIME_DIR".to_owned(), "/tmp".to_owned()),
             ("PATH".to_owned(), "/usr/bin:/usr/local/bin:/bin".to_owned()),
+            // The engine draws without the phone's GPU, whose driver it does
+            // not match here: the software rasteriser of its own runtime is
+            // slower but does not take the display down with it.
+            ("LIBGL_ALWAYS_SOFTWARE".to_owned(), "1".to_owned()),
+            ("GALLIUM_DRIVER".to_owned(), "llvmpipe".to_owned()),
+            ("MESA_LOADER_DRIVER_OVERRIDE".to_owned(), "llvmpipe".to_owned()),
+            ("WEBKIT_DISABLE_COMPOSITING_MODE".to_owned(), "1".to_owned()),
             ("LANG".to_owned(), "C.UTF-8".to_owned()),
         ];
         if self.hook.is_some() {
