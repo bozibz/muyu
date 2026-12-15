@@ -319,9 +319,24 @@ fn read_details(cfg: &DeviceConfig, info: &mut skyward_info::DeviceInfo, told: &
     Ok(())
 }
 
+/// Set the charger's current limits, when the phone's configuration names
+/// them: the recovery runs none of Android's PD policy, so a fast charger
+/// stays at the chip's default low current.
+fn set_charge_limits(cfg: &DeviceConfig) {
+    let Some(battery) = &cfg.battery else { return };
+    for (path, value) in [
+        ("/sys/class/power_supply/usb/input_current_limit", battery.input_current),
+        ("/sys/class/power_supply/battery/constant_charge_current", battery.charge_current),
+    ] {
+        let Some(value) = value else { continue };
+        if let Err(e) = fs::write(path, value.to_string()) {
+            let _ = skyward_sys::kmsg(&format!("the charger limit at {path} did not take {value}: {e}"));
+        }
+    }
+}
+
 /// How far a computer has the USB port, as the port's controller tells.
-fn usb_link() -> Result<UsbLink> {
-    let controller = skyward_sys::prop("sys.usb.controller").context("init names no USB controller")?;
+fn usb_link() -> Result<UsbLink> {    let controller = skyward_sys::prop("sys.usb.controller").context("init names no USB controller")?;
     let path = Path::new("/sys/class/udc").join(controller).join("state");
     let state = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     Ok(match state.trim() {
@@ -1484,7 +1499,18 @@ impl<'a> Pages<'a> {
             surface.settle()?;
         }
         eprintln!("display {}", surface.describe());
-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone(), cfg.touch.device.clone(), cfg.touch.rotation)?;
+        // A touch controller the earlier run left reading raw frames is put
+        // back to its plain reporting for a moment first: told to read raw
+        // frames again on top of that, it answers nothing.
+        let mut touch_writes = cfg.touch.writes.clone();
+        if skyward_sys::runs_again() {
+            for write in &cfg.touch.writes {
+                touch_writes.insert(0, skyward_config::Write { path: write.path.clone(), value: "0".into() });
+            }
+        }
+        let inputs = Inputs::open(w, h, touch_writes, cfg.touch.device.clone(), cfg.touch.rotation)?;
+        // The charger's own limits, if the phone's configuration names them.
+        set_charge_limits(cfg);
         let started = Instant::now();
         let control = Control::open()?;
         let haptics = match cfg.haptics.as_ref().map(Haptics::open).transpose() {
@@ -1904,6 +1930,9 @@ impl<'a> Pages<'a> {
         if uevents.heard()? {
             self.readings.ask();
             self.asked = Some(Instant::now());
+            // A charger went in or out: its limits are set again, since the
+            // charger chip starts from its own defaults each time.
+            set_charge_limits(self.cfg);
         }
         let mut drive_told = None;
         if self.drive_at.elapsed().as_secs() >= 1 {

@@ -61,6 +61,10 @@ pub struct DeviceConfig {
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
+    /// The charger's current limits, on phones whose fast charging Android's
+    /// own policy manages and a recovery does not.
+    #[serde(default)]
+    pub battery: Option<Battery>,
     /// The recovery's own logd, on phones whose recovery leaves out
     /// libraries it needs.
     #[serde(default)]
@@ -252,6 +256,19 @@ fn from_the_top(path: &Path) -> bool {
 /// its click, a waveform its driver keeps or one made from samples at the
 /// motor's resonant frequency, which the driver plays as they are given,
 /// and the ticks of the screen going off by the power key, made too.
+/// The charger's current limits while the recovery runs, in microamperes:
+/// the recovery runs none of Android's PD policy, so a fast charger stays at
+/// the chip's default low current.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Battery {
+    /// What the port may draw, written to the charger's input limit.
+    #[serde(default)]
+    pub input_current: Option<u32>,
+    /// What the battery may take, written to its constant charge current.
+    #[serde(default)]
+    pub charge_current: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Haptics {
     /// The driver's number for a click waveform it keeps, on phones whose

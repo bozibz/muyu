@@ -139,6 +139,13 @@ partitions = ["esp", "win"]
 # A UEFI payload is a few megabytes; the installed system's kernel is not.
 max_kernel = 16777216
 
+[battery]
+# The recovery runs none of Android's PD policy, so the fast charger stays at
+# the chip's default low current: these are the limits written instead, in
+# microamperes (2 A: about 18 W at the 9 V the charger negotiates).
+input_current = 2000000
+charge_current = 2000000
+
 # The update server the stock updater of the Chinese system asks.
 [update]
 server = "https://update.miui.com/updates/miotaV3.php"
