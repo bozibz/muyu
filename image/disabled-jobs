@@ -1,0 +1,37 @@
+# launchd jobs that do harm when they run on this tablet: a crash or respawn loop, a hang of their clients, a lasting drain
+# of resources, a kernel fault from hardware that is not there, or a request the user cannot meet. Each line names the harm.
+# A job runs in the system domain, or with gui/ in front in each account's session. Disabled, a job is never loaded and a
+# client's lookup of its services fails at once. Missing hardware alone is no reason: Macs without Touch ID, NFC or a modem run
+# these daemons, which find no device and answer so, and their clients take that answer.
+#
+# Aligned with erhai (0.14.0+ / Z53 B7):
+#   - gui/com.apple.campo MUST stay enabled so Spotlight UI and Applications (Apps.app) keep working.
+#   - com.apple.PerfPowerServices, PerfPowerServicesExtended, and powerlogHelperd MUST stay enabled
+#     (and PerfPowerServices is removed from k27-deny-exec in Sample.plist to end 10s respawn/PM hangs).
+#   - com.apple.security.cryptexd stays enabled (disabling it compounded secinitd lookup churn).
+#   - com.apple.msrpc.* stays enabled (no harm on this tablet).
+#   - com.apple.AppSSODaemon is DISABLED (Z64a): on macOS 27.3 it SIGABRTs inside
+#     -[PODaemonCoreProcess initForBaseSystem:] (+[NSString stringWithUTF8String:]) and launchd
+#     throttles it to 320 s, deadlocking Safari/CFNetwork inside
+#     AppSSOProtocol::_canHandleTask -> SOServiceConnection configurationWithCompletion:.
+#   - biometrickitd, nfcd, seld, CommCenter stay enabled (disabling biometrickitd caused coreauthd lookup storms).
+
+com.apple.watchdogd  # Apple's IOWatchdog is not on this board, and the kernel panics when watchdogd exits
+com.apple.mobileactivationd  # crashes validating a factory identity (UIK, UCRT) only Apple hardware carries; lskdd and App Store hang on it
+com.apple.prngseedd  # seputil finds no Secure Enclave and exits; respawned 113 times in 25 minutes
+com.apple.security.xprotectd  # exits at once without the EndpointSecurity driver; respawned 140 times in 25 minutes
+com.apple.endpointsecurity.endpointsecurityd  # same driver; respawned 46 times in 25 minutes
+
+# MobileGestalt answers DeviceSupportsGenerativeModelSystems true on every Mac that is not a virtual machine, so macOS counts
+# this tablet eligible for Apple Intelligence. These two would download its foundation models, gigabytes built for the Neural
+# Engine; whether they can run on a device without one is not known. Without them the features report their models unavailable.
+com.apple.modelcatalogd  # downloads and tracks the models
+gui/com.apple.ModelCatalogAgent  # same, per account
+
+gui/com.apple.SoftwareUpdateNotificationManager  # a badge and notices for macOS updates, which cannot be installed here
+
+# Wave Z53 B7: suppress background CPU storms observed on Z52 (spindump 290% + mediaanalysisd 236% on ANE-less Mac17,11).
+com.apple.spindump  # heavy stackshot/symbolication storm (native-ktrace-bg-policy only suppresses tailspind)
+gui/com.apple.mediaanalysisd  # background ML media analysis burns 200%+ CPU without an Apple Neural Engine
+gui/com.apple.photoanalysisd  # companion Photos ML analysis without an Apple Neural Engine
+com.apple.AppSSODaemon  # SIGABRT in initForBaseSystem: on macOS 27.3; deadlocks Safari/CFNetwork in AppSSOProtocol::_canHandleTask

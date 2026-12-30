@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Rebuild the official NMV2 Data seed with skip_setup + MuyuIsland app using macOS-native
+# APFS (hdiutil + mount_apfs on a macos-26-intel runner) instead of linux-apfs-rw in KVM.
+# linux-apfs-rw output passes apfsck but macOS apfs.kext refuses to mount it.
+# Outputs:
+#   boot-16k-island-nmv2.img        normal image (data-store-replace=1)
+#   boot-16k-island-nmv2-reset.img  one-time boot that also resets a flattened/self-contained store
+name: nmv2 skip-setup + island seed (8 GB, macOS-native APFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      user:
+        description: Local desktop account name
+        required: true
+        default: muyu
+      password:
+        description: Local desktop account password (offline test device)
+        required: true
+        default: muyu-local
+  push:
+    branches: [ nmv2-skipsetup-macos ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download inputs from bozibz/muyu release
+        run: |
+          set -euo pipefail
+          mkdir -p inputs work
+          # New kernel/driver build (boot-16k.img, sha256 cb755f80...) published by
+          # .github/workflows/muyu-8gb-boot.yml in the muyu-8gb-boot-build release.
+          boot='https://github.com/bozibz/muyu/releases/download/muyu-8gb-boot-build'
+          curl -fL --retry 5 --retry-delay 5 -o inputs/boot-16k.img "$boot/boot-16k.img"
+          echo "cb755f80e86754296c02ebdce7bd56ad516897e61fece35734c98f50959dcae2  inputs/boot-16k.img" | shasum -a 256 -c -
+          base='https://github.com/bozibz/muyu/releases/download/nmv2-skipsetup-inputs'
+          for f in scratch-data-nmv2-ram.img apple-gpu-nmv2.trustcache; do
+            curl -fL --retry 5 --retry-delay 5 -o "inputs/$f" "$base/$f"
+          done
+          shasum -a 256 inputs/*
+
+      - name: Write skip-setup recipe
+        env:
+          SEED_USER: ${{ inputs.user || 'muyu' }}
+          SEED_PASSWORD: ${{ inputs.password || 'muyu-local' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open('recipe.toml', 'w', encoding='utf-8') as f:
+              f.write('[settings]\n')
+              for key, value in (('user', os.environ['SEED_USER']),
+                                 ('password', os.environ['SEED_PASSWORD'])):
+                  f.write(f'{key} = {json.dumps(value)}\n')
+              f.write('auto_login = true\nskip_setup = true\naccessibility_keyboard = true\n'
+                      'disable_lock = true\nkeep_awake = true\nlanguage = "zh-Hans"\nlocale = "zh_CN"\n')
+          PY
+          sed 's/^password = .*/password = "***"/' recipe.toml
+
+      - name: Build MuyuIsland (Dynamic Island) app bundle for arm64
+        run: |
+          set -euo pipefail
+          APP=work/extras/Applications/MuyuIsland.app
+          mkdir -p "$APP/Contents/MacOS" work/extras/Library/LaunchAgents
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun --sdk macosx swiftc -O -sdk "$SDK" -target arm64-apple-macos13.0 \
+            island/main.swift -o "$APP/Contents/MacOS/MuyuIsland" \
+            -framework Cocoa -framework IOKit
+          cp island/Info.plist "$APP/Contents/Info.plist"
+          printf 'APPL????' > "$APP/Contents/PkgInfo"
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --verbose=2 "$APP"
+          cp island/org.muyu.island.plist work/extras/Library/LaunchAgents/org.muyu.island.plist
+          chmod 644 "$APP/Contents/Info.plist" work/extras/Library/LaunchAgents/org.muyu.island.plist
+          chmod 755 "$APP/Contents/MacOS/MuyuIsland"
+          file "$APP/Contents/MacOS/MuyuIsland"
+          lipo -archs "$APP/Contents/MacOS/MuyuIsland"
+          find work/extras -type f -exec ls -la {} \;
+
+      - name: Add boot diagnostics collector to extras
+        run: |
+          set -euo pipefail
+          mkdir -p work/extras/Library/LaunchDaemons work/extras/Library/LaunchAgents
+          cp diag/muyu-diag.sh work/extras/Library/LaunchDaemons/muyu-diag.sh
+          cp diag/org.muyu.diag.plist work/extras/Library/LaunchDaemons/org.muyu.diag.plist
+          cp diag/org.muyu.diag.open.plist work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
+          chmod 755 work/extras/Library/LaunchDaemons/muyu-diag.sh
+          chmod 644 work/extras/Library/LaunchDaemons/org.muyu.diag.plist \
+            work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
+          sh -n work/extras/Library/LaunchDaemons/muyu-diag.sh
+          plutil -lint work/extras/Library/LaunchDaemons/org.muyu.diag.plist
+          plutil -lint work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
+          find work/extras/Library -type f -exec ls -la {} \;
+
+      - name: Rebuild Data seed with macOS-native APFS and assemble boot.img
+        run: |
+          set -euo pipefail
+          sudo python3 tools/nmv2_skipsetup_macos.py \
+            --seed inputs/scratch-data-nmv2-ram.img \
+            --trust inputs/apple-gpu-nmv2.trustcache \
+            --base-boot inputs/boot-16k.img \
+            --recipe recipe.toml \
+            --extras work/extras \
+            --work work \
+            --out boot-16k-island-nmv2.img \
+            --out-reset boot-16k-island-nmv2-reset.img
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-16k-island-nmv2
+          path: |
+            boot-16k-island-nmv2.img
+            boot-16k-island-nmv2-reset.img
+
+      - name: Publish compressed blobs via Git Data API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, time, urllib.error, urllib.request, zlib
+          from pathlib import Path
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          token = os.environ['GH_TOKEN']
+          run_id = os.environ['RUN_ID']
+          branch = 'nmv2-skipsetup-out'
+          api = 'https://api.github.com'
+
+          def request(method, path, data=None, tries=6):
+              body = json.dumps(data).encode() if data is not None else None
+              for attempt in range(tries):
+                  req = urllib.request.Request(api + path, data=body, method=method,
+                      headers={'User-Agent': 'nmv2-ci', 'Accept': 'application/vnd.github+json',
+                               'Authorization': 'Bearer ' + token})
+                  try:
+                      with urllib.request.urlopen(req, timeout=90) as resp:
+                          return json.load(resp) if resp.status != 204 else None
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404 and method == 'GET':
+                          return None
+                      print('HTTP', e.code, 'attempt', attempt, path, flush=True)
+                      if attempt == tries - 1:
+                          raise
+                      time.sleep(min(60, 8 * (attempt + 1)))
+                  except Exception as e:
+                      print('ERR', type(e).__name__, 'attempt', attempt, flush=True)
+                      if attempt == tries - 1:
+                          raise
+                      time.sleep(5)
+              return None
+
+          def post(data):
+              return request('POST', f'/repos/{repo}/git/blobs',
+                             {'content': base64.b64encode(data).decode(), 'encoding': 'base64'})['sha']
+
+          manifest = {'compression': 'zlib-1', 'chunk_size': 384 << 10, 'run_id': run_id}
+          entries = []
+
+          def publish(key, path, prefix):
+              blob = Path(path).read_bytes()
+              sha, size = hashlib.sha256(blob).hexdigest(), len(blob)
+              comp = zlib.compress(blob, 1)
+              chunk = manifest['chunk_size']
+              items = [comp[off:off + chunk] for off in range(0, len(comp), chunk)]
+              shas = []
+              for idx, data in enumerate(items):
+                  shas.append(post(data))
+                  if idx % 20 == 0:
+                      print(key, 'uploaded', idx + 1, '/', len(items), flush=True)
+                  time.sleep(0.4)
+              for i, s in enumerate(shas):
+                  entries.append({'path': f'{prefix}/{i:04d}.bin', 'mode': '100644', 'type': 'blob', 'sha': s})
+              manifest[key] = {'name': Path(path).name, 'sha256': sha, 'size': size,
+                               'compressed_size': len(comp), 'count': len(items)}
+              print('PUBLISHED', key, sha, size, len(comp), len(items), flush=True)
+
+          publish('main', 'boot-16k-island-nmv2.img', 'c')
+          publish('reset', 'boot-16k-island-nmv2-reset.img', 'r')
+
+          msha = post(json.dumps(manifest).encode())
+          entries.append({'path': 'manifest.json', 'mode': '100644', 'type': 'blob', 'sha': msha})
+          tree = request('POST', f'/repos/{repo}/git/trees', {'tree': entries})
+          head = request('GET', f'/repos/{repo}/git/ref/heads/{branch}')
+          parents = [head['object']['sha']] if head else []
+          commit = request('POST', f'/repos/{repo}/git/commits',
+                           {'message': f'ci: nmv2 skip-setup + island boot {run_id}',
+                            'tree': tree['sha'], 'parents': parents})
+          if head:
+              request('PATCH', f'/repos/{repo}/git/refs/heads/{branch}', {'sha': commit['sha'], 'force': True})
+          else:
+              request('POST', f'/repos/{repo}/git/refs', {'ref': 'refs/heads/' + branch, 'sha': commit['sha']})
+          print('DONE commit', commit['sha'][:12], json.dumps(manifest), flush=True)
+          PY

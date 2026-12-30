@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Disable Spotlight background indexing at boot to prevent mds/mds_stores I/O
+  and CPU storms while keeping gui/com.apple.campo enabled for Apps.app.
+  Opt back in by touching /private/var/db/.unixnu-spotlight-enable.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.spotlight-off</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>[ -f /private/var/db/.unixnu-spotlight-enable ] &amp;&amp; exit 0
+for attempt in 1 2 3 4 5; do
+    /usr/bin/mdutil -a -i off &gt;/dev/null 2&gt;&amp;1 &amp;&amp; exit 0
+    /bin/sleep 2
+done
+exit 0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+</dict>
+</plist>
