@@ -400,11 +400,6 @@ def assemble(base_boot: Path, seed: bytes, trust: bytes, out: Path, cmd: str = C
     assert len(v) == aligned + len(tail) and v[aligned:] == tail
     assert CDHASH_NEW in trust, 'new NMV2 CDHash missing from trustcache'
 
-    logical, extents = packed_ramdisk.regions(seed)
-    raw = bytearray(logical)
-    for off, chunk in extents:
-        raw[off:off + len(chunk)] = chunk
-
     import runpy
     saved = sys.argv
     sys.argv = [str(REPO / 'tools/muyu-memory.py')]
@@ -462,9 +457,10 @@ def main():
     seed_bytes = new_seed.read_bytes()
     if not args.skip_apfs:
         logical, extents = packed_ramdisk.regions(seed_bytes)
-        check = bytearray(logical)
-        for off, chunk in extents:
-            check[off:off + len(chunk)] = chunk
+        # Do not materialize the whole logical disk (e.g. 28 GiB for a grown seed); the
+        # packed extents hold every nonzero byte, which is all the needle counts need.
+        check = b''.join(chunk for _, chunk in extents)
+        print('verify seed logical', logical, 'B, extents', len(extents), 'packed bytes', len(check), flush=True)
         for needle in (b'.AppleSetupDone', b'SkipSetupItems', b'autoLoginUser', b'kcpassword',
                        b'autoLoginUserScreenLocked', b'NativeAdrenoMetalV2.publish', b'NativeAdrenoMetalV2.bundle'):
             assert check.count(needle) > 0, f'seed lost {needle}'
