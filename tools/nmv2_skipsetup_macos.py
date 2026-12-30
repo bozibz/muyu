@@ -38,7 +38,7 @@ CDHASH_NEW = bytes.fromhex('7320e8530eb6c106638ba42530974eabb0a3768d')
 # Proven 8 GB cmdline from boot16k3-cibase-ramcmd-touch-persist2-setuptouch.img
 # (CI16k KC + official NMV2 seed + apple-gpu-nmv2.trustcache, stable >60s), extended
 # with the 8 GB memory baseline from docs/boot-args.md + boot-args-golden.toml:
-#   vm_compressor=4 vm_compressor_validation=0 (replaces vm_compression_limit=98304),
+#   vm_compressor=4 (replaces vm_compression_limit=98304),
 #   k27-deny-exec2=Wallpaper* (no dynamic wallpapers on an 8 GB machine),
 #   data-store-flatten=1 (docs persistent-data pair data-persist=2 data-store-flatten=1:
 #   the store on macos_data is flattened self-contained and resumed by any seed).
@@ -52,19 +52,21 @@ CDHASH_NEW = bytes.fromhex('7320e8530eb6c106638ba42530974eabb0a3768d')
 # make room (driver default is 1 s before touch registers).
 CMD_BASE = (
     'sheng-smp=1 native-ufs-root=1 offline-apfs-load=1 rootauth=0 union-hide-lower=1 '
-    'ca-triple-buffer=1 ca-free-wakeup=1 sm8750-bt=5 sm8750-bt-delay=5 data-persist=2 '
+    'sm8750-bt=5 sm8750-bt-delay=5 data-persist=2 '
     'data-volatile-mib=1536 data-volatile-reserve-mib=256 armcpu-spi-ipi=1 '
-    'pstore-console=0xa7000000 pstore-console-size=0x100000 droidvm-timebase-hz=24000000 '
+    'droidvm-timebase-hz=24000000 '
     'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd '
-    'acm_fastsim=1 panic_on_crash_disabled=1 piano-dpu=2 piano-rtc=1 piano-rtc-offset=1754727358 '
+    'piano-dpu=2 piano-rtc=1 piano-rtc-offset=1754727358 '
     'piano-cpuidle=3 muyu-cpufreq=65 muyu-cpufreq-perf=95 muyu-cpufreq-mid=48 '
     'muyu-cpufreq-prime=72 muyu-cpufreq-idle=15 muyu-cpufreq-hold-ms=300 muyu-bus-dcvs=1 '
     'muyu-rpmh-unproxy=2 muyu-touch-irq=1 muyu-power=2 sheng-gpu-power=9 piano-wifi-iova=1 '
-    'piano-dpu-flip=4 sheng-data-persist=2 native-gop-display-builtin=1 native-gop-display-120=1 '
+    'piano-dpu-flip=4 native-gop-display-builtin=1 native-gop-display-120=1 '
     'piano-video=0 vm_compressor=4 vm_compressor_validation=0 '
-    'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*,MuyuIsland*'
+    'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*,MuyuIsland* '
+    'kc-segment-release=1 kernel_stack_pages=2 vm_compression_limit=98304 '
+    'piano-llcc-island-live=1'
 )
-CMD = '-v ' + CMD_BASE + ' data-store-flatten=1 muyu-sensors=0'
+CMD = '' + CMD_BASE + ' data-store-flatten=1 muyu-sensors=0'
 # One-time recovery boot: also starts over a store that was flattened (self-contained)
 # and therefore would otherwise be resumed for any seed of the same size. Boot it once,
 # then keep using the normal image (same seed digest resumes the fresh store).
