@@ -439,8 +439,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=True)
     recipe = tomllib.loads(args.recipe.read_text())
     settings = recipe.get('settings', {})
-    if not settings.get('skip_setup') or not settings.get('user') or not settings.get('password'):
-        raise ValueError('recipe must enable skip_setup with a local user/password')
+    if not settings.get('skip_setup') or not settings.get('user') or settings.get('password') is None:/n        raise ValueError('recipe must enable skip_setup with a local user and a password string')
 
     seed = args.seed.read_bytes()
     raw = args.work / 'data.raw'
