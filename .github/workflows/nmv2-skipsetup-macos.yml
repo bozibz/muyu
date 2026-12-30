@@ -103,6 +103,7 @@ jobs:
           find work/extras/Library -type f -exec ls -la {} \;
 
       - name: Rebuild Data seed with macOS-native APFS and assemble boot.img
+        timeout-minutes: 7
         env:
           GROW_GIB: ${{ inputs.grow_gib || '28' }}
         run: |

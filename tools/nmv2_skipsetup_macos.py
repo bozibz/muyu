@@ -233,43 +233,56 @@ def grow_raw_macos(work: Path, raw: Path, gib: int):
     if target <= size:
         print('grow: raw already', size, 'B >=', target, flush=True)
         return
-    print('grow: truncating raw', size, '->', target, 'B', flush=True)
+    print('grow: step 1 truncate raw', size, '->', target, 'B', flush=True)
     with raw.open('r+b') as f:
         f.truncate(target)
+    print('grow: step 2 attach', flush=True)
     out = subprocess.check_output(
-        ['hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-nomount', str(raw)], text=True)
+        ['hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-nomount', str(raw)],
+        text=True, timeout=120)
     disks = re.findall(r'(/dev/disk\d+)', out)
+    print('grow: attach out', out.strip().replace('\n', ' | '), 'disks', disks, flush=True)
     if not disks:
         raise RuntimeError(f'hdiutil attach returned no disk: {out}')
     disk = disks[0]
     dn = disk.rsplit('/', 1)[-1]
     try:
-        subprocess.run(['diskutil', 'unmountDisk', disk], check=False)
-        pl = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist'], text=True).encode())
+        print('grow: step 3 unmountDisk', disk, flush=True)
+        subprocess.run(['diskutil', 'unmountDisk', disk], timeout=60)
+        print('grow: step 4 apfs list', flush=True)
+        pl = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist'], text=True, timeout=60).encode())
         con = None
         for c in pl.get('Containers', []):
             stores = [(s.get('DeviceIdentifier') or '').rsplit('/', 1)[-1]
                       for s in c.get('PhysicalStores') or []]
             if dn in stores:
                 con = (c.get('ContainerReference') or '').rsplit('/', 1)[-1]
+                print('grow: container', con, 'stores', stores, 'vols',
+                      [v.get('Name') for v in c.get('Volumes', [])], flush=True)
                 break
         if not con:
-            subprocess.run(['diskutil', 'list'], check=False)
+            subprocess.run(['diskutil', 'list'], timeout=30)
             raise RuntimeError(f'no APFS container on {disk}')
         last = None
         for ref in (disk, f'/dev/{con}'):
-            p = subprocess.run(['diskutil', 'apfs', 'resizeContainer', ref, '0'], text=True)
-            print('grow: resizeContainer', ref, 'rc', p.returncode, flush=True)
+            print('grow: step 5 resizeContainer', ref, '0', flush=True)
+            p = subprocess.run(['diskutil', 'apfs', 'resizeContainer', ref, '0'], text=True,
+                               capture_output=True, timeout=300)
+            print('grow: resize rc', p.returncode, 'out', p.stdout[-500:], 'err', p.stderr[-500:], flush=True)
             if p.returncode == 0:
                 last = ref
                 break
         if last is None:
             raise RuntimeError('diskutil apfs resizeContainer failed')
-        subprocess.run(['diskutil', 'apfs', 'list'], check=False)
-        subprocess.run(['fsck_apfs', '-n', f'/dev/{con}'], check=True)
+        print('grow: step 6 apfs list after resize', flush=True)
+        subprocess.run(['diskutil', 'apfs', 'list'], check=False, timeout=60)
+        print('grow: step 7 fsck_apfs -n', con, flush=True)
+        subprocess.run(['fsck_apfs', '-n', f'/dev/{con}'], check=True, timeout=300)
+        print('grow: step 8 fsck ok', flush=True)
     finally:
-        run(['hdiutil', 'detach', disk])
-    print('grow: raw now', raw.stat().st_size, 'B', flush=True)
+        print('grow: step 9 detach', disk, flush=True)
+        run(['hdiutil', 'detach', disk], timeout=120)
+    print('grow: done raw now', raw.stat().st_size, 'B', flush=True)
 
 
 def apply_overlay_macos(work: Path, raw: Path, overlay: Path, settings: dict,
@@ -443,7 +456,9 @@ def main():
             grow_raw_macos(args.work, raw, args.grow_gib)
         apply_overlay_macos(args.work, raw, overlay, settings, args.extras)
     new_seed = args.work / 'scratch-data-nmv2-skipsetup-ram.img'
+    print('packing raw', raw.stat().st_size, 'B ->', new_seed, flush=True)
     packed_ramdisk.pack(raw, new_seed)
+    print('packed', new_seed.stat().st_size, 'B', flush=True)
     seed_bytes = new_seed.read_bytes()
     if not args.skip_apfs:
         logical, extents = packed_ramdisk.regions(seed_bytes)
