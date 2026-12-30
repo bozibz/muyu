@@ -203,8 +203,8 @@ def files(settings, originals):
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,30}', name):
         raise ValueError('invalid local account name')
     password = settings['password'].encode()
-    if not password or b'\0' in password:
-        raise ValueError('supply a nonempty account password')
+    if b'\0' in password:
+        raise ValueError('password must not contain NUL')
     uid = 501
     accounts = [plistlib.loads(data) for path, data in originals.items() if path.startswith(USERS + '/')]
     if any(name in a.get('name', []) or str(uid) in a.get('uid', []) for a in accounts):
@@ -217,10 +217,12 @@ def files(settings, originals):
                             fmt=plistlib.FMT_BINARY)
     # Omit ;DisabledTags;SecureToken now that boards/muyu/board.toml sets no-effaceable-storage = 1,
     # letting apfs.kext use its dummy keybag so software SecureToken / LocalAuthentication work cleanly.
+    auth = [] if not password else [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>']
     record = dict(name=[name], realname=[name], uid=[str(uid)], gid=['20'], home=['/' + home],
                   shell=['/bin/zsh'], generateduid=[str(uuid.uuid4()).upper()], passwd=['********'],
-                  authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
-                  ShadowHashData=[shadow])
+                  authentication_authority=auth)
+    if password:
+        record['ShadowHashData'] = [shadow]
     yield updated(f'{USERS}/{name}.plist', record, 0o600)
     # The account's own overrides, as `launchctl disable gui/501/...` records them.
     if USER_DISABLED:
