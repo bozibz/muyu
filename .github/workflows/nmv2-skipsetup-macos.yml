@@ -3,7 +3,7 @@
 # APFS (hdiutil + mount_apfs on a macos-26-intel runner) instead of linux-apfs-rw in KVM.
 # linux-apfs-rw output passes apfsck but macOS apfs.kext refuses to mount it.
 # Outputs:
-#   boot-16k-island-nmv2.img        normal image (data-store-replace=1)
+#   boot-16k-island-nmv2.img        normal image (data-persist=2 data-store-flatten=1, grown Data seed)
 #   boot-16k-island-nmv2-reset.img  one-time boot that also resets a flattened/self-contained store
 name: nmv2 skip-setup + island seed (8 GB, macOS-native APFS)
 
@@ -18,6 +18,10 @@ on:
         description: Local desktop account password (offline test device)
         required: true
         default: muyu-local
+      grow_gib:
+        description: Grow the sparse Data seed (and macOS Data volume) to this many GiB (0 = keep)
+        required: false
+        default: "28"
   push:
     branches: [ nmv2-skipsetup-macos ]
 
@@ -39,7 +43,7 @@ jobs:
           # .github/workflows/muyu-8gb-boot.yml in the muyu-8gb-boot-build release.
           boot='https://github.com/bozibz/muyu/releases/download/muyu-8gb-boot-build'
           curl -fL --retry 5 --retry-delay 5 -o inputs/boot-16k.img "$boot/boot-16k.img"
-          echo "cb755f80e86754296c02ebdce7bd56ad516897e61fece35734c98f50959dcae2  inputs/boot-16k.img" | shasum -a 256 -c -
+          echo "29ad8470ae6494512b261709dbf29a6553fde15672f77994af3ebc1b2104b0ea  inputs/boot-16k.img" | shasum -a 256 -c -
           base='https://github.com/bozibz/muyu/releases/download/nmv2-skipsetup-inputs'
           for f in scratch-data-nmv2-ram.img apple-gpu-nmv2.trustcache; do
             curl -fL --retry 5 --retry-delay 5 -o "inputs/$f" "$base/$f"
@@ -99,6 +103,8 @@ jobs:
           find work/extras/Library -type f -exec ls -la {} \;
 
       - name: Rebuild Data seed with macOS-native APFS and assemble boot.img
+        env:
+          GROW_GIB: ${{ inputs.grow_gib || '28' }}
         run: |
           set -euo pipefail
           sudo python3 tools/nmv2_skipsetup_macos.py \
@@ -108,6 +114,7 @@ jobs:
             --recipe recipe.toml \
             --extras work/extras \
             --work work \
+            --grow-gib "$GROW_GIB" \
             --out boot-16k-island-nmv2.img \
             --out-reset boot-16k-island-nmv2-reset.img
 

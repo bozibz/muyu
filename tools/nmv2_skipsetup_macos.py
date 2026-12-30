@@ -40,8 +40,8 @@ CDHASH_NEW = bytes.fromhex('7320e8530eb6c106638ba42530974eabb0a3768d')
 # with the 8 GB memory baseline from docs/boot-args.md + boot-args-golden.toml:
 #   vm_compressor=4 vm_compressor_validation=0 (replaces vm_compression_limit=98304),
 #   k27-deny-exec2=Wallpaper* (no dynamic wallpapers on an 8 GB machine),
-#   data-store-replace=1 (a stale store from another seed on macos_data is started over
-#   for this seed instead of keeping Data volatile forever).
+#   data-store-flatten=1 (docs persistent-data pair data-persist=2 data-store-flatten=1:
+#   the store on macos_data is flattened self-contained and resumed by any seed).
 # Dropped relative to the old string: piano-dpu-ubwc/piano-dpu-cursor (driver defaults),
 # piano-nvram-log=0 (driver default 0). CMD is 1008 B, RESET_CMD 1023 B (field is 1024 B).
 # muyu-sensors=0 is REQUIRED on the mixed16k build: 16k compiles MuyuSensors with
@@ -64,7 +64,7 @@ CMD_BASE = (
     'piano-video=0 vm_compressor=4 vm_compressor_validation=0 '
     'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*'
 )
-CMD = '-v ' + CMD_BASE + ' data-store-replace=1 muyu-sensors=0'
+CMD = '-v ' + CMD_BASE + ' data-store-flatten=1 muyu-sensors=0'
 # One-time recovery boot: also starts over a store that was flattened (self-contained)
 # and therefore would otherwise be resumed for any seed of the same size. Boot it once,
 # then keep using the normal image (same seed digest resumes the fresh store).
@@ -223,6 +223,51 @@ def install_login_keychain(work: Path, home: Path, settings: dict):
     print('login keychain', dest, dest.stat().st_size, 'B', flush=True)
 
 
+def grow_raw_macos(work: Path, raw: Path, gib: int):
+    """Grow the raw Data disk image to `gib` GiB before the APFS overlay runs (docs known-issues:
+    a larger sparse Data seed for desktop persistence)."""
+    target = int(gib) * 1024**3
+    size = raw.stat().st_size
+    if target <= size:
+        print('grow: raw already', size, 'B >=', target, flush=True)
+        return
+    print('grow: resizing raw', size, '->', target, 'B', flush=True)
+    run(['hdiutil', 'resize', '-size', f'{target}b', '-imagekey', 'diskimage-class=CRawDiskImage', str(raw)])
+    out = subprocess.check_output(
+        ['hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-nomount', str(raw)], text=True)
+    disks = re.findall(r'(/dev/disk\d+)', out)
+    if not disks:
+        raise RuntimeError(f'hdiutil attach returned no disk: {out}')
+    disk = disks[0]
+    dn = disk.rsplit('/', 1)[-1]
+    try:
+        subprocess.run(['diskutil', 'unmountDisk', disk], check=False)
+        pl = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist'], text=True).encode())
+        con = None
+        for c in pl.get('Containers', []):
+            stores = [(s.get('DeviceIdentifier') or '').rsplit('/', 1)[-1]
+                      for s in c.get('PhysicalStores') or []]
+            if dn in stores:
+                con = (c.get('ContainerReference') or '').rsplit('/', 1)[-1]
+                break
+        if not con:
+            subprocess.run(['diskutil', 'list'], check=False)
+            raise RuntimeError(f'no APFS container on {disk}')
+        last = None
+        for ref in (disk, f'/dev/{con}'):
+            p = subprocess.run(['diskutil', 'apfs', 'resizeContainer', ref, '0'], text=True)
+            print('grow: resizeContainer', ref, 'rc', p.returncode, flush=True)
+            if p.returncode == 0:
+                last = ref
+                break
+        if last is None:
+            raise RuntimeError('diskutil apfs resizeContainer failed')
+        subprocess.run(['fsck_apfs', '-n', f'/dev/{con}'], check=True)
+    finally:
+        run(['hdiutil', 'detach', disk])
+    print('grow: raw now', raw.stat().st_size, 'B', flush=True)
+
+
 def apply_overlay_macos(work: Path, raw: Path, overlay: Path, settings: dict,
                         extras: Path | None = None):
     mnt = work / 'data-mount'
@@ -374,6 +419,7 @@ def main():
     p.add_argument('--extras', type=Path, help='directory tree (relative to the Data volume root) added to the overlay')
     p.add_argument('--out-reset', type=Path, help='also write the one-time store-reset cmdline variant of the image')
     p.add_argument('--skip-apfs', action='store_true', help='testing only: skip macOS APFS write')
+    p.add_argument('--grow-gib', type=int, default=0, help='grow the raw Data disk image to N GiB before APFS overlay')
     args = p.parse_args()
     args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
@@ -389,6 +435,8 @@ def main():
     overlay = args.work / 'overlay.tar'
     print('overlay files', make_overlay(recipe, overlay, args.extras), flush=True)
     if not args.skip_apfs:
+        if args.grow_gib:
+            grow_raw_macos(args.work, raw, args.grow_gib)
         apply_overlay_macos(args.work, raw, overlay, settings, args.extras)
     new_seed = args.work / 'scratch-data-nmv2-skipsetup-ram.img'
     packed_ramdisk.pack(raw, new_seed)
