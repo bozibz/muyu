@@ -1,6 +1,6 @@
 name: build stage0
 on:
-  workflow_dispatch:
+  push:
 jobs:
   stage0:
     runs-on: ubuntu-latest
