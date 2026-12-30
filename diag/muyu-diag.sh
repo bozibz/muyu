@@ -78,6 +78,14 @@ round() {
     to 6 ls -lt /Library/Logs/DiagnosticReports 2>&1 | head -8 >> "$REPORT"
     to 6 ls -lt /Users/muyu/Library/Logs/DiagnosticReports 2>&1 | head -8 >> "$REPORT"
     to 6 tail -12 /tmp/org.muyu.island.log 2>&1 | head -14 >> "$REPORT"
+    sec "session / crash watch"
+    to 6 ps -Ao pid,ppid,etime,pcpu,pmem,rss,comm 2>&1 | grep -iE 'WindowServer|loginwindow|Finder|Dock|caffeinate|ScreenSaver|SecurityAgent|launchd' | head -14 >> "$REPORT"
+    to 6 launchctl print system/org.muyu.keep-awake 2>&1 | head -18 >> "$REPORT"
+    to 6 ls -lt /Library/Logs/DiagnosticReports 2>&1 | head -12 >> "$REPORT"
+    to 6 ls -lt /Users/muyu/Library/Logs/DiagnosticReports 2>&1 | head -12 >> "$REPORT"
+    if command -v log >/dev/null 2>&1; then
+        to 25 log show --last 5m --style compact --predicate 'process == "WindowServer" || process == "loginwindow" || process == "Finder" || process == "Dock" || process == "SecurityAgent" || eventMessage CONTAINS[c] "jetsam" || eventMessage CONTAINS[c] "crash"' 2>&1 | tail -40 >> "$REPORT"
+    fi
     emit "=== end round $_r ==="
 }
 
@@ -88,6 +96,13 @@ if [ "$ROUND" = "auto" ]; then
     round 2
     sleep 60
     round 3
+    # Keep watching for late session reloads / lock-screen jumps for 30 minutes.
+    _r=4
+    while [ "$_r" -le 9 ]; do
+        sleep 300
+        round "$_r"
+        _r=$((_r + 1))
+    done
 else
     round "$ROUND"
 fi

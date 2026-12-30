@@ -102,12 +102,30 @@ def input_sources(language):
 
 def forced(domain, values):
     """Directory MCX that ManagedClient composites into forced (managed) preferences."""
-    settings = {'mcx_application_data': {domain: {'Forced': [{'mcx_preference_settings': values}]}}}
+    return forced_many((domain, values))
+
+
+def forced_many(pairs):
+    """Multiple domains in one directory MCX record."""
+    settings = {'mcx_application_data': {d: {'Forced': [{'mcx_preference_settings': v}]} for d, v in pairs}}
     return {'mcx_settings': [plistlib.dumps(settings).decode()],
             'mcx_flags': [plistlib.dumps({'has_mcx_settings': True}).decode()]}
 
 
-KEYBAG_GRACE = forced('com.apple.loginwindow', {'oneTimeSSMigrationComplete': False})
+# Force the no-lock policy at the managed-preferences layer, so runtime rewrites of
+# com.apple.screensaver / com.apple.loginwindow cannot re-enable the lock screen.
+KEYBAG_GRACE = forced_many((
+    ('com.apple.loginwindow', {
+        'oneTimeSSMigrationComplete': False,
+        'DisableScreenLockImmediate': True,
+        'autoLoginUserScreenLocked': False,
+    }),
+    ('com.apple.screensaver', {
+        'askForPassword': False,
+        'askForPasswordDelay': 0,
+        'idleTime': 0,
+    }),
+))
 
 
 def keybag_grace():
