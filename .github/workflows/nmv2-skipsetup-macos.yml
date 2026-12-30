@@ -17,7 +17,7 @@ on:
       password:
         description: Local desktop account password (offline test device)
         required: true
-        default: ""
+        default: muyu-local
       grow_gib:
         description: Grow the sparse Data seed (and macOS Data volume) to this many GiB (0 = keep)
         required: false
@@ -53,7 +53,7 @@ jobs:
       - name: Write skip-setup recipe
         env:
           SEED_USER: ${{ inputs.user || 'muyu' }}
-          SEED_PASSWORD: ${{ inputs.password }}
+          SEED_PASSWORD: ${{ inputs.password || 'muyu-local' }}
         run: |
           python3 - <<'PY'
           import json, os

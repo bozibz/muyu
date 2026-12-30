@@ -62,7 +62,7 @@ CMD_BASE = (
     'muyu-rpmh-unproxy=2 muyu-touch-irq=1 muyu-power=2 sheng-gpu-power=9 piano-wifi-iova=1 '
     'piano-dpu-flip=4 sheng-data-persist=2 native-gop-display-builtin=1 native-gop-display-120=1 '
     'piano-video=0 vm_compressor=4 vm_compressor_validation=0 '
-    'k27-deny-exec2=Wallpaper*,MuyuIsland*'
+    'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*,MuyuIsland*'
 )
 CMD = '-v ' + CMD_BASE + ' data-store-flatten=1 muyu-sensors=0'
 # One-time recovery boot: also starts over a store that was flattened (self-contained)
