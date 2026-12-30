@@ -43,7 +43,7 @@ jobs:
           # .github/workflows/muyu-8gb-boot.yml in the muyu-8gb-boot-build release.
           boot='https://github.com/bozibz/muyu/releases/download/muyu-8gb-boot-build'
           curl -fL --retry 5 --retry-delay 5 -o inputs/boot-16k.img "$boot/boot-16k.img"
-          echo "29ad8470ae6494512b261709dbf29a6553fde15672f77994af3ebc1b2104b0ea  inputs/boot-16k.img" | shasum -a 256 -c -
+          echo "bac68bd7b84e441cf782b71cfd713f3838fe8060776304875f1efb7cca4b0def  inputs/boot-16k.img" | shasum -a 256 -c -
           base='https://github.com/bozibz/muyu/releases/download/nmv2-skipsetup-inputs'
           for f in scratch-data-nmv2-ram.img apple-gpu-nmv2.trustcache; do
             curl -fL --retry 5 --retry-delay 5 -o "inputs/$f" "$base/$f"

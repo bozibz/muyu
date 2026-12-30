@@ -224,15 +224,18 @@ def install_login_keychain(work: Path, home: Path, settings: dict):
 
 
 def grow_raw_macos(work: Path, raw: Path, gib: int):
-    """Grow the raw Data disk image to `gib` GiB before the APFS overlay runs (docs known-issues:
-    a larger sparse Data seed for desktop persistence)."""
+    """Grow the raw APFS Data container file to `gib` GiB before the APFS overlay runs
+    (docs/known-issues.md: a larger sparse Data seed for desktop persistence). The seed
+    is a whole-disk APFS container (no partition table), so ftruncate extends the physical
+    store and diskutil apfs resizeContainer grows the container to fill it."""
     target = int(gib) * 1024**3
     size = raw.stat().st_size
     if target <= size:
         print('grow: raw already', size, 'B >=', target, flush=True)
         return
-    print('grow: resizing raw', size, '->', target, 'B', flush=True)
-    run(['hdiutil', 'resize', '-size', f'{target}b', '-imagekey', 'diskimage-class=CRawDiskImage', str(raw)])
+    print('grow: truncating raw', size, '->', target, 'B', flush=True)
+    with raw.open('r+b') as f:
+        f.truncate(target)
     out = subprocess.check_output(
         ['hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-nomount', str(raw)], text=True)
     disks = re.findall(r'(/dev/disk\d+)', out)
@@ -262,6 +265,7 @@ def grow_raw_macos(work: Path, raw: Path, gib: int):
                 break
         if last is None:
             raise RuntimeError('diskutil apfs resizeContainer failed')
+        subprocess.run(['diskutil', 'apfs', 'list'], check=False)
         subprocess.run(['fsck_apfs', '-n', f'/dev/{con}'], check=True)
     finally:
         run(['hdiutil', 'detach', disk])
