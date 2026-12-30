@@ -10,8 +10,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang llvm
-          make -C stage0 CC=clang OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump TARGET_FLAGS="--target=aarch64-none-elf"
-          ls -la out/stage0/
+          make -C stage0 OUT="$GITHUB_WORKSPACE/out/stage0" CC=clang OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump TARGET_FLAGS="--target=aarch64-none-elf"
+          ls -la "$GITHUB_WORKSPACE/out/stage0/"
       - uses: actions/upload-artifact@v4
         with:
           name: stage0
