@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 16:30:00 +0000
+Subject: [PATCH] config/iokit/ipc: disable MACH_ASSERT and IOASSERT in DEVELOPMENT kernel
+
+Clean-room change following AFK-surf/xnulinux#203.
+
+- Drop mach_assert from KERNEL_DEV in config/MASTER.arm64.bcm2837 while
+  keeping development, config_xnupost, config_proc_resource_limits,
+  config_ext_paniclog, and all debug.* sysctls enabled (proc_ref_debug
+  was already removed by config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch).
+- Switch CFLAGS_DEVELOPMENT in iokit/conf/Makefile.template from
+  -DIOASSERT=1 to -DIOASSERT=0.
+- Gate the struct ipc_port size static assertion in osfmk/ipc/ipc_port.h
+  on MACH_ASSERT (160) vs !MACH_ASSERT (144) to match the #if MACH_ASSERT
+  debug fields directly above it.
+
+Verified: only EXPERIMENT_FACTOR_UINT(jitguard) in bsd/kern/kern_sysctl.c:6509
+depends on MACH_ASSERT; zero SYSCTL_*(_debug, ...) nodes are affected.
+
+---
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 8aaf894..2cea682 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -25,7 +25,7 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+ #  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 53ede01..4b8c4e4 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,7 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab..6aef0aa 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool

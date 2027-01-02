@@ -1,0 +1,24 @@
+name: Device report · 硬件问题
+description: Report a feature that fails on the tablet · 平板上的功能异常
+labels: [device]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Omit identifiers and personal content. Share only sanitized counters or short error excerpts.
+        请隐藏设备标识和个人内容，只提供脱敏后的计数或简短错误片段。
+  - type: input
+    id: revision
+    attributes: {label: Git revision · 提交版本}
+    validations: {required: true}
+  - type: input
+    id: model
+    attributes: {label: Model and RAM size · 机型与内存容量}
+    validations: {required: true}
+  - type: textarea
+    id: observation
+    attributes:
+      label: Steps and results · 操作步骤和结果
+      description: Include the expected behavior and what happened instead. 请说明预期和实际表现。
+    validations: {required: true}
+

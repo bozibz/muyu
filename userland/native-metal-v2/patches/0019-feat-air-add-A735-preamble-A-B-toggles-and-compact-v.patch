@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 12:08:07 +0800
+Subject: [PATCH 19/21] feat(air): add A735 preamble A/B toggles and compact
+ v122 cache revision
+
+Add independent Adreno 732/735 (0x43030b00) A/B controls per
+docs/A735-PARAMS-AUDIT.md Section 7:
+- NM_AIR_A735_PREAMBLE_CONSTS (default 1 preserving 0005 baseline; 0 matches
+  upstream a7xx_gen2 load_shader_consts_via_preamble=false)
+- NM_AIR_A735_EARLY_PREAMBLE (default inherits NM_AIR_A740_EARLY_PREAMBLE;
+  allows A735 early-preamble benchmarking independently of A740)
+
+Bump nm_air_compiler_revision() to compact air-to-nir-v122-ns2-tc...-r...m...i...
+(keeps the air-to-nir-v prefix expected by test_air_v6_unit.cpp:1655; 156 B
+default, 163 B worst-case across all 50 semantic states, strictly < 180 B) and
+encode effective preamble/early-preamble overrides in a single -p<hex> bitmask
+with zero semantic collisions.
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp | 59 +++++++++++++++++++++-----
+ 1 file changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 4b7b783..78f9c55 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -43,6 +43,12 @@ bool early_preamble_disabled() {
+     return sDisabled;
+ }
+ 
++int env_tri_state(const char *name) {
++    const char *e = std::getenv(name);
++    if (!e || e[0] == '\0') return -1;
++    return (e[0] != '0') ? 1 : 0;
++}
++
+ bool a740_early_preamble_enabled() {
+     static const bool sEnabled = []() {
+         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
+@@ -51,6 +57,15 @@ bool a740_early_preamble_enabled() {
+     return sEnabled;
+ }
+ 
++bool a735_early_preamble_enabled() {
++    static const bool sEnabled = []() {
++        const int tri = env_tri_state("NM_AIR_A735_EARLY_PREAMBLE");
++        if (tri >= 0) return tri == 1;
++        return a740_early_preamble_enabled();
++    }();
++    return sEnabled;
++}
++
+ bool a740_preamble_consts_enabled() {
+     static const bool sEnabled = []() {
+         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
+@@ -59,6 +74,16 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
++bool a735_preamble_consts_enabled() {
++    static const bool sEnabled = []() {
++        const int tri = env_tri_state("NM_AIR_A735_PREAMBLE_CONSTS");
++        if (tri >= 0) return tri == 1;
++        // Preserve tested 0005 baseline until SM8635 A/B vs upstream a7xx_gen2 (0) completes.
++        return true;
++    }();
++    return sEnabled;
++}
++
+ bool legacy_v34_revision() {
+     static const bool sLegacy = []() {
+         const char *e = std::getenv("NM_AIR_LEGACY_V34");
+@@ -293,12 +318,17 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
+         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+-    } else if ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_732) &&
++    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+-        // On Adreno 732/735 and 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
++        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+         // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+         ctx->dev_info.props.has_early_preamble = false;
++    } else if (chip_id == NM_AIR_CHIP_ADRENO_732 &&
++               (!a735_early_preamble_enabled() || early_preamble_disabled())) {
++        // On Adreno 732/735 (a7xx_gen2), allow independent A/B via NM_AIR_A735_EARLY_PREAMBLE
++        // (falling back to NM_AIR_A740_EARLY_PREAMBLE when unset).
++        ctx->dev_info.props.has_early_preamble = false;
+     }
+     ctx->dev_info_gfx = ctx->dev_info;
+     // Single-thread (1,1,1) compute workgroups have zero sibling lanes to share SALU registers
+@@ -314,7 +344,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
+     if (!preamble_consts_disabled() &&
+         (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+-         chip_id == NM_AIR_CHIP_ADRENO_732 ||
++         (chip_id == NM_AIR_CHIP_ADRENO_732 && a735_preamble_consts_enabled()) ||
+          (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
+         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
+     }
+@@ -612,10 +642,10 @@ const char *nm_air_compiler_revision(void) {
+             const char *e = std::getenv(k);
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+-        // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-nospill2-ir3opt1-tpcap" + std::to_string(fstpcap) +
+-                          "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+-                          "w4i" + std::to_string(w128_w4i);
++        // Keep default and all override combinations strictly < 180 bytes.
++        std::string tag = "air-to-nir-v122-ns2-ir3opt1-tc" + std::to_string(fstpcap) +
++                          "-r" + std::to_string(w128_cap) + "m" + std::to_string(w128_minw) +
++                          "i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";
+         if (no_par_imgblk) tag += "-noparimgblk";
+         if (no_shfl_deriv) tag += "-noshflderiv";
+@@ -687,9 +717,18 @@ const char *nm_air_compiler_revision(void) {
+         if (nodirubo) tag += "-nodirubo";
+         if (nofsdynubo) tag += "-nofsdynubo";
+         if (ssbodynfold) tag += "-ssbodynfold";
+-        if (early_preamble_disabled()) tag += "-noep";
+-        if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
+-        if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
++        const bool ep_off = early_preamble_disabled();
++        const unsigned pm_mask =
++            ((a740_early_preamble_enabled() && !ep_off) ? 1u : 0u) |
++            ((a735_early_preamble_enabled() && !ep_off) ? 2u : 0u) |
++            (ep_off ? 4u : 0u) |
++            ((a740_preamble_consts_enabled() && !no_pre) ? 8u : 0u) |
++            ((!a735_preamble_consts_enabled() && !no_pre) ? 16u : 0u);
++        if (pm_mask != 0u) {
++            char pm_buf[8];
++            std::snprintf(pm_buf, sizeof(pm_buf), "-p%x", pm_mask);
++            tag += pm_buf;
++        }
+         const size_t pos = base.find("-a750r3");
+         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+     }();

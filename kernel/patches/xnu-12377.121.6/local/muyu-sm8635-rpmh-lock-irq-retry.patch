@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 23:30:00 +0800
+Subject: [PATCH] arm64: re-enable IRQs between RPMh DRV-2 lock retries
+
+In piano_rpmh_lock_acquire(), holding DAIF.I masked across all 200000 * 10 us
+(2.0 s) DRV-2 CAS retries stalls timer, VSync, touch, and audio interrupts
+whenever another driver contends for DRV-2. Mirror the S8E fix: restore IRQs
+around each 10 us delay when the caller entered with IRQs enabled, and bound
+IRQ-disabled callers to 2000 * 10 us (20 ms) instead of 2.0 s.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/piano_pm.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index fc0681e..6e98951 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -594,19 +594,25 @@ static bool
+ piano_rpmh_lock_acquire(boolean_t *istate_out)
+ {
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+-	/* Linux drivers/soc/qcom/rpmh.c / PianoDwc3.cpp 2s DRV-2 busy wait under interrupt lock. */
+-	for (uint32_t n = 0; n <= 200000u; n++) {
++	/* Bounded wait: when called with IRQs enabled, restore IRQs between retries to avoid a 2s IRQ-off spin. */
++	const uint32_t max_steps = istate ? 200000u : 2000u;
++	for (uint32_t n = 0; n <= max_steps; n++) {
+ 		uint32_t expected = 0u;
+ 		if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, PIANO_RPMH_LOCK_TAG,
+ 		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+ 			*istate_out = istate;
+ 			return true;
+ 		}
+-		if (n == 200000u) {
++		if (n == max_steps) {
+ 			break;
+ 		}
+-		/* Linux drivers/soc/qcom/rpmh.c 2s DRV-2 lock busy wait under interrupt lock */
+-		delay(10);
++		if (istate) {
++			ml_set_interrupts_enabled(TRUE);
++			delay(10);
++			(void)ml_set_interrupts_enabled(FALSE);
++		} else {
++			delay(10);
++		}
+ 	}
+ 	ml_set_interrupts_enabled(istate);
+ 	return false;

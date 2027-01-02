@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:44:22 +0800
+Subject: [PATCH] fix(objc,pm4-a740): order serial declared-buffer dispatches
+ and gate A740/A735 FB-overlap ordering (PR #153)
+
+Port UniXNU/NativeMetal 46e522a (e162c42 + 1a15702; 044b9ce already present):
+- Insert buffer barrier before serial compute dispatches following a
+  writable useResource: buffer declaration (keeps concurrent encoders
+  caller-ordered), with ObjC++ regression test.
+- Gate A740/A735 overlapping multi-primitive GMEM FB-fetch
+  FLUSH_PER_OVERLAP_AND_OVERWRITE serialization behind opt-in
+  NM_A740_FB_OVERLAP_ORDER=1 (default 0) so default gmem_fb_order stays
+  raster_order_feedback (avoids +10 ms/frame regression on A735 macOS 27
+  WindowServer Liquid Glass 2-triangle quads), with pm4_a740_test covering
+  both default=0 fast path and opt-in=1 serialization.
+---
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |  2 +
+ cpp/pm4-a740/src/emitter.cpp                  | 55 ++++++++++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp          | 72 +++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    | 25 ++++++
+ .../tests/nmv2_objc_runtime_test.mm           | 81 +++++++++++++++++++
+ 5 files changed, 232 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 52857b3..cce1d8c 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -208,6 +208,8 @@ void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
+ void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+ /* Host-test override for A735 GMEM->SYSMEM bandwidth selection (NATIVE_METAL_A735_BW_SYSMEM, -1=env, 0=off, 1=on). */
+ void nm_pm4_a740_set_a735_bw_sysmem_override(int state);
++/* Host-test override for opt-in A740/A735 overlapping GMEM FB-fetch ordering (NM_A740_FB_OVERLAP_ORDER, -1=env, 0=off, 1=on). */
++void nm_pm4_a740_set_a740_fb_overlap_order_override(int state);
+ /* Host-test override for A735 UCHE_CACHE_WAYS (NM_A735_UCHE_CACHE_WAYS; enabled=0 uses env, enabled=1 forces value). */
+ void nm_pm4_a740_set_a735_uche_cache_ways_override(int enabled, uint32_t value);
+ /* Host-test override for A735 RB_UNKNOWN_8E09 (NM_A735_RB_UNKNOWN_8E09; mode=-1 env, 0=omit, 1=emit value). */
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3c5e8d2..cd813a6 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -115,6 +115,17 @@ std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
+ std::atomic<int> g_a740_3d_sysmem_1x_override{-1};
+ std::atomic<int> g_a740_prefer_sysmem_1x_override{-1};
+ std::atomic<int> g_a735_bw_sysmem_override{-1};
++std::atomic<int> g_a740_fb_overlap_order_override{-1};
++
++bool a740_fb_overlap_order_enabled() {
++    const int ov = g_a740_fb_overlap_order_override.load(std::memory_order_relaxed);
++    if (ov >= 0) return ov != 0;
++    static const bool enabled = []() {
++        const char *env = std::getenv("NM_A740_FB_OVERLAP_ORDER");
++        return env && env[0] != '\0' && env[0] != '0';
++    }();
++    return enabled;
++}
+ 
+ bool a735_bw_sysmem_enabled() {
+     const int ov = g_a735_bw_sysmem_override.load(std::memory_order_relaxed);
+@@ -2086,11 +2097,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     // Scan one validated pass once, including the budget needed on a
+     // GMEM -> SYSMEM demotion. Fused passes must re-evaluate framebuffer
+     // reads across the removed seams, not reuse the first pass's flags.
++    // An inter-draw fetch barrier cannot order two primitives from one draw.
++    // Skip the extra ordering for draws known to generate at most one primitive,
++    // including the common single-instance full-screen triangle.
++    auto may_overlap = [](const NmCommandRecord &draw) {
++        uint32_t prim, count, instances;
++        if (draw.opcode == NM_CMD_DRAW_PRIMITIVES) {
++            prim = static_cast<uint32_t>(draw.inline_args[0]);
++            count = static_cast<uint32_t>(draw.inline_args[1] >> 32);
++            instances = static_cast<uint32_t>(draw.inline_args[2]);
++        } else if (draw.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++            prim = static_cast<uint32_t>(draw.inline_args[1]);
++            count = static_cast<uint32_t>(draw.inline_args[2]);
++            instances = static_cast<uint32_t>(draw.inline_args[2] >> 32);
++        } else {
++            return true; // indirect counts are GPU data
++        }
++        if (!instances || !count) return false;
++        if (instances > 1u) return true;
++        switch (prim) {
++            case NM_PRIM_POINT_LIST: return count > 1u;
++            case NM_PRIM_LINE_LIST: return count >= 4u;
++            case NM_PRIM_LINE_STRIP: return count > 2u;
++            case NM_PRIM_TRIANGLE_LIST: return count >= 6u;
++            case NM_PRIM_TRIANGLE_STRIP:
++            case NM_PRIM_TRIANGLE_FAN: return count > 3u;
++            default: return true;
++        }
++    };
++
+     struct PassFacts {
+         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
+         uint64_t sys_words;
+         uint64_t draw_bw_sum;
+-        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, any_blend;
++        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, any_blend, fb_overlap;
+     };
+     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused,
+                             const NmRenderPassBeginPayload *rp_bw = nullptr,
+@@ -2191,6 +2231,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 case NM_CMD_DRAW_PRIMITIVES:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
++                    if (pipe_fb && !f.fb_overlap && may_overlap(c)) f.fb_overlap = true;
+                     if (cur_blend) f.any_blend = true;
+                     if (rp_bw != nullptr) {
+                         uint32_t ds_bw = 0u;
+@@ -6785,8 +6826,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             // only needed in GMEM for explicit raster-order feedback (raster_order_group),
+                             // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
+                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
+-                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
+-                            const bool gmem_fb_order = raster_order_feedback;
++                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents;
++                            // +10 ms/frame on A735 macOS 27 WindowServer Liquid Glass 2-tri quads).
++                            // Keep overlapping multi-primitive FB-fetch serialization strictly opt-in via
++                            // NM_A740_FB_OVERLAP_ORDER=1 (default 0).
++                            const bool gmem_fb_order = raster_order_feedback ||
++                                (a740_fb_overlap_order_enabled() && !writer.is_a750() && merged.fb_overlap);
+                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
+                                                          sep_stencil_ptr, cb_pass);
+                             if (st != NM_EMIT_OK) return st;
+@@ -11632,6 +11677,10 @@ void nm_pm4_a740_set_a735_bw_sysmem_override(int state) {
+     nm::pm4::g_a735_bw_sysmem_override.store(state, std::memory_order_relaxed);
+ }
+ 
++void nm_pm4_a740_set_a740_fb_overlap_order_override(int state) {
++    nm::pm4::g_a740_fb_overlap_order_override.store(state, std::memory_order_relaxed);
++}
++
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+                                   uint32_t *opcode_out) {
+     const auto &f = nm::pm4::g_emit_fail_site;
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index ddb6f04..553b8a5 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -8701,6 +8701,78 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
+         nm::pm4::SegmentedBatch batch{};
+         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+         assert(batch.segments.size() == 1u);
++        // An inter-draw framebuffer barrier cannot order overlapping primitives
++        // within a draw. Keep the fast path for one full-screen triangle.
++        auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
++                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
++            auto variant = cmds;
++            auto resources = ress;
++            auto payload = pl;
++            if (!fetch) {
++                auto ordinary = pso;
++                ordinary.fs_flags = 0;
++                memcpy(payload.data() + variant[1].payload_offset, &ordinary, sizeof(ordinary));
++            }
++            auto &draw = variant.at(3);
++            assert(draw.opcode == NM_CMD_DRAW_PRIMITIVES);
++            if (opcode == NM_CMD_DRAW_PRIMITIVES) {
++                draw.inline_args[0] = prim;
++                draw.inline_args[1] = static_cast<uint64_t>(count) << 32;
++                draw.inline_args[2] = instances;
++            } else {
++                resources.push_back(make_res(13, NM_RES_BUFFER, 0x0000000180000000ULL, 4096, as_gen));
++                draw.opcode = opcode;
++                draw.resource_start = 3u;
++                draw.resource_count = 1u;
++                draw.inline_args[0] = resources[3].gpu_addr.va;
++                if (opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++                    draw.inline_args[1] = prim | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
++                    draw.inline_args[2] = count | (static_cast<uint64_t>(instances) << 32);
++                    draw.inline_args[4] = 4096ULL;
++                } else {
++                    assert(opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT);
++                    draw.inline_args[1] = prim | (1ULL << 32);
++                    draw.inline_args[2] = 16ULL;
++                }
++            }
++            auto stream = build_batch(as_gen, variant, resources, rels, {}, payload);
++            auto gpu = lim;
++            gpu.chip_id = chip;
++            nm::pm4::SegmentedBatch result{};
++            assert(nm::pm4::emit_command_batch(stream.data(), stream.size(), as_gen, gpu, result) == NM_EMIT_OK);
++            uint32_t sc = 0;
++            assert(last_reg_value(result.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
++            return (sc >> 3u) & 3u;
++        };
++        // Default (NM_A740_FB_OVERLAP_ORDER=0): overlapping multi-primitive FB-fetch draws
++        // on A740 and A735 MUST NOT force FLUSH_PER_OVERLAP_AND_OVERWRITE (macOS 27 Liquid Glass
++        // 2-triangle quads regress +10 ms/frame when serialized per tile).
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 0u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 2) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 0u);
++        assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
++        // Opt-in NM_A740_FB_OVERLAP_ORDER=1: serialize overlapping multi-primitive FB-fetch draws
++        // on A740/A735 while keeping single-primitive, non-fetch, and A750 draws fast.
++        nm_pm4_a740_set_a740_fb_overlap_order_override(1);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1) == 0u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1) == 0u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 3u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 2) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 3u);
++        assert(fetch_order(NM_ADRENO732_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_LINE_LIST, 2, 1) == 0u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_POINT_LIST, 2, 1) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 0u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
++        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
++        assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
++        nm_pm4_a740_set_a740_fb_overlap_order_override(-1);
+         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
+         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
+         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 762a591..ddf842c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14085,6 +14085,9 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     uint32_t _cachedCsPushConstBytes;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
++    // A useResource: declaration lasts beyond the dispatch that first registered
++    // the resource. Argument-buffer pointees are absent from ordinary slot tracking.
++    BOOL _pendingDeclaredBufferWrite;
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
+@@ -35223,6 +35226,7 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+             }
+             return;
+         }
++        if (scope & MTLBarrierScopeBuffers) _pendingDeclaredBufferWrite = NO;
+         _cmdBuf->_hasGpuCommands = YES;
+     }
+ }
+@@ -35653,6 +35657,7 @@ - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [
+     }
+ }
+ - (void)_resetComputeBatchStateOnSplit {
++    _pendingDeclaredBufferWrite = NO;
+     if (_pipeline) _computePipelineDirty = YES;
+     _csBindlessDirty = YES;
+     _csHasEmittedBindless = NO;
+@@ -36333,6 +36338,14 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
+     }
+ 
++    // Serial dispatches must see writes through persistent useResource: buffers
++    // even when the next argument table has a different token. One buffer
++    // barrier covers all such pointees. Keep concurrent encoders caller-ordered.
++    if (_pendingDeclaredBufferWrite) {
++        [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        if (_pendingDeclaredBufferWrite) return; // barrier failed, command buffer carries the error
++    }
++
+     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
+     const uint32_t openClShift = _pipeline->_isOpenCL ? 3u : 0u;
+     const BOOL needCsBindless =
+@@ -37174,6 +37187,18 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             _hasLastDpWords = YES;
+         }
+     }
++    bool declaresWritableBufferAfter = false;
++    if (_dispatchType == MTLDispatchTypeSerial && _declaredResources && _declaredResources.count > 0) {
++        for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
++            if (entry && entry->_resource &&
++                (entry->_usage & MTLResourceUsageWrite) != 0 &&
++                [entry->_resource isKindOfClass:[NMV2Buffer class]]) {
++                declaresWritableBufferAfter = true;
++                break;
++            }
++        }
++    }
++    _pendingDeclaredBufferWrite = declaresWritableBufferAfter ? YES : NO;
+     if (nm_v2_prof_enabled() && _pipeline) {
+         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
+             ? _pipeline->_function->_name.UTF8String : "<unnamed>";
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 83d4214..623ea53 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -6660,6 +6660,86 @@ static void test_wait_no_autocommit_and_post_seal_completed_handler(id<MTLDevice
+     printf("PASS: waitUntil* never auto-commits, post-seal addCompletedHandler: guarded, Compute/Blit active-encoder sync\n");
+ }
+ 
++static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLFunction> fn = make_reflected_function(dev, @"declared_buffer_cs", MTLFunctionTypeKernel, YES, 0u, NO);
++    const uint32_t mask = 1;
++    set_ivar_bytes(fn, "_usedBufSlotMask", &mask, sizeof(mask));
++    set_ivar_bytes(fn, "_uboSlotMask", &mask, sizeof(mask));
++    NSError *error = nil;
++    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
++    assert(q && pso && !error);
++    id<MTLBuffer> a = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> tables[2] = {
++        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
++        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
++    };
++    const uint32_t dims[3] = {1, 1, 1};
++    id<MTLBuffer> indirect = [dev newBufferWithBytes:dims length:sizeof(dims) options:MTLResourceStorageModeShared];
++    assert(a && b && tables[0] && tables[1] && indirect);
++    NmV2Device *rawDev = nullptr;
++    Ivar bbIvar = class_getInstanceVariable(object_getClass(a), "_backendBox");
++    assert(bbIvar != nullptr);
++    id bbObj = object_getIvar(a, bbIvar);
++    assert(bbObj != nil);
++    get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
++    assert(rawDev != nullptr);
++    auto check = [&](MTLDispatchType type, MTLResourceUsage usage, bool explicitBarrier, bool indirectDispatch) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:type];
++        assert(e);
++        [e setComputePipelineState:pso];
++        if (usage) {
++            [e useResource:a usage:usage];
++            [e useResource:b usage:usage];
++        }
++        for (int i = 0; i < 3; ++i) {
++            if (i && explicitBarrier) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++            [e setBuffer:tables[i % 2] offset:0 atIndex:0];
++            if (indirectDispatch)
++                [e dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
++                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++            else
++                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        }
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
++        std::vector<uint8_t> bytes(262144);
++        size_t len = 0;
++        uint64_t gen = 0;
++        assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, bytes.data(), bytes.size(),
++                                                      &len, &gen) == NM_V2_OK);
++        assert(len >= sizeof(NmCommandBatchHeader));
++        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
++        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
++        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
++        unsigned dispatches = 0, barriers = 0;
++        const bool needBarrier = explicitBarrier ||
++            (type == MTLDispatchTypeSerial && (usage & MTLResourceUsageWrite));
++        for (uint32_t i = 0; i < hdr->command_count; ++i) {
++            if (cmds[i].opcode == NM_CMD_BARRIER && cmds[i].inline_args[2] == 4u) ++barriers;
++            if (cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE || cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE_INDIRECT) {
++                assert(barriers == (needBarrier ? dispatches : 0u));
++                ++dispatches;
++            }
++        }
++        assert(dispatches == 3 && barriers == (needBarrier ? 2u : 0u));
++    };
++    for (bool indirectDispatch : {false, true}) {
++        const MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
++        check(MTLDispatchTypeSerial, rw, false, indirectDispatch);
++        check(MTLDispatchTypeSerial, rw, true, indirectDispatch);
++        check(MTLDispatchTypeSerial, MTLResourceUsageRead, false, indirectDispatch);
++        check(MTLDispatchTypeSerial, (MTLResourceUsage)0, false, indirectDispatch);
++        check(MTLDispatchTypeConcurrent, rw, false, indirectDispatch);
++        check(MTLDispatchTypeConcurrent, rw, true, indirectDispatch);
++    }
++    printf("PASS: serial declared-buffer write ordering across compute dispatches\n");
++}
++
+ int main() {
+     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+@@ -6733,6 +6813,7 @@ int main() {
+         NMV2_RUN_TEST(test_ws_drain_submitseq_watermark, dev);
+         NMV2_RUN_TEST(test_frame_pacing_mach_ticks_and_chooks);
+         NMV2_RUN_TEST(test_wait_no_autocommit_and_post_seal_completed_handler, dev);
++        NMV2_RUN_TEST(test_serial_declared_buffer_dependencies, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

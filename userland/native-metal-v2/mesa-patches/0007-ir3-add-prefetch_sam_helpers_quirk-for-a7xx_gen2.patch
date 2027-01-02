@@ -1,0 +1,86 @@
+From 40d200c0d77eedd4b7164f471b782eea70178759 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 22 Dec 2026 21:38:38 +0800
+Subject: [PATCH 7/9] ir3: add prefetch_sam_helpers_quirk for a7xx_gen2
+
+On a7xx_gen2 (including FD735 / 0x43030B00), dummy-dst descriptor prefetch
+sam.s2en instructions still require active helper invocations. Keep helpers
+live across them in instr_mark_helpers() without adding the dummy shared
+coord register to needs_helpers.
+
+Can be toggled at runtime via FD_DEV_FEATURES=prefetch_sam_helpers_quirk=0.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/common/freedreno_dev_info.h |  5 +++++
+ src/freedreno/common/freedreno_devices.py |  1 +
+ src/freedreno/ir3/ir3_legalize.c          | 10 +++++++---
+ 3 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 4302b8a..925f625 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -347,6 +347,11 @@ struct fd_dev_info {
+        */
+       bool stsc_duplication_quirk;
+ 
++      /* Dummy-dst descriptor prefetch sam.s2en instructions still require
++       * active helper invocations on a7xx_gen2 (e.g. FD735).
++       */
++      bool prefetch_sam_helpers_quirk;
++
+       /* Whether there is CP_EVENT_WRITE7::WRITE_SAMPLE_COUNT */
+       bool has_event_write_sample_count;
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index f74587c..1655a19 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -816,6 +816,7 @@ a7xx_gen1 = GPUProps(
+ 
+ a7xx_gen2 = GPUProps(
+         stsc_duplication_quirk = True,
++        prefetch_sam_helpers_quirk = True,
+         has_event_write_sample_count = True,
+         ubwc_unorm_snorm_int_compatible = True,
+         supports_uav_ubwc = True,
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index ec1eabd..ff7986f 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1691,7 +1691,8 @@ struct ir3_mark_helpers_data {
+ };
+ 
+ static void
+-instr_mark_helpers(struct ir3_mark_helpers_data *bd,
++instr_mark_helpers(struct ir3_legalize_ctx *ctx,
++                   struct ir3_mark_helpers_data *bd,
+                    struct ir3_instruction *instr)
+ {
+    if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {
+@@ -1733,8 +1734,11 @@ instr_mark_helpers(struct ir3_mark_helpers_data *bd,
+    case OPC_DSYPP_1: {
+       if (instr->opc == OPC_SAM && has_dummy_dst(instr)) {
+          /* sam requires helper invocations except for dummy prefetch
+-          * instructions.
++          * instructions (unless the GPU requires helpers for them too).
+           */
++         if (ctx->compiler->info->props.prefetch_sam_helpers_quirk) {
++            instr->flags |= IR3_INSTR_NEEDS_HELPERS;
++         }
+          return;
+       }
+ 
+@@ -1840,7 +1844,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
+          }
+ 
+          foreach_instr_rev (instr, &block->instr_list) {
+-            instr_mark_helpers(bd, instr);
++            instr_mark_helpers(ctx, bd, instr);
+ 
+             /* We only care about the last instruction needing helpers. */
+             if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {
+-- 
+2.50.1 (Apple Git-155)
+

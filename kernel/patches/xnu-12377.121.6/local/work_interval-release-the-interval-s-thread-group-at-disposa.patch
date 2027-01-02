@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: EnglandLobster <93986837+EnglandLobster@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:59:55 +0800
+Subject: [PATCH] work_interval: release the interval's thread group at
+ disposal
+
+Every work interval holds a reference on its thread group: the group it
+creates for GROUP, the one a later workload ID assignment creates, or
+the creator's home group. Open XNU never drops it, so each AppKit
+CA_CLIENT interval keeps its app's home group alive and each grouped
+interval leaks its group. The release kernel drops it when the interval
+is deallocated.
+
+[yzddmr6: split out of the pull request's patch]
+
+Co-Authored-By: Codex (GPT-6 Astra) <codex@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 8e22ab1..c2c4e97 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -349,6 +349,11 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 

@@ -1,0 +1,408 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:20:40 +0800
+Subject: [PATCH] arm64: add EL0 fast-trap for mach_absolute_time and
+ mach_continuous_time
+
+Because SM8750 scales the 19.2 MHz architected counter to a 24 MHz
+timebase (5/4 ratio), userspace takes SVC #0x80 traps -3 and -4 for
+mach_absolute_time() and mach_continuous_time(). Previously every call
+went through EL0_64_VECTOR (SPILL_REGISTERS saving 512 B NEON + 30 GPRs
+and toggling SCTLR_EL1 PAC keys twice for non-arm64e threads),
+fleh_synchronous, and sleh_synchronous.
+
+Add an out-of-line EL0 fast-trap in el0_synchronous_vector_64_long that
+handles SVC #0x80 traps -3 and -4 directly using safe ISB + CNTVCT_EL0
+(avoiding CNTVCTSS_EL0 which traps under Gunyah EL2) with exact 5/4
+shift-add scaling (or 1:1) when ESR_EL1 == 0x56000080,
+timebase_validation == 0, cpu_pending_ast == 0, and kdebug is not
+tracing DBG_MACH_EXCP_SYNC_ARM (CSC 0x0103). On macOS 27.3, background
+tailspind keeps KDEBUG_ENABLE_TRACE enabled with KDEMIT_TYPEFILTER and
+CSC 0x0103 masked off, so inspecting kd_control_trace.kdc_emit (via
+kdbg_trace_emit_ptr) and kdbg_typefilter preserves full ktrace fidelity
+while keeping the fast-trap active during normal operation.
+
+Preserve x1..x30, SP_EL0, NEON, SPSR_EL1, ELR_EL1, and SCTLR_EL1 with
+zero PAC instructions so NOJOP_SCTLR threads keep PAC keys untouched.
+
+Origin: onepluspad-2pro-macos@397ba248a5d08c67629e6df9cad98dafbc975bf2
+(kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch).
+Applies unmodified to muyu xnu-12377.121.6; kept safe on bare-metal SM8635
+(cliffs) and Gunyah EL2 alike using ISB + CNTVCT_EL0.
+
+diff --git a/bsd/kern/kdebug.c b/bsd/kern/kdebug.c
+index 8e4e18b..d54c8d1 100644
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -123,7 +123,11 @@
+ 
+ typedef uint8_t *typefilter_t;
+ 
++#if defined(__arm64__)
++typefilter_t kdbg_typefilter;
++#else
+ static typefilter_t kdbg_typefilter;
++#endif
+ static mach_port_t kdbg_typefilter_memory_entry;
+ 
+ /*
+@@ -367,6 +371,24 @@ struct kd_control kd_control_trace = {
+ 	.kdc_emit = KDEMIT_DISABLE,
+ 	.kdc_oldest_time = 0
+ };
++
++#if defined(__arm64__)
++/*
++ * Exposed for the arm64 EL0 timebase fast-trap (osfmk/arm64/locore.s) so it
++ * matches _write_trace_record()'s emit-mode and typefilter check for
++ * DBG_MACH_EXCP_SYNC_ARM (CSC 0x0103) without bypassing active ktrace.
++ */
++_Static_assert(sizeof(kd_control_trace.kdc_emit) == sizeof(uint32_t),
++    "arm64 fast-trap expects 32-bit kdc_emit");
++_Static_assert(KDEBUG_ENABLE_TRACE == (1u << 0),
++    "arm64 fast-trap expects KDEBUG_ENABLE_TRACE at bit 0");
++_Static_assert(KDEMIT_DISABLE == 0 && KDEMIT_TYPEFILTER == 2,
++    "arm64 fast-trap expects KDEMIT_DISABLE==0 and KDEMIT_TYPEFILTER==2");
++_Static_assert(KDBG_EXTRACT_CSC(MACHDBG_CODE(DBG_MACH_EXCP_SYNC_ARM, 0)) == 0x0103u,
++    "arm64 fast-trap expects DBG_MACH_EXCP_SYNC_ARM CSC == 0x0103");
++const uint32_t * const kdbg_trace_emit_ptr =
++    (const uint32_t *)&kd_control_trace.kdc_emit;
++#endif
+ 
+ struct kd_buffer kd_buffer_trace = {
+ 	.kdb_event_count = 0,
+diff --git a/bsd/sys/kdebug_common.h b/bsd/sys/kdebug_common.h
+index 2b6c6fd..3b4c5e2 100644
+--- a/bsd/sys/kdebug_common.h
++++ b/bsd/sys/kdebug_common.h
+@@ -156,6 +156,10 @@ struct kd_record {
+ 
+ extern bool kdbg_continuous_time;
+ extern int kdbg_debug;
++#if defined(__arm64__)
++extern uint8_t *kdbg_typefilter;
++extern const uint32_t * const kdbg_trace_emit_ptr;
++#endif
+ 
+ uint32_t kdbg_cpu_count(void);
+ 
+diff --git a/osfmk/arm64/arm64_timebase_fasttrap_policy.h b/osfmk/arm64/arm64_timebase_fasttrap_policy.h
+new file mode 100644
+index 0000000..c5d8a12
+--- /dev/null
++++ b/osfmk/arm64/arm64_timebase_fasttrap_policy.h
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * EL0 mach_absolute_time / mach_continuous_time fast-trap contract and
++ * timebase scaling helpers for BCM2837 / SM8750.
++ */
++#ifndef _ARM64_ARM64_TIMEBASE_FASTTRAP_POLICY_H_
++#define _ARM64_ARM64_TIMEBASE_FASTTRAP_POLICY_H_
++
++/*
++ * AArch64 SVC #0x80 ESR_EL1 encoding:
++ *   EC  = 0x15 (ESR_EC_SVC_64) at bits [31:26] -> 0x54000000
++ *   IL  = 1    (32-bit insn)   at bit  25      -> 0x02000000
++ *   ISS = 0x80 (SWI_SYSCALL)   at bits [15:0]  -> 0x00000080
++ */
++#define ARM64_FASTTRAP_ESR_SVC64_SWI80_HI   0x5600
++#define ARM64_FASTTRAP_ESR_SVC64_SWI80_LO   0x0080
++#define ARM64_FASTTRAP_ESR_SVC64_SWI80      0x56000080ULL
++
++/* Negated Mach ARM timebase trap numbers (cmn w16, #imm checks w16 == -imm). */
++#define ARM64_FASTTRAP_MACH_ABSTIME_NEG     3
++#define ARM64_FASTTRAP_MACH_CONTTIME_NEG    4
++
++/*
++ * kdebug filter constants matching sleh_synchronous()'s sole tracepoint on
++ * EL0 SVC #0x80 (DBG_MACH=0x01, DBG_MACH_EXCP_SYNC_ARM=0x03 -> CSC 0x0103).
++ * Verified at compile time via _Static_assert in bsd/kern/kdebug.c.
++ */
++#define ARM64_FASTTRAP_KDEBUG_TRACE_BIT     0
++#define ARM64_FASTTRAP_KDEMIT_DISABLE       0
++#define ARM64_FASTTRAP_KDEMIT_TYPEFILTER    2
++#define ARM64_FASTTRAP_KDBG_SYNC_ARM_CSC    0x0103
++#define ARM64_FASTTRAP_KDBG_SYNC_ARM_BYTE   (ARM64_FASTTRAP_KDBG_SYNC_ARM_CSC >> 3)
++#define ARM64_FASTTRAP_KDBG_SYNC_ARM_BIT    (ARM64_FASTTRAP_KDBG_SYNC_ARM_CSC & 7)
++
++#ifndef __ASSEMBLER__
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++typedef enum {
++	ARM64_FASTTRAP_FALLBACK = 0,
++	ARM64_FASTTRAP_SCALE_1TO1 = 1,
++	ARM64_FASTTRAP_SCALE_5TO4 = 2,
++} arm64_fasttrap_mode_t;
++
++static inline bool
++arm64_fasttrap_matches_trap_num(int32_t w16, bool allow_conttime)
++{
++	if (w16 == -ARM64_FASTTRAP_MACH_ABSTIME_NEG) {
++		return true;
++	}
++	if (allow_conttime && w16 == -ARM64_FASTTRAP_MACH_CONTTIME_NEG) {
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++arm64_fasttrap_kdebug_traced(uint32_t kdebug_en, uint32_t kdc_emit,
++    const uint8_t *typefilter)
++{
++	if ((kdebug_en & (1u << ARM64_FASTTRAP_KDEBUG_TRACE_BIT)) == 0u) {
++		return false;
++	}
++	if (kdc_emit == ARM64_FASTTRAP_KDEMIT_DISABLE) {
++		return false;
++	}
++	if (kdc_emit != ARM64_FASTTRAP_KDEMIT_TYPEFILTER) {
++		return true;
++	}
++	if (typefilter == NULL) {
++		return true;
++	}
++	return (typefilter[ARM64_FASTTRAP_KDBG_SYNC_ARM_BYTE] &
++	    (uint8_t)(1u << ARM64_FASTTRAP_KDBG_SYNC_ARM_BIT)) != 0u;
++}
++
++static inline arm64_fasttrap_mode_t
++arm64_fasttrap_classify(uint64_t esr_el1, int32_t w16, bool allow_conttime,
++    uint32_t kdebug_en, uint32_t kdc_emit, const uint8_t *typefilter,
++    uint32_t tb_validation, uint32_t pending_ast,
++    uint32_t scale_num, uint32_t scale_den)
++{
++	if (!arm64_fasttrap_matches_trap_num(w16, allow_conttime)) {
++		return ARM64_FASTTRAP_FALLBACK;
++	}
++	if (esr_el1 != ARM64_FASTTRAP_ESR_SVC64_SWI80) {
++		return ARM64_FASTTRAP_FALLBACK;
++	}
++	if (arm64_fasttrap_kdebug_traced(kdebug_en, kdc_emit, typefilter) ||
++	    tb_validation != 0u || pending_ast != 0u) {
++		return ARM64_FASTTRAP_FALLBACK;
++	}
++	if (scale_num == scale_den) {
++		return ARM64_FASTTRAP_SCALE_1TO1;
++	}
++	if (scale_num == 5u && scale_den == 4u) {
++		return ARM64_FASTTRAP_SCALE_5TO4;
++	}
++	return ARM64_FASTTRAP_FALLBACK;
++}
++
++/*
++ * Scale hardware counter ticks by num/den and add per-CPU cpu_base_timebase.
++ * For 5/4 (24 MHz over 19.2 MHz), counter + (counter >> 2) is bit-for-bit
++ * identical to (counter / 4) * 5 + (counter % 4) * 5 / 4 for all uint64_t.
++ */
++static inline uint64_t
++arm64_timebase_from_counter_with_base(uint64_t counter, uint32_t num, uint32_t den,
++    uint64_t cpu_base_timebase)
++{
++	uint64_t scaled;
++
++	if (num == den) {
++		scaled = counter;
++	} else if (__builtin_expect(num == 5u && den == 4u, 1)) {
++		scaled = counter + (counter >> 2);
++	} else {
++		const uint64_t n = num, d = den;
++		scaled = counter / d * n + counter % d * n / d;
++	}
++	return scaled + cpu_base_timebase;
++}
++
++static inline uint64_t
++arm64_conttime_from_counter(uint64_t counter, uint32_t num, uint32_t den,
++    uint64_t cpu_base_timebase, uint64_t asleep)
++{
++	return arm64_timebase_from_counter_with_base(counter, num, den, cpu_base_timebase) + asleep;
++}
++
++#endif /* !__ASSEMBLER__ */
++#endif /* _ARM64_ARM64_TIMEBASE_FASTTRAP_POLICY_H_ */
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index e80e5f7..6b0106d 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -330,6 +330,7 @@ main(int     argc,
+ #endif
+ 	DECLARE("CPU_NUMBER_GS", offsetof(cpu_data_t, cpu_number));
+ 	DECLARE("CPU_PENDING_AST", offsetof(cpu_data_t, cpu_pending_ast));
++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
+ 	DECLARE("CPU_INT_STATE", offsetof(cpu_data_t, cpu_int_state));
+ 	DECLARE("CPU_USER_DEBUG", offsetof(cpu_data_t, cpu_user_debug));
+ 	DECLARE("CPU_STAT_IRQ", offsetof(cpu_data_t, cpu_stat.irq_ex_cnt));
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 7cd7cd6..8b1a92c 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -32,6 +32,7 @@
+ #include <arm64/machine_machdep.h>
+ #include <arm64/machine_routines_asm.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_timebase_fasttrap_policy.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <mach/exception_types.h>
+ #include <mach_kdp.h>
+@@ -1016,6 +1017,20 @@ el1_sp1_serror_vector_long:
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER
++	/*
++	 * Fast-trap EL0 SVC #0x80 for MACH_ARM_TRAP_ABSTIME (-3) and
++	 * MACH_ARM_TRAP_CONTTIME (-4) before EL0_64_VECTOR spills 512B NEON,
++	 * 30 GPRs, and (for non-arm64e threads) toggles SCTLR_EL1 PAC keys.
++	 * Non-matching traps fall straight through with only EL1 NZCV touched.
++	 */
++	cmn		w16, #ARM64_FASTTRAP_MACH_ABSTIME_NEG
++#if !HAS_CONTINUOUS_HWCLOCK
++	ccmn	w16, #ARM64_FASTTRAP_MACH_CONTTIME_NEG, #4, ne
++#endif
++	b.eq	Lel0_fast_timebase_trap
++Lel0_synchronous_vector_64_slow:
++#endif
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+@@ -1047,6 +1062,134 @@ el0_serror_vector_64_long:
+ 	mov		x2, #(FLEH_DISPATCH64_OPTION_NONE)
+ 	b		fleh_dispatch64
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER
++	/*
++	 * Out-of-line EL0 timebase fast-trap handler.
++	 * Preserves x1..x30, SP_EL0, NEON, SPSR_EL1, ELR_EL1, and SCTLR_EL1;
++	 * executes zero PAC instructions so NOJOP_SCTLR threads keep keys off;
++	 * uses safe ISB + CNTVCT_EL0 (CNTVCTSS_EL0 traps under Gunyah EL2).
++	 */
++	.align 2
++Lel0_fast_timebase_trap:
++	stp		x1, x2, [sp, #-32]!
++	stp		x3, x4, [sp, #16]
++
++	/* Verify exact AArch64 SVC #0x80 syndrome (EC=0x15, IL=1, ISS=0x80). */
++	mrs		x1, ESR_EL1
++	movz	w2, #ARM64_FASTTRAP_ESR_SVC64_SWI80_HI, lsl #16
++	movk	w2, #ARM64_FASTTRAP_ESR_SVC64_SWI80_LO
++	cmp		x1, x2
++	b.ne	Lel0_fast_timebase_fallback
++
++	/*
++	 * Fall back when kdebug is actively tracing DBG_MACH_EXCP_SYNC_ARM (0x0103).
++	 * Background tailspind keeps KDEBUG_ENABLE_TRACE active with
++	 * KDEMIT_TYPEFILTER and CSC 0x0103 cleared, so inspecting kdc_emit and the
++	 * typefilter bit preserves full ktrace fidelity while keeping the fast-trap
++	 * active during normal macOS operation.
++	 */
++	adrp	x1, EXT(kdebug_enable)@page
++	ldr		w1, [x1, EXT(kdebug_enable)@pageoff]
++	tbz		w1, #ARM64_FASTTRAP_KDEBUG_TRACE_BIT, Lel0_fast_timebase_kdebug_ok
++	adrp	x1, EXT(kdbg_trace_emit_ptr)@page
++	ldr		x1, [x1, EXT(kdbg_trace_emit_ptr)@pageoff]
++	ldr		w1, [x1]
++	cbz		w1, Lel0_fast_timebase_kdebug_ok
++	cmp		w1, #ARM64_FASTTRAP_KDEMIT_TYPEFILTER
++	b.ne	Lel0_fast_timebase_fallback
++	adrp	x1, EXT(kdbg_typefilter)@page
++	ldr		x1, [x1, EXT(kdbg_typefilter)@pageoff]
++	cbz		x1, Lel0_fast_timebase_fallback
++	ldrb	w1, [x1, #ARM64_FASTTRAP_KDBG_SYNC_ARM_BYTE]
++	tbnz	w1, #ARM64_FASTTRAP_KDBG_SYNC_ARM_BIT, Lel0_fast_timebase_fallback
++Lel0_fast_timebase_kdebug_ok:
++
++#if DEVELOPMENT || DEBUG
++	/* Fall back when monotonicity timebase validation is enabled. */
++	adrp	x1, EXT(timebase_validation)@page
++	ldr		w1, [x1, EXT(timebase_validation)@pageoff]
++	cbnz	w1, Lel0_fast_timebase_fallback
++#endif
++
++	/* Fall back if any per-CPU AST is pending. */
++	mrs		x2, TPIDR_EL1
++	ldr		x2, [x2, ACT_CPUDATAP]
++	ldr		w1, [x2, CPU_PENDING_AST]
++	cbnz	w1, Lel0_fast_timebase_fallback
++
++	/* Accept 1:1 (num == den) or exact 5:4 (24 MHz over 19.2 MHz); else fallback. */
++	adrp	x1, EXT(ml_timebase_scale_num)@page
++	ldr		w3, [x1, EXT(ml_timebase_scale_num)@pageoff]
++	adrp	x1, EXT(ml_timebase_scale_den)@page
++	ldr		w4, [x1, EXT(ml_timebase_scale_den)@pageoff]
++	cmp		w3, w4
++	b.eq	Lel0_fast_timebase_scale_1to1
++	cmp		w3, #5
++	ccmp	w4, #4, #0, eq
++	b.ne	Lel0_fast_timebase_fallback
++	mov		w3, #1								// 5/4 scale mode
++	b		Lel0_fast_timebase_read
++Lel0_fast_timebase_scale_1to1:
++	mov		w3, #0								// 1/1 scale mode
++
++Lel0_fast_timebase_read:
++#if !HAS_CONTINUOUS_HWCLOCK
++	cmn		w16, #ARM64_FASTTRAP_MACH_CONTTIME_NEG
++	b.eq	Lel0_fast_conttime_read
++#endif
++	/* MACH_ARM_TRAP_ABSTIME (-3): mirror ml_get_timebase() retry loop. */
++1:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	1b
++	cbz		w3, 2f
++	add		x0, x0, x0, lsr #2					// exact 5/4 for all uint64_t
++2:
++	add		x0, x0, x1
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++
++#if !HAS_CONTINUOUS_HWCLOCK
++Lel0_fast_conttime_read:
++	/* MACH_ARM_TRAP_CONTTIME (-4): mirror mach_continuous_time() retry loop. */
++	stp		x5, x6, [sp, #-16]!
++	adrp	x5, EXT(mach_absolutetime_asleep)@page
++	add		x5, x5, EXT(mach_absolutetime_asleep)@pageoff
++1:
++	ldr		x6, [x5]							// read1 = mach_absolutetime_asleep
++	dmb		ishld
++2:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	2b
++	dmb		ish									// OSMemoryBarrier() before read2
++	ldr		x4, [x5]							// read2 = mach_absolutetime_asleep
++	cmp		x6, x4
++	b.ne	1b
++	cbz		w3, 3f
++	add		x0, x0, x0, lsr #2
++3:
++	add		x0, x0, x1
++	add		x0, x0, x6
++	ldp		x5, x6, [sp], #16
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++#endif
++
++Lel0_fast_timebase_fallback:
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	b		Lel0_synchronous_vector_64_slow
++#endif
++
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	.text

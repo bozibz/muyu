@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Turn the kernel patch series into a Git checkout and back.
+
+  xnu-tree sync   <dir>   check out the pinned XNU revision in <dir> and apply
+                          the series, one commit per patch
+  xnu-tree export <dir>   rewrite the series from the commits in <dir> that
+                          follow the pinned revision
+
+The patch series under kernel/patches/ is the authority; the checkout is a
+disposable working copy. `sync` refuses to touch a checkout that has
+uncommitted changes or commits that are not in the series.
+"""
+import argparse
+import os
+import subprocess
+import tempfile
+import sys
+import tomllib
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+LOCK = REPO / 'pins' / 'kernel.lock.toml'
+IDENT = ['-c', 'user.name=yzddmr6', '-c', 'user.email=46088090+yzddmr6@users.noreply.github.com']
+
+
+def git(tree, *args, capture=False, strip=True):
+    result = subprocess.run(['git', '-C', str(tree), *args], check=True, text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    return (result.stdout.strip() if strip else result.stdout) if capture else None
+
+
+def pin():
+    if not LOCK.exists():
+        sys.exit(f'{LOCK}: the kernel pin has not been recorded yet')
+    xnu = tomllib.loads(LOCK.read_text())['xnu']
+    return xnu['url'], xnu['commit'], REPO / 'kernel' / 'patches' / xnu['version']
+
+
+def imported(name):
+    # Patches outside local/ come from other repositories and keep their original form.
+    return not name.startswith('local/')
+
+
+def series(patches):
+    listing = patches / 'series'
+    if not listing.exists():
+        return []
+    lines = (line.strip() for line in listing.read_text().splitlines())
+    return [line for line in lines if line and not line.startswith('#')]
+
+
+def sync(tree, reference=None):
+    url, commit, patches = pin()
+    names = series(patches)
+    if (tree / '.git').exists():
+        if git(tree, 'status', '--porcelain', capture=True):
+            sys.exit(f'{tree}: uncommitted changes; use a new directory or export first')
+        expected = subprocess.run(['git', '-C', str(tree), 'rev-parse', '--verify',
+                                   'refs/xnu-tree/applied'], capture_output=True, text=True)
+        head = git(tree, 'rev-parse', 'HEAD', capture=True)
+        if head != commit and (expected.returncode or expected.stdout.strip() != head):
+            sys.exit(f'{tree}: not an unchanged generated tree; export first or use a new directory')
+    else:
+        tree.mkdir(parents=True, exist_ok=True)
+        git(tree, 'init', '-q')
+        git(tree, 'remote', 'add', 'origin', url)
+    inputs = [patches / name for name in names]
+    git(tree, 'fetch', '-q', '--depth', '1', str(reference) if reference else 'origin', commit)
+    git(tree, 'checkout', '-q', '-B', 'work', commit)
+    for path in inputs:
+        git(tree, *IDENT, 'am', '-q', '--committer-date-is-author-date', str(path))
+    git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
+    print(f'{tree}: {commit[:12]} + {len(names)} patches')
+
+
+def matches_patch(tree, sha, patch_path, index_file):
+    # Some upstream patches omit diff/index headers. Compare their
+    # resulting trees, rather than a formatting-dependent patch ID.
+    index_file.unlink(missing_ok=True)
+    env = dict(os.environ, GIT_INDEX_FILE=str(index_file))
+    command = ['git', '-C', str(tree)]
+    subprocess.run(command + ['read-tree', sha + '^'], env=env, check=True)
+    applied = subprocess.run(
+        command + ['apply', '--cached', '--whitespace=nowarn', str(patch_path)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if applied.returncode != 0:
+        return False
+    result = subprocess.check_output(command + ['write-tree'], env=env, text=True).strip()
+    return result == git(tree, 'rev-parse', sha + '^{tree}', capture=True)
+
+
+def export(tree):
+    _, commit, patches = pin()
+    if git(tree, 'status', '--porcelain', capture=True):
+        sys.exit(f'{tree}: uncommitted changes; commit them first')
+    old = series(patches)
+    imports = [name for name in old if imported(name)]
+    next_import = 0
+    hashes = git(tree, 'rev-list', '--reverse', f'{commit}..HEAD', capture=True).split()
+    names = []
+    local_outputs = {}
+    seen_local = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        index_file = Path(temporary) / 'index'
+        for sha in hashes:
+            if next_import < len(imports) and matches_patch(tree, sha, patches / imports[next_import], index_file):
+                names.append(imports[next_import])
+                next_import += 1
+                continue
+            subject = git(tree, 'show', '-s', '--format=%f', sha, capture=True)[:60]
+            name = f'local/{subject}.patch'
+            if name in seen_local:
+                sys.exit(f'{name}: duplicate local patch name for {seen_local[name][:12]} and {sha[:12]}; '
+                         'make commit subjects distinct')
+            seen_local[name] = sha
+            local_outputs[name] = git(tree, 'format-patch', '-1', '--stdout', '--no-signature',
+                                      '--zero-commit', '--no-stat', sha, capture=True, strip=False)
+            names.append(name)
+    if next_import < len(imports):
+        sys.exit(f'{imports[next_import]}: imported patch changed or missing; keep imports and add a local fix')
+    for name, text in local_outputs.items():
+        path = patches / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        license_path = patches / (name + '.license')
+        if not license_path.exists():
+            license_path.write_text('SPDX-License-Identifier: APSL-2.0\n')
+    for stale in set(old) - set(names):
+        (patches / stale).unlink(missing_ok=True)
+        (patches / (stale + '.license')).unlink(missing_ok=True)
+    (patches / 'series').write_text('# SPDX-License-Identifier: APSL-2.0\n' + ''.join(f'{name}\n' for name in names))
+    git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
+    print(f'{patches}: {len(names)} patches')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=['sync', 'export'])
+    parser.add_argument('tree', type=Path)
+    parser.add_argument('--reference', type=Path, help='Fetch the pinned Apple commit from an existing local Git tree')
+    args = parser.parse_args()
+    if args.command == 'sync':
+        sync(args.tree.resolve(), args.reference.resolve() if args.reference else None)
+    else:
+        export(args.tree.resolve())
+
+
+if __name__ == '__main__':
+    main()

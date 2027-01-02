@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 23 Dec 2026 17:48:20 +0800
+Subject: [PATCH] arm64: cap normal cpuidle on APC1 (cpu3..7) to pc by default
+
+SM8635 stock DT defines silver-cluster0-c4, gold-cluster1-c4, and
+gold-plus-cluster3-c4 as cluster-level rail-pc (0x40000004) states.
+On winZ36 B1 Boot 2 and winZ38b-16k, all five APC1 cores (cpu3..cpu7,
+mask 0xf8) hung inside normal cpuidle (s2idle_pd=0) at rail-pc
+(0x40000004) with pd=1, left=-1us, psci=0, and affinity=0, freezing
+WindowServer because sched_amp keeps critical thread groups off E-cores.
+
+Add piano_cpuidle_cpu_max_level() in piano_pm_policy.h and gate normal
+cpuidle (piano_cpuidle_enter()) on a new boot-arg
+piano-cpuidle-apc1-railpc (default 0, opt-in 1 for A/B testing):
+- APC1 (cpu3..7) is capped at pc (level 1, 0x40000003) by default.
+- APC0 (cpu0..2) is unchanged.
+- s2idle (piano_park_here() and piano_s2idle_loop(), including
+  piano-sleep-state=5 llcc-off / rail-pc) calls piano_idle_pick()
+  directly and is completely unchanged.
+- Expose apc1_railpc=%u in machdep.piano_cpuidle header while preserving
+  existing parser regex compatibility.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/piano_pm.c        | 17 ++++++++++++-----
+ osfmk/arm64/piano_pm_policy.h | 21 +++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 9c41c77..4737994 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -280,6 +280,7 @@ bool piano_cpuidle_on;                     /* the idle loop calls piano_cpuidle_
+ static int piano_cpuidle_max;              /* piano-cpuidle=N: the deepest level allowed */
+ static _Atomic int piano_cpuidle_cur;      /* the level in force (machdep.piano_cpuidle_level) */
+ static bool piano_cpuidle_pd;              /* piano-cpuidle-pd=1 */
++static uint32_t piano_cpuidle_apc1_railpc; /* piano-cpuidle-apc1-railpc=1: allow APC1 (cpu3..7) rail-pc/deeper in normal cpuidle */
+ static uint32_t piano_cpuidle_period = 60; /* piano-cpuidle-period=S */
+ static uint64_t piano_resume_pa;           /* the entry point for a power-down: the reset vector */
+ static uint64_t piano_quick_ticks = 192;   /* 10 us of the 19.2 MHz counter (set from CNTFRQ at boot) */
+@@ -1564,6 +1565,7 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 	if (max_level > piano_cpuidle_max) {
+ 		max_level = piano_cpuidle_max;
+ 	}
++	max_level = piano_cpuidle_cpu_max_level(cdp->cpu_number, max_level, piano_cpuidle_apc1_railpc != 0u);
+ 	uint32_t param = 0;
+ 	int level = piano_idle_pick(pc, cdp->cpu_number, max_level, mach_absolute_time(),
+ 	    cdp->rtcPop, &param);
+@@ -2017,9 +2019,9 @@ size_t
+ piano_cpuidle_format(char *buf, size_t len)
+ {
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode%s, latency limit %u us; psci version %#llx, CPU_SUSPEND "
+-	    "features %lld\n", os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_max, piano_osi ? "OS-initiated" :
++	    "features %lld, apc1_railpc=%u\n", os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_max, piano_osi ? "OS-initiated" :
+ 	    "platform-coordinated", piano_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&piano_latency_us, relaxed),
+-	    piano_psci_version, piano_psci_suspend_features);
++	    piano_psci_version, piano_psci_suspend_features, piano_cpuidle_apc1_railpc);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
+ 		n += piano_cpuidle_line(buf + n, len - n, cpu, false);
+@@ -2089,7 +2091,7 @@ piano_pm_domains_setup(int deepest)
+ static void
+ piano_cpuidle_init(void)
+ {
+-	uint32_t level = 0, probe = 0, pd = 0;
++	uint32_t level = 0, probe = 0, pd = 0, apc1_railpc = 0;
+ 	PE_parse_boot_argn("piano-cpuidle", &level, sizeof(level));
+ 	PE_parse_boot_argn("piano-pm-probe", &probe, sizeof(probe));
+ 	if (level == 0 && probe == 0) {
+@@ -2127,15 +2129,20 @@ piano_cpuidle_init(void)
+ 		}
+ 	}
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
++	PE_parse_boot_argn("piano-cpuidle-apc1-railpc", &apc1_railpc, sizeof(apc1_railpc));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
+ 	piano_cpuidle_pd = pd == 1;
++	piano_cpuidle_apc1_railpc = apc1_railpc == 1u ? 1u : 0u;
+ 	piano_pm_domains_setup((int)level);
+ 	piano_cpuidle_max = (int)level;
+ 	os_atomic_store(&piano_cpuidle_cur, (int)level, relaxed);
+-	printf("piano-cpuidle: level %u (%s%s%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
++	printf("piano-cpuidle: level %u (%s%s%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s%s; summary every %u s\n",
+ 	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "",
+ 	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
+-	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
++	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "",
++	    piano_cpuidle_apc1_railpc ? "; APC1 rail-pc opt-in (piano-cpuidle-apc1-railpc=1)" :
++	    "; APC1 (cpu3..7) capped at pc (piano-cpuidle-apc1-railpc=0)",
++	    piano_cpuidle_period);
+ 	__builtin_arm_dmb(DMB_ISH);
+ 	piano_cpuidle_on = true;
+ 	if (piano_cpuidle_period != 0) {
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index f70607c..bee2742 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -10,6 +10,7 @@
+ 
+ #define PIANO_PM_LEVELS         6   /* 0 WFI, 1 pc, 2 rail-pc, 3 l3-off, 4 cx-ret, 5 llcc-off */
+ #define PIANO_PM_DEFAULT_MAX_LEVEL 3 /* Daily cpuidle ceiling (l3-off); 4/5 require explicit opt-in */
++#define PIANO_PM_APC1_FIRST_CPU 3   /* SM8635 APC1: Gold P (cpu3..6) + Prime X4 (cpu7) */
+ 
+ struct piano_pm_state {
+ 	const char *name;
+@@ -120,6 +121,26 @@ piano_cpuidle_clamp_level(uint32_t req_level, bool llcc_ok, bool llcc_live)
+ 	return level;
+ }
+ 
++/* Per-CPU ceiling for normal cpuidle (!s2idle).
++ * On SM8635, entering rail-pc (0x40000004) on APC1 (cpu3..7) in normal cpuidle
++ * without cluster coordination froze all 5 APC1 cores (winZ36/winZ38b).
++ * Cap APC1 to pc (level 1, 0x40000003) unless apc1_railpc_ok is opted in.
++ * s2idle calls piano_idle_pick() directly with piano_sleep_level() and is unaffected. */
++static inline int
++piano_cpuidle_cpu_max_level(int cpu, int max_level, bool apc1_railpc_ok)
++{
++	if (max_level <= 0) {
++		return 0;
++	}
++	if (max_level >= PIANO_PM_LEVELS) {
++		max_level = PIANO_PM_DEFAULT_MAX_LEVEL;
++	}
++	if (cpu >= PIANO_PM_APC1_FIRST_CPU && !apc1_railpc_ok && max_level > 1) {
++		return 1;
++	}
++	return max_level;
++}
++
+ /* PSCI_FEATURES(CPU_SUSPEND): bit 1 extended StateID format, bit 0 OS-initiated mode. */
+ static inline bool
+ piano_pm_osi_supported(int64_t features)

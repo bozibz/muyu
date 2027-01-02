@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Tue, 29 Dec 2026 13:15:00 +0800
+Subject: [PATCH] tu: omit per-tile CP_WAIT_FOR_IDLE on A7XX+ concurrent resolve/unresolve
+
+On A7XX+ (including Adreno 735 / 0x43030B00), tu6_init_static_regs enables
+CONCURRENT_RESOLVE_MODE_2 and CONCURRENT_UNRESOLVE_MODE_FULL, and fast-path
+GMEM stores emit BLIT_EVENT_STORE + CCU_END_RESOLVE_GROUP. Emitting an
+unconditional CP_WAIT_FOR_IDLE before RM6_BIN_RENDER_END in tu6_render_tile()
+serialized Tile T store against Tile T+1 load/clear/3D across 22-48+ tiles.
+
+Omit per-tile WFI on CHIP >= A7XX when safe (fast-path TU_GMEM_LAYOUT_FULL
+loads/stores, no 3D/2D/CP_BLIT load/store fallback, no tile pass_blocks
+dispatches, no FDM/MSRTSS, no occlusion/prim queries, empty draw_epilogue_cs,
+no rp_trace clone, and concurrent resolve/unresolve enabled), with a runtime
+escape hatch TURNIP_METAL_TILE_END_WFI (1=all tiles, 2=fb_fetch only).
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -6048,6 +6048,7 @@
+        /* Replicating unresolve seems to not work and the blob never uses it.
+         */
+        (a != gmem_a)) {
++      cmd->state.rp.gmem_needs_tile_end_wfi = true;
+       if (load_common || load_stencil)
+          tu_disable_draw_states(cmd, cs);
+ 
+@@ -6556,6 +6557,7 @@
+    }
+ 
+    assert(cmd->state.gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU);
++   cmd->state.rp.gmem_needs_tile_end_wfi = true;
+ 
+    if (fast_path_conditional) {
+       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4063,6 +4063,45 @@
+ 
+    tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(TU_ATTACHMENTS_SET, {}).reg, 2);
+    tu_cs_emit_qw(cs, attachments | BINDLESS_DESCRIPTOR_64B);
++}
++
++static bool
++tu_tile_end_wfi_needed(struct tu_cmd_buffer *cmd, bool is_a7xx_plus, bool has_rp_trace)
++{
++   /* On A7XX+ with CONCURRENT_RESOLVE_MODE_2 and CONCURRENT_UNRESOLVE_MODE_FULL,
++    * omitting per-tile CP_WAIT_FOR_IDLE lets Tile T's BLIT_EVENT_STORE overlap
++    * Tile T+1's BLIT_EVENT_LOAD/CLEAR and 3D shading. Keep WFI whenever a pass
++    * uses non-fast-path 3D/2D/CP_BLIT loads or stores, tile dispatches
++    * (pass_blocks), FDM/MSRTSS, occlusion/primitive/vtx-stats queries, epilogue CS,
++    * u_trace cloning, disabled concurrent resolve/unresolve, or explicit
++    * TURNIP_METAL_TILE_END_WFI override (1=all, 2=fb_fetch only, 0/unset=omit).
++    */
++   static const int wfi_mode = []() -> int {
++      const char *env = getenv("TURNIP_METAL_TILE_END_WFI");
++      if (!env || env[0] == '\0')
++         return 0;
++      return atoi(env);
++   }();
++
++   return !is_a7xx_plus ||
++          TU_DEBUG(NO_CONCURRENT_RESOLVES) ||
++          TU_DEBUG(NO_CONCURRENT_UNRESOLVES) ||
++          TU_DEBUG(3D_LOAD) ||
++          cmd->state.gmem_layout != TU_GMEM_LAYOUT_FULL ||
++          cmd->state.rp.gmem_needs_tile_end_wfi ||
++          cmd->state.pass->has_fdm ||
++          cmd->state.pass->has_msrtss ||
++          cmd->fdm_bin_patchpoints.size != 0 ||
++          cmd->state.pass_blocks.count != 0 ||
++          cmd->state.rendering_occlusion_query_iova != 0 ||
++          cmd->state.rp.has_zpass_done_sample_count_write_in_rp ||
++          cmd->state.prim_generated_query_running_before_rp ||
++          cmd->state.rp.has_prim_generated_query_in_rp ||
++          cmd->state.rp.has_vtx_stats_query_in_rp ||
++          !tu_cs_is_empty(&cmd->draw_epilogue_cs) ||
++          has_rp_trace ||
++          wfi_mode == 1 ||
++          (wfi_mode == 2 && cmd->state.rp.has_fb_fetch);
+ }
+ 
+ template <chip CHIP>
+@@ -4127,8 +4166,11 @@
+ 
+    tu_cs_emit_call(cs, &cmd->tile_store_cs);
+ 
++   const bool has_rp_trace =
++      !u_trace_iterator_equal(cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
+    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
+-   tu_cs_emit_wfi(cs);
++   if (tu_tile_end_wfi_needed(cmd, CHIP >= A7XX, has_rp_trace))
++      tu_cs_emit_wfi(cs);
+ 
+    tu_set_render_mode<CHIP>(cs, {RM6_BIN_RENDER_END});
+ 
+@@ -6669,6 +6711,7 @@
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
+    dst->has_fb_fetch |= src->has_fb_fetch;
++   dst->gmem_needs_tile_end_wfi |= src->gmem_needs_tile_end_wfi;
+    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
+    dst->lrz_write_disabled |= src->lrz_write_disabled;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -369,6 +369,11 @@
+     */
+    bool has_fb_fetch;
+ 
++   /* Set when any GMEM load/store falls back to a 3D/2D/CP_BLIT path that
++    * requires a per-tile CP_WAIT_FOR_IDLE before RM6_BIN_RENDER_END.
++    */
++   bool gmem_needs_tile_end_wfi;
++
+    uint32_t drawcall_count;
+ 
+    /* A calculated "draw cost" value for renderpass, which tries to

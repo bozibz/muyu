@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:30:00 +0800
+Subject: [PATCH] k27: answer kern.hv_vmm_present=1 for Sandbox's rebound
+ _sysctlbyname
+
+Sandbox.kext queries kern.hv_vmm_present once through _sysctlbyname during
+policy initialization and caches the result for Seatbelt's
+(system-attribute virtual-device) predicate. Setting vmm-present globally
+would also mark AMFI as running in a VM and make IOCryptoAcceleratorFamily
+reject hardware AES key IDs.
+
+Provide k27_sandbox_sysctlbyname() in bsd/kern/k27_compat.c for the kernel
+collection linker to bind solely into com.apple.security.sandbox's
+_sysctlbyname GOT slot. Reads of kern.hv_vmm_present return 1; all other
+queries forward to kernel_sysctlbyname().
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+
+diff --git a/bsd/kern/k27_compat.c b/bsd/kern/k27_compat.c
+index d37cf87..ef50875 100644
+--- a/bsd/kern/k27_compat.c
++++ b/bsd/kern/k27_compat.c
+@@ -19,6 +19,7 @@
+ #include <kern/debug.h>
+ #include <mach/vm_param.h>
+ #include <libkern/section_keywords.h>
++#include <string.h>
+ 
+ /* 27 passes a code directory hash as a 64-byte buffer and its length (match/set_compilation_service_cdhash_with_length) */
+ struct k27_cdhash {
+@@ -210,3 +211,34 @@ k27_IOService_CallPlatformFunction(__unused void *self, __unused void *name, __u
+ {
+ 	return (int)0xe00002c7;   /* kIOReturnUnsupported */
+ }
++
++extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++int k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
++/*
++ * Rebound solely into com.apple.security.sandbox's _sysctlbyname GOT slot at
++ * kernel collection link time so Seatbelt evaluates (system-attribute
++ * virtual-device) as true without exposing a VM environment to AMFI,
++ * IOCryptoAcceleratorFamily, or userland sysctl kern.hv_vmm_present.
++ */
++__attribute__((used)) int
++k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	if (name != NULL && strcmp(name, "kern.hv_vmm_present") == 0 && newp == NULL && newlen == 0) {
++		const int one = 1;
++		if (oldp != NULL) {
++			if (oldlenp == NULL || *oldlenp < sizeof(one)) {
++				if (oldlenp != NULL) {
++					*oldlenp = sizeof(one);
++				}
++				return ENOMEM;
++			}
++			memcpy(oldp, &one, sizeof(one));
++		}
++		if (oldlenp != NULL) {
++			*oldlenp = sizeof(one);
++		}
++		return 0;
++	}
++	return kernel_sysctlbyname(name, oldp, oldlenp, newp, newlen);
++}

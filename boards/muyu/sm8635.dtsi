@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Minimal SM8635 ("cliffs") SoC resources consumed by ArmDTPlatform and ArmCpu.
+// All addresses verified directly against the target Xiaomi Pad 7 Pro (muyu)
+// live flattened device tree (/sys/firmware/fdt, OS4.0.4.0.XOYCNXM).
+
+/ {
+	interrupt-parent = <&intc>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+		timebase-frequency = <19200000>;
+
+		// SM8635 has 8 cores (3x Cortex-A520 + 4x Cortex-A720 + 1x Cortex-X4)
+		// numbered in MPIDR Affinity1 (0x000..0x700). AppleARMCPU requires a
+		// uniform compatible string across CPU nodes; E/P scheduling hints ride
+		// on unixnu,cluster-type in the board DTS.
+		// Peak cluster clocks match device-verified SM8635 EPSS L_VAL tables
+		// (kHz = L_VAL * 19200): A520=105 (2016.0 MHz), A720=146 (2803.2 MHz),
+		// X4=157 (3014.4 MHz). L2 cache properties stay omitted until verified
+		// from live CCSIDR_EL1.
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0x7829b800>;
+			unixnu,die-cluster-id = <0>;
+			unixnu,cluster-core-id = <0>;
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x100>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0x7829b800>;
+			unixnu,die-cluster-id = <0>;
+			unixnu,cluster-core-id = <1>;
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x200>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0x7829b800>;
+			unixnu,die-cluster-id = <0>;
+			unixnu,cluster-core-id = <2>;
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x300>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0xa7157000>;
+			unixnu,die-cluster-id = <1>;
+			unixnu,cluster-core-id = <0>;
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x400>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0xa7157000>;
+			unixnu,die-cluster-id = <1>;
+			unixnu,cluster-core-id = <1>;
+		};
+
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x500>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0xa7157000>;
+			unixnu,die-cluster-id = <1>;
+			unixnu,cluster-core-id = <2>;
+		};
+
+		cpu6: cpu@600 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x600>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0xa7157000>;
+			unixnu,die-cluster-id = <1>;
+			unixnu,cluster-core-id = <3>;
+		};
+
+		cpu7: cpu@700 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x0 0x700>;
+			enable-method = "psci";
+			clock-frequency = <0x0 0xb3ac1800>;
+			unixnu,die-cluster-id = <2>;
+			unixnu,cluster-core-id = <0>;
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	intc: interrupt-controller@17100000 {
+		compatible = "arm,gic-v3";
+		reg = <0x0 0x17100000 0x0 0x10000>,
+		      <0x0 0x17180000 0x0 0x200000>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		redistributor-stride = <0x0 0x40000>;
+		unixnu,adt-name = "intc";
+	};
+
+	// UFS host controller anchor (device-verified: 0x01d84000, SPI 265 / 0x109,
+	// SMMU 0x15000000 stream 0x60; cliffs GCC clock block at 0x177000 / 0x19e000).
+	ufs_mem_hc: ufs@1d84000 {
+		compatible = "qcom,ufshc";
+		reg = <0x0 0x01d84000 0x0 0x3000>;
+		interrupts = <0 265 4>;
+		unixnu,adt-name = "ufshc";
+		status = "disabled";
+	};
+};

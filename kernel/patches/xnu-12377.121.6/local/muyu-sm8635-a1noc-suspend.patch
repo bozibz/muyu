@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: use the matched SN2 pair on every qualified suspend
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -430,6 +430,8 @@
+ static bool piano_sleep_origin;
+ static bool piano_sleep_sn2_blocked;
+ static bool piano_sleep_sn2; /* matched 60 s diagnostic only */
++static bool piano_sleep_a1noc; /* guarded every-cycle policy, independent of diagnostics */
++static uint64_t piano_a1noc_last; /* atomic suspend number and qualification / readback bits */
+ static uint32_t piano_sn2_ufs, piano_sn2_usb;
+ static struct {
+ 	uint32_t enable[PIANO_RPMH_FAST_PATH_TCS_BASE];
+@@ -554,6 +556,11 @@
+ 		    PE_parse_boot_argn("muyu-ddr-mon", &query, sizeof(query)) && query == 1u;
+ 	}
+ 	v = 0u;
++	if (PE_parse_boot_argn("muyu-sleep-a1noc", &v, sizeof(v))) {
++		piano_sleep_a1noc = v == 1u && piano_sleep_bcm_all && piano_sleep_rpmh_flush &&
++		    piano_sleep_mmcx_release && !piano_sleep_sn2 && !piano_sleep_fp_sets && !piano_sleep_mc0;
++	}
++	v = 0u;
+ 	if (PE_parse_boot_argn("piano-sleep-wdt-suspend", &v, sizeof(v))) {
+ 		piano_sleep_wdt_suspend = piano_s2idle_gate_norm(v);
+ 	}
+@@ -616,7 +623,7 @@
+ 				continue;
+ 			}
+ 			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
+-			if (piano_sleep_origin) {
++			if (piano_sleep_origin || piano_sleep_a1noc) {
+ 				piano_initial_sets.enable[t] = en;
+ 			}
+ 			if (en == 0u) {
+@@ -1116,9 +1123,9 @@
+ 	return true;
+ }
+ 
+-/* A1NOC diagnostic. Disabled by default. The controller exposes historical
++/* A1NOC sleep policy. Disabled by default. The controller exposes historical
+  * command words even with all enables clear. Neither word proves ownership.
+- * Only test the paired path seen on this board, never change ACTIVE votes. */
++ * Match the paired path from this board. Never change ACTIVE votes. */
+ #define PIANO_SN2_ADDR 0x50018u
+ #define PIANO_SN0_ADDR 0x50010u
+ #define PIANO_SN2_WAKE PIANO_BCM_TCS_CMD(0, 1, 1265, 1264)
+@@ -1138,8 +1145,18 @@
+ 	uint32_t ufs = __atomic_exchange_n(&piano_sn2_ufs, 0u, __ATOMIC_ACQ_REL);
+ 	uint32_t usb = __atomic_exchange_n(&piano_sn2_usb, 0u, __ATOMIC_ACQ_REL);
+ 	piano_sn2.ready = ufs | (usb << 1);
+-	piano_sn2.requested = piano_sleep_sn2 && eligible && piano_sn2.ready == 3u && (n == 2u || n == 3u);
++	const bool policy = piano_sleep_a1noc || (piano_sleep_sn2 && (n == 2u || n == 3u));
++	piano_sn2.requested = policy && !piano_sleep_sn2_blocked && eligible && piano_sn2.ready == 3u;
+ 	piano_sn2.staged = piano_sn2.checked = piano_sn2.restored = false;
++}
++
++static void
++piano_a1noc_publish(uint32_t n)
++{
++	const uint32_t bits = piano_sn2.ready | (piano_sn2.requested ? 4u : 0u) |
++	    (piano_sn2.staged ? 8u : 0u) | (piano_sn2.checked ? 16u : 0u) |
++	    (piano_sn2.restored ? 32u : 0u) | (piano_sleep_sn2_blocked ? 64u : 0u);
++	__atomic_store_n(&piano_a1noc_last, ((uint64_t)n << 32) | bits, __ATOMIC_RELEASE);
+ }
+ 
+ static bool
+@@ -1361,6 +1378,7 @@
+ 		piano_sn2.checked = piano_sn2_matches(selected);
+ 		if (!piano_sn2.checked) {
+ 			piano_sn2_restore();
++			piano_sleep_sn2_blocked = true;
+ 			piano_rpmh_flush_err++;
+ 			return;
+ 		}
+@@ -5447,7 +5465,7 @@
+ 	if (piano_sleep_fp_trace) {
+ 		piano_fp[0] = piano_fp_observe(&piano_rpmh_cache, &piano_boot_active, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
+ 	}
+-	piano_sn2_begin(n, release_mmcx && !piano_sleep_sn2_blocked && piano_sleep_max_s == 60u &&
++	piano_sn2_begin(n, release_mmcx && (piano_sleep_a1noc || piano_sleep_max_s == 60u) &&
+ 	    piano_sleep_state == 5u && piano_sleep_pd && piano_sleep_pdc);
+ 	piano_rpmh_flush_irqs_off(release_mmcx,
+ 	    piano_sleep_mc0 && n == 2u && piano_sleep_max_s == 60u && piano_sleep_state == 5u,
+@@ -5504,6 +5522,12 @@
+ 	}
+ 	if (piano_sn2.staged && piano_sn2.checked) {
+ 		piano_sn2_restore();
++		if (!piano_sn2.restored) {
++			piano_rpmh_flush_err++;
++		}
++	}
++	if (piano_sleep_a1noc) {
++		piano_a1noc_publish(n);
+ 	}
+ 	if (piano_mc0.staged) {
+ 		piano_mc0.restored = piano_mc0_restore();
+@@ -5941,6 +5965,14 @@
+ 		    (uint32_t)(last >> 32), flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u,
+ 		    slots[slot <= PIANO_MMCX_MULTIPLE ? slot : PIANO_MMCX_UNKNOWN]));
+ 	}
++	if (piano_sleep_a1noc && n < len) {
++		const uint64_t sn = __atomic_load_n(&piano_a1noc_last, __ATOMIC_ACQUIRE);
++		const uint32_t flags = (uint32_t)sn;
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; a1noc(n=%u,ufs=%u,usb=%u,request=%u,stage=%u,check=%u,restore=%u,blocked=%u)",
++		    (uint32_t)(sn >> 32), flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u, (flags >> 3) & 1u,
++		    (flags >> 4) & 1u, (flags >> 5) & 1u, (flags >> 6) & 1u));
++	}
+ 	if (n < len) {
+ 		uint32_t wdt_off = 0u, wdt_on = 0u;
+ 		int32_t wdt_rc = 0;

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: report initial DRV2 commands alongside suspend readback
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -425,6 +425,15 @@
+ static uint32_t piano_sleep_rpmh_flush;           /* piano-sleep-rpmh-flush=0/1: opt-in RPMh SLEEP/WAKE TCS flush (default 0) */
+ static uint32_t piano_sleep_bcm_all;              /* piano-sleep-bcm-all=0/1: opt-in ACTIVE TCS + unused HLOS BCM withdrawal & xo.lvl wake=3 (default 0) */
+ static struct piano_rpmh_boot_active_cap piano_boot_active;
++/* The initial DRV2 sweep is already required for the boot vote cache.
++ * Retain enabled sleep/wake slots only for the opt-in origin report. */
++static bool piano_sleep_origin;
++static struct {
++	uint32_t enable[PIANO_RPMH_FAST_PATH_TCS_BASE];
++	struct { uint32_t addr, data; } slots[PIANO_RPMH_SLEEP_TCS_CNT + PIANO_RPMH_WAKE_TCS_CNT][PIANO_RPMH_MAX_NCPT];
++} piano_initial_sets;
++_Static_assert(PIANO_RPMH_SLEEP_TCS_BASE + PIANO_RPMH_SLEEP_TCS_CNT + PIANO_RPMH_WAKE_TCS_CNT ==
++    PIANO_RPMH_FAST_PATH_TCS_BASE, "contiguous sleep and wake banks");
+ 
+ static uint32_t piano_rpmh_io_rd32(void *ctx, uint32_t off);
+ static void piano_rpmh_emit_printf(void *ctx, const char *line);
+@@ -531,6 +540,10 @@
+ 		piano_vx_monitor = v == 1u;
+ 	}
+ 	v = 0u;
++	if (PE_parse_boot_argn("muyu-rpmh-origin", &v, sizeof(v))) {
++		piano_sleep_origin = v == 1u && piano_sleep_drv_trace && !piano_sleep_aop7 && !piano_vx_monitor;
++	}
++	v = 0u;
+ 	if (PE_parse_boot_argn("piano-sleep-wdt-suspend", &v, sizeof(v))) {
+ 		piano_sleep_wdt_suspend = piano_s2idle_gate_norm(v);
+ 	}
+@@ -593,6 +606,9 @@
+ 				continue;
+ 			}
+ 			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++			if (piano_sleep_origin) {
++				piano_initial_sets.enable[t] = en;
++			}
+ 			if (en == 0u) {
+ 				continue;
+ 			}
+@@ -608,6 +624,11 @@
+ 				}
+ 				uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR));
+ 				uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA));
++				if (piano_sleep_origin && t >= PIANO_RPMH_SLEEP_TCS_BASE && c < PIANO_RPMH_MAX_NCPT) {
++					const unsigned bank = t - PIANO_RPMH_SLEEP_TCS_BASE;
++					piano_initial_sets.slots[bank][c].addr = a;
++					piano_initial_sets.slots[bank][c].data = d;
++				}
+ 				if (bcm_all && t < PIANO_RPMH_ACTIVE_TCS_CNT) {
+ 					const struct piano_rpmh_bcm_meta *bm = piano_rpmh_find_bcm_meta(&piano_rpmh_cache, a);
+ 					if (bm != NULL && !bm->keepalive) {
+@@ -1533,6 +1554,46 @@
+ 	return used;
+ }
+ 
++/* Decode cached boot words after waking. Residue in a disabled ACTIVE
++ * slot is history only. Nothing here performs MMIO or changes any vote. */
++static void
++piano_origin_word(size_t *used, unsigned t, unsigned i, uint32_t addr, uint32_t data)
++{
++	char line[96], name[24];
++	piano_rpmh_decode_addr(&piano_rpmh_cache, addr, name, sizeof(name));
++	(void)snprintf(line, sizeof(line), "origin-word %u %u %#x %#x %s", t, i, addr, data, name);
++	piano_votes_append(used, line);
++}
++
++static void
++piano_origin_emit(size_t *used)
++{
++	const struct piano_rpmh_boot_active_cap *cap = &piano_boot_active;
++	char line[80];
++	(void)snprintf(line, sizeof(line), "origin drv2=%u ncpt=%u retained=%u",
++	    (unsigned)cap->captured, piano_rpmh_ncpt, cap->count);
++	piano_votes_append(used, line);
++	for (unsigned t = 0; t < PIANO_RPMH_FAST_PATH_TCS_BASE; ++t) {
++		const uint32_t en = piano_initial_sets.enable[t];
++		(void)snprintf(line, sizeof(line), "origin-enable %u %#x", t, en);
++		piano_votes_append(used, line);
++		if (t < PIANO_RPMH_SLEEP_TCS_BASE) {
++			continue;
++		}
++		const unsigned bank = t - PIANO_RPMH_SLEEP_TCS_BASE;
++		for (unsigned i = 0; i < PIANO_RPMH_MAX_NCPT; ++i) {
++			if ((en & (1u << i)) != 0u) {
++				piano_origin_word(used, t, i, piano_initial_sets.slots[bank][i].addr,
++				    piano_initial_sets.slots[bank][i].data);
++			}
++		}
++	}
++	for (unsigned j = 0; j < cap->count && j < PIANO_RPMH_BOOT_ACTIVE_MAX; ++j) {
++		const struct piano_rpmh_boot_active_word *w = &cap->words[j];
++		piano_origin_word(used, w->tcs, w->cmd, w->addr, w->data);
++	}
++}
++
+ /* Preserve the raw words and ordering. The driver-name table comes from
+  * the matching cliffs vendor module and is interpreted off-device. */
+ static void
+@@ -1722,6 +1783,9 @@
+ 	piano_trace_emit(&used);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_emit(&used);
++		if (piano_sleep_origin) {
++			piano_origin_emit(&used);
++		}
+ 		if (piano_sleep_fp_trace) {
+ 			piano_fp_emit(&used);
+ 		}

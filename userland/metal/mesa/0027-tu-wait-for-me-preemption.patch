@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:24:11 +0800
+Subject: [PATCH] tu: Let the CP leave a dispatch that follows a barrier
+
+A job on a ring of a higher priority interrupts a dispatch between two of its
+workgroups, in 1.7 ms on an Adreno 830. When dispatches are separated by a
+barrier or lie in several command buffers, it sometimes has to wait for all
+that is left of them, up to about ten: 594 ms with four dispatches of 200 ms.
+
+The CP reads on while a WAIT_FOR_IDLE is waited for. Wait for the ME, too,
+after a barrier and at the beginning of a command buffer. Another program then
+waits 9 ms at most for a job of forty dispatches of 470 ms.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2669,6 +2669,7 @@ tu_init_hw(struct tu_cmd_buffer *cmd, st
+ 
+    cmd->state.cache.pending_flush_bits &=
+       ~(TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CACHE_INVALIDATE);
++   cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
+ 
+    tu6_init_static_regs<CHIP>(cmd->device, cs);
+    tu_init_hw_rp<CHIP>(cs);
+@@ -10503,6 +10504,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+ 
++   /* The CP does not read past a dispatch until the one before has started
++    * all its workgroups, and can leave that one in the middle for another
++    * ring. A WAIT_FOR_IDLE breaks this: the CP reads on while it is waited
++    * for, takes about ten dispatches behind it for started and leaves only
++    * when they are all done.
++    */
++   if (cmd->state.cache.flush_bits)
++      cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+     */
+-- 
+2.43.0

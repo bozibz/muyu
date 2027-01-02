@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 30 Dec 2026 04:38:51 +0800
+Subject: [PATCH] sched_edge: add lightweight dynamic CLPC-like profile
+ feedback (armcpu-edge-dynamic)
+
+Add a lock-safe, allocation-free dynamic profile switcher for SM8635
+tri-cluster HAS_MCORE + sched_edge so MuyuThermal can adjust Edge spill
+weights according to active power profile (Low / Balanced / Performance):
+
+- Balanced (0): exact static v-z68d defaults (P->M 16, M->P 24, M->E 48,
+  P->E 64, E->M 64, E->P 80; UT/BG barred from X4).
+- Low (1): discourage E->M/P spill (UT/BG E->M disallowed; FIXPRI..DF
+  E->M=96, E->P=120, M->P=56 > M->E=32 so M prefers E-cores over X4).
+- Performance (2): responsive M->P (w=12) and P->M (w=12) for 4-5T bursts
+  onto 3.014 GHz X4 with higher M->E (64) / P->E (80) barriers while
+  keeping UT/BG strictly barred from X4.
+- Rollback: boot-arg armcpu-edge-dynamic=0 or runtime sysctl
+  machdep.armcpu_edge_dynamic=0 immediately restores exact Balanced static
+  v-z68d weights.
+- Lock-safe: serialized by sched_edge_mcore_lck mutex, short splsched() +
+  per-pset pset_lock() only around the 3x3x6 matrix update (zero
+  thread_call_enter, zero allocations), verified by sched_edge_config_verify().
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c               |  64 ++++++++++
+ osfmk/kern/sched_clutch.c            | 182 +++++++++++++++++++++++++++
+ osfmk/kern/sched_clutch.h            |   6 +
+ osfmk/kern/sched_edge_mcore_policy.h | 147 ++++++++++++++++++++++
+ 4 files changed, 399 insertions(+)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 23ac54e..2cf9a45 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -248,6 +248,70 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_gov,
+     0, 0, sysctl_piano_cpuidle_gov, "I",
+     "piano-cpuidle: predictive idle governor (0=legacy fixed threshold, 1=predictive; boot-arg muyu-cpuidle-gov)");
+ 
++#if HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837)
++extern kern_return_t sched_edge_mcore_set_profile(uint32_t profile);
++extern uint32_t sched_edge_mcore_get_profile(void);
++extern uint32_t sched_edge_mcore_get_dynamic(void);
++extern kern_return_t sched_edge_mcore_set_dynamic(uint32_t enable);
++
++static int
++sysctl_armcpu_edge_kr_to_errno(kern_return_t kr)
++{
++	switch (kr) {
++	case KERN_SUCCESS:
++		return 0;
++	case KERN_INVALID_ARGUMENT:
++		return EINVAL;
++	case KERN_NO_ACCESS:
++		return EPERM;
++	case KERN_NOT_SUPPORTED:
++		return ENOTSUP;
++	default:
++		return EIO;
++	}
++}
++
++static int
++sysctl_armcpu_edge_dynamic SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, (int)sched_edge_mcore_get_dynamic(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		if (new_value < 0 || new_value > 1) {
++			return EINVAL;
++		}
++		error = sysctl_armcpu_edge_kr_to_errno(sched_edge_mcore_set_dynamic((uint32_t)new_value));
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, armcpu_edge_dynamic,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_armcpu_edge_dynamic, "I",
++    "SM8635 dynamic sched_edge CLPC-like profile feedback (0=static v-z68d defaults, 1=dynamic)");
++
++static int
++sysctl_armcpu_edge_profile SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, (int)sched_edge_mcore_get_profile(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		if (new_value < 0 || new_value > 2) {
++			return EINVAL;
++		}
++		error = sysctl_armcpu_edge_kr_to_errno(sched_edge_mcore_set_profile((uint32_t)new_value));
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, armcpu_edge_profile,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_armcpu_edge_profile, "I",
++    "SM8635 active sched_edge profile (0=balanced, 1=low, 2=performance)");
++#endif /* HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) */
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t piano_sleep_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 461bd91..aa3c720 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -30,6 +30,7 @@
+ 
+ #include <kern/debug.h>
+ #include <kern/kern_types.h>
++#include <kern/locks.h>
+ #include <kern/machine.h>
+ #include <kern/misc_protos.h>
+ #include <kern/queue.h>
+@@ -6346,6 +6347,14 @@ sched_edge_pset_made_schedulable(
+ #endif /* !SCHED_TEST_HARNESS */
+ 
+ 
++#if CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS
++static LCK_GRP_DECLARE(sched_edge_mcore_lck_grp, "sched_edge_mcore");
++static LCK_MTX_DECLARE(sched_edge_mcore_lck, &sched_edge_mcore_lck_grp);
++static _Atomic uint32_t sched_edge_mcore_dynamic = 1u;
++static _Atomic uint32_t sched_edge_mcore_cur_profile = SCHED_EDGE_MCORE_PROFILE_BALANCED;
++static _Atomic uint64_t sched_edge_mcore_updates = 0ULL;
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS */
++
+ /*
+  * sched_edge_cpu_init_completed()
+  *
+@@ -6520,6 +6529,14 @@ sched_edge_cpu_init_completed(void)
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
+ 	splx(s);
++#if CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS
++	{
++		uint32_t dyn_arg = 1u;
++		if (PE_parse_boot_argn("armcpu-edge-dynamic", &dyn_arg, sizeof(dyn_arg))) {
++			os_atomic_store(&sched_edge_mcore_dynamic, dyn_arg != 0u ? 1u : 0u, release);
++		}
++	}
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS */
+ #if CONFIG_SCHED_EDGE && HAS_MCORE && CONFIG_THREAD_GROUPS && !SCHED_TEST_HARNESS
+ 	/* Backfill preferred psets for early-boot TGs created while sched_num_psets == 1. */
+ 	thread_group_mcore_apply_all_defaults();
+@@ -6527,6 +6544,171 @@ sched_edge_cpu_init_completed(void)
+ }
+ 
+ #if CONFIG_SCHED_EDGE && HAS_MCORE && !SCHED_TEST_HARNESS
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++static void
++sched_edge_mcore_apply_matrix_locked(uint32_t profile)
++{
++	spl_t s = splsched();
++	for (pset_id_t src_pset_id = 0; src_pset_id < sched_num_psets; src_pset_id++) {
++		processor_set_t src_pset = pset_for_id(src_pset_id);
++		pset_lock(src_pset);
++		for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++			src_pset->max_parallel_cores[bucket] = src_pset->cpu_set_count;
++			src_pset->max_parallel_clusters[bucket] = 1;
++		}
++		for (pset_id_t dst_pset_id = 0; dst_pset_id < sched_num_psets; dst_pset_id++) {
++			if (dst_pset_id == src_pset_id) {
++				continue;
++			}
++			processor_set_t dst_pset = pset_for_id(dst_pset_id);
++			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++				uint32_t mcore_weight = 0u;
++				bool mcore_mig = false;
++				bool mcore_steal = false;
++				sched_edge_mcore_edge_params_for_profile(
++				    profile,
++				    (uint32_t)src_pset->pset_type,
++				    (uint32_t)dst_pset->pset_type,
++				    (uint32_t)bucket,
++				    &mcore_weight, &mcore_mig, &mcore_steal);
++				sched_clutch_edge edge_config = (sched_clutch_edge){
++					.sce_migration_weight = mcore_weight,
++					.sce_migration_allowed = mcore_mig ? 1 : 0,
++					.sce_steal_allowed = mcore_steal ? 1 : 0,
++				};
++#if CONFIG_SCHED_PERF_ISLANDS
++				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
++					if (bucket == TH_BUCKET_SHARE_BG) {
++						edge_config = (sched_clutch_edge){
++							.sce_migration_weight = 0,
++							.sce_migration_allowed = 0,
++							.sce_steal_allowed = 0,
++						};
++					} else {
++						edge_config.sce_migration_weight = sched_edge_qos_friction_weight_us[bucket];
++					}
++				} else if ((src_pset->pset_type == PSET_AMP_P) && (dst_pset->pset_type == PSET_AMP_M)) {
++					assert3u(edge_config.sce_migration_weight, >=, dst_pset->pset_id);
++					edge_config.sce_migration_weight -= dst_pset->pset_id;
++				}
++#endif /* CONFIG_SCHED_PERF_ISLANDS */
++				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
++				if (edge_config.sce_migration_allowed) {
++					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
++					if (pset_is_primary(dst_pset_id)) {
++						src_pset->max_parallel_clusters[bucket] += 1;
++					}
++				}
++			}
++		}
++		sched_edge_config_pset_push(src_pset_id);
++		pset_unlock(src_pset);
++	}
++	sched_edge_config_final_push();
++#if DEVELOPMENT || DEBUG
++	assert(sched_edge_config_verify());
++#endif /* DEVELOPMENT || DEBUG */
++	splx(s);
++	os_atomic_store(&sched_edge_mcore_cur_profile, profile, release);
++	os_atomic_inc(&sched_edge_mcore_updates, relaxed);
++}
++
++kern_return_t
++sched_edge_mcore_set_profile(uint32_t profile)
++{
++	if (profile >= SCHED_EDGE_MCORE_PROFILE_COUNT) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (!sched_is_cpu_init_completed() || sched_num_psets <= 1) {
++		return KERN_FAILURE;
++	}
++	if (ml_at_interrupt_context()) {
++		return KERN_NO_ACCESS;
++	}
++	const uint32_t effective = (os_atomic_load(&sched_edge_mcore_dynamic, acquire) != 0u)
++	    ? profile
++	    : SCHED_EDGE_MCORE_PROFILE_BALANCED;
++	if (os_atomic_load(&sched_edge_mcore_cur_profile, acquire) == effective) {
++		return KERN_SUCCESS;
++	}
++	lck_mtx_lock(&sched_edge_mcore_lck);
++	const uint32_t target = (os_atomic_load(&sched_edge_mcore_dynamic, acquire) != 0u)
++	    ? profile
++	    : SCHED_EDGE_MCORE_PROFILE_BALANCED;
++	if (os_atomic_load(&sched_edge_mcore_cur_profile, acquire) != target) {
++		sched_edge_mcore_apply_matrix_locked(target);
++	}
++	lck_mtx_unlock(&sched_edge_mcore_lck);
++	return KERN_SUCCESS;
++}
++
++uint32_t
++sched_edge_mcore_get_profile(void)
++{
++	return os_atomic_load(&sched_edge_mcore_cur_profile, acquire);
++}
++
++uint32_t
++sched_edge_mcore_get_dynamic(void)
++{
++	return os_atomic_load(&sched_edge_mcore_dynamic, acquire);
++}
++
++kern_return_t
++sched_edge_mcore_set_dynamic(uint32_t enable)
++{
++	if (enable > 1u) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (ml_at_interrupt_context()) {
++		return KERN_NO_ACCESS;
++	}
++	lck_mtx_lock(&sched_edge_mcore_lck);
++	os_atomic_store(&sched_edge_mcore_dynamic, enable, release);
++	if (enable == 0u && sched_is_cpu_init_completed() && sched_num_psets > 1 &&
++	    os_atomic_load(&sched_edge_mcore_cur_profile, acquire) != SCHED_EDGE_MCORE_PROFILE_BALANCED) {
++		sched_edge_mcore_apply_matrix_locked(SCHED_EDGE_MCORE_PROFILE_BALANCED);
++	}
++	lck_mtx_unlock(&sched_edge_mcore_lck);
++	return KERN_SUCCESS;
++}
++
++uint64_t
++sched_edge_mcore_get_updates(void)
++{
++	return os_atomic_load(&sched_edge_mcore_updates, relaxed);
++}
++#else /* !ARM64_BOARD_CONFIG_BCM2837 */
++kern_return_t
++sched_edge_mcore_set_profile(uint32_t profile __unused)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++uint32_t
++sched_edge_mcore_get_profile(void)
++{
++	return SCHED_EDGE_MCORE_PROFILE_BALANCED;
++}
++
++uint32_t
++sched_edge_mcore_get_dynamic(void)
++{
++	return 0u;
++}
++
++kern_return_t
++sched_edge_mcore_set_dynamic(uint32_t enable __unused)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++uint64_t
++sched_edge_mcore_get_updates(void)
++{
++	return 0ULL;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+ _Static_assert(SCHED_EDGE_MCORE_BUCKET_FIXPRI == TH_BUCKET_FIXPRI, "mcore bucket FIXPRI mismatch");
+ _Static_assert(SCHED_EDGE_MCORE_BUCKET_FG == TH_BUCKET_SHARE_FG, "mcore bucket FG mismatch");
+ _Static_assert(SCHED_EDGE_MCORE_BUCKET_IN == TH_BUCKET_SHARE_IN, "mcore bucket IN mismatch");
+diff --git a/osfmk/kern/sched_clutch.h b/osfmk/kern/sched_clutch.h
+index 3121c8b..ee5292e 100644
+--- a/osfmk/kern/sched_clutch.h
++++ b/osfmk/kern/sched_clutch.h
+@@ -391,6 +391,12 @@ extern kern_return_t sched_clutch_thread_group_cpu_time_for_thread(thread_t thre
+ void sched_edge_matrix_get(sched_clutch_edge *edge_matrix, bool *edge_request_bitmap, uint64_t flags, uint64_t num_psets);
+ void sched_edge_matrix_set(sched_clutch_edge *edge_matrix, bool *edge_changes_bitmap, uint64_t flags, uint64_t num_psets);
+ void sched_edge_tg_preferred_pset_change(struct thread_group *tg, pset_id_t tg_bucket_preferred_pset[TH_BUCKET_SCHED_MAX], sched_perfcontrol_preferred_cluster_options_t options);
++/* Dynamic SM8635 CLPC-like profile feedback (armcpu-edge-dynamic=0 restores static v-z68d defaults). */
++kern_return_t sched_edge_mcore_set_profile(uint32_t profile);
++uint32_t sched_edge_mcore_get_profile(void);
++uint32_t sched_edge_mcore_get_dynamic(void);
++kern_return_t sched_edge_mcore_set_dynamic(uint32_t enable);
++uint64_t sched_edge_mcore_get_updates(void);
+ 
+ /*
+  * Iterate through the entire edge matrix by src pset, dst pset, and scheduling
+diff --git a/osfmk/kern/sched_edge_mcore_policy.h b/osfmk/kern/sched_edge_mcore_policy.h
+index 75961f8..a9753d6 100644
+--- a/osfmk/kern/sched_edge_mcore_policy.h
++++ b/osfmk/kern/sched_edge_mcore_policy.h
+@@ -71,6 +71,37 @@
+ #define SCHED_EDGE_MCORE_WEIGHT_E_TO_M 64u
+ #define SCHED_EDGE_MCORE_WEIGHT_E_TO_P 80u
+ 
++/*
++ * Dynamic CLPC-like Edge profiles driven by MuyuThermal (rollback: armcpu-edge-dynamic=0):
++ *   - BALANCED (0): exact static v-z68d defaults above.
++ *   - LOW (1):      discourage E->M/P spill (block UT/BG E->M, raise FIXPRI..DF
++ *                   E->M=96 / E->P=120 / M->P=56 > M->E=32 so M prefers spilling
++ *                   to E-cores before waking the 3.0 GHz X4 rail).
++ *   - PERFORMANCE (2): responsive M->P (w=12) for 4-5T bursts onto 3.014 GHz X4,
++ *                   fast P->M (w=12), higher M->E (64) / P->E (80) barriers to keep
++ *                   active threads on Super+Performance cores while UT/BG stay barred from X4.
++ * All three profiles satisfy sched_edge_config_verify() (per-bucket transitivity,
++ * non-decreasing QoS strictness, and PERF_ISLANDS P->M weight >= dst_pset_id).
++ */
++#define SCHED_EDGE_MCORE_PROFILE_BALANCED    0u
++#define SCHED_EDGE_MCORE_PROFILE_LOW         1u
++#define SCHED_EDGE_MCORE_PROFILE_PERFORMANCE 2u
++#define SCHED_EDGE_MCORE_PROFILE_COUNT       3u
++
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_P_TO_M   16u
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_M_TO_E   32u
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_P_TO_E   48u
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_M_TO_P   56u
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_E_TO_M   96u
++#define SCHED_EDGE_MCORE_LOW_WEIGHT_E_TO_P   120u
++
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_P_TO_M  12u
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_M_TO_P  12u
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_E_TO_M  48u
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_M_TO_E  64u
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_E_TO_P  64u
++#define SCHED_EDGE_MCORE_PERF_WEIGHT_P_TO_E  80u
++
+ static inline bool
+ sched_edge_mcore_tg_is_system_or_bg(uint64_t tg_id, uint32_t tg_flags)
+ {
+@@ -209,6 +240,122 @@ sched_edge_mcore_edge_params_for_bucket(
+ 	*steal_allowed_out = false;
+ }
+ 
++/*
++ * Profile-aware Edge migration parameters for dynamic CLPC-like feedback.
++ * BALANCED (or any out-of-range profile) returns the exact static v-z68d matrix.
++ */
++static inline void
++sched_edge_mcore_edge_params_for_profile(
++	uint32_t profile,
++	uint32_t src_type,
++	uint32_t dst_type,
++	uint32_t bucket,
++	uint32_t *weight_out,
++	bool *migration_allowed_out,
++	bool *steal_allowed_out)
++{
++	if (profile == SCHED_EDGE_MCORE_PROFILE_BALANCED ||
++	    profile >= SCHED_EDGE_MCORE_PROFILE_COUNT) {
++		sched_edge_mcore_edge_params_for_bucket(src_type, dst_type, bucket,
++		    weight_out, migration_allowed_out, steal_allowed_out);
++		return;
++	}
++	if (src_type == dst_type) {
++		*weight_out = 0u;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (profile == SCHED_EDGE_MCORE_PROFILE_LOW) {
++		if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++			*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_P_TO_M;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++		if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++			*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_M_TO_E;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++		if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++			*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_P_TO_E;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++		if (bucket <= SCHED_EDGE_MCORE_BUCKET_DF) {
++			if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++				*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_M_TO_P;
++				*migration_allowed_out = true;
++				*steal_allowed_out = true;
++				return;
++			}
++			if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++				*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_E_TO_M;
++				*migration_allowed_out = true;
++				*steal_allowed_out = true;
++				return;
++			}
++			if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++				*weight_out = SCHED_EDGE_MCORE_LOW_WEIGHT_E_TO_P;
++				*migration_allowed_out = true;
++				*steal_allowed_out = true;
++				return;
++			}
++		}
++		/* Low Power: UT/BG stay strictly confined to E-cores (no E->M, E->P, or M->P spill). */
++		*weight_out = 0u;
++		*migration_allowed_out = false;
++		*steal_allowed_out = false;
++		return;
++	}
++	/* SCHED_EDGE_MCORE_PROFILE_PERFORMANCE */
++	if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++		*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_P_TO_M;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++		*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_M_TO_E;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++		*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_P_TO_E;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++		*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_E_TO_M;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (bucket <= SCHED_EDGE_MCORE_BUCKET_DF) {
++		if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++			*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_M_TO_P;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++		if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++			*weight_out = SCHED_EDGE_MCORE_PERF_WEIGHT_E_TO_P;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++	}
++	/* UT/BG remain barred from Super (X4) even in Performance profile. */
++	*weight_out = 0u;
++	*migration_allowed_out = false;
++	*steal_allowed_out = false;
++}
++
+ static inline void
+ sched_edge_mcore_edge_params(
+ 	uint32_t src_type,

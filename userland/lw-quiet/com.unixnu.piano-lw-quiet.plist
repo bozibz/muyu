@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  piano-lw-quiet (LT-D10): hold Apple's audiomxd (SIGSTOP) while nobody is logged in
+  on /dev/console at the login window and immediately resume (SIGCONT) on user login.
+  Staged under /Library/Application Support/Muyu/libexec/piano-lw-quiet and
+  /Library/Application Support/Muyu/LaunchDaemons/com.unixnu.piano-lw-quiet.plist,
+  wired into /usr/local/libexec/piano-lw-quiet and /Library/LaunchDaemons/ by
+  image/bringup/project-links.sh. Kill-switches: piano-lw-quiet=0 or muyu-lw-quiet=0.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.unixnu.piano-lw-quiet</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/usr/local/libexec/piano-lw-quiet</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>

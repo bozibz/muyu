@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 15 Dec 2026 20:10:00 +0800
+Subject: [PATCH] sched_amp/bsd/piano_pm: tunable AMP IPI/rebalance cooldown, k27-deny-exec2 prefix matching, and clean self-sample
+
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index adecb9d..189ecd3 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7488,11 +7488,43 @@ bad:
+  * ReportCrash. EPERM from exec: launchd's spawn fails, the job's clients get an error from the lookup instead.
+  */
+ static TUNABLE_STR(k27_deny_exec, 512, "k27-deny-exec", "/usr/libexec/mobileactivationd");
++static TUNABLE_STR(k27_deny_exec2, 512, "k27-deny-exec2", "");
++uint64_t k27_deny_exec_hits = 0;
++
++static bool
++k27_deny_list_matches(const char *list, const char *path, size_t path_len,
++    const char *base, size_t base_len)
++{
++	if (list == NULL || list[0] == '\0') {
++		return false;
++	}
++	for (const char *n = list; *n;) {
++		size_t l = 0;
++		while (n[l] && n[l] != ',') {
++			l++;
++		}
++		if (l) {
++			if (n[0] == '/') {
++				if (path_len == l && strncmp(path, n, l) == 0) {
++					return true;
++				}
++			} else if (l > 1 && n[l - 1] == '*') {
++				if (base_len >= l - 1 && strncmp(base, n, l - 1) == 0) {
++					return true;
++				}
++			} else if (base_len == l && strncmp(base, n, l) == 0) {
++				return true;
++			}
++		}
++		n += l + (n[l] == ',');
++	}
++	return false;
++}
+ 
+ static bool
+ k27_exec_denied(struct vnode *vp)
+ {
+-	if (k27_deny_exec[0] == '\0') {
++	if (k27_deny_exec[0] == '\0' && k27_deny_exec2[0] == '\0') {
+ 		return false;
+ 	}
+ 	char *path = zalloc(ZV_NAMEI);
+@@ -7503,26 +7535,13 @@ k27_exec_denied(struct vnode *vp)
+ 		const char *slash = strrchr(path, '/');
+ 		const char *base = slash ? slash + 1 : path;
+ 		const size_t base_len = strlen(base);
+-		for (const char *n = k27_deny_exec; *n;) {
+-			size_t l = 0;
+-			while (n[l] && n[l] != ',') {
+-				l++;
+-			}
+-			if (l) {
+-				if (n[0] == '/') {
+-					if (path_len == l && strncmp(path, n, l) == 0) {
+-						denied = true;
+-						break;
+-					}
+-				} else if (base_len == l && strncmp(base, n, l) == 0) {
+-					denied = true;
+-					break;
+-				}
+-			}
+-			n += l + (n[l] == ',');
+-		}
++		denied = k27_deny_list_matches(k27_deny_exec, path, path_len, base, base_len) ||
++		    k27_deny_list_matches(k27_deny_exec2, path, path_len, base, base_len);
+ 	}
+ 	zfree(ZV_NAMEI, path);
++	if (denied) {
++		os_atomic_inc(&k27_deny_exec_hits, relaxed);
++	}
+ 	return denied;
+ }
+ #endif
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index bfc960e..74ad94e 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1393,29 +1393,31 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 		piano_cpuidle_line(line, sizeof(line), cpu, true);
+ 		printf("piano-cpuidle: %s\n", line);
+ 		if (was_ready && delta_entries == 0) {
+-			struct piano_busy_snap *s = &piano_busy_snaps[cpu];
+-			s->pid = -1;
+-			s->pri = 0;
+-			s->tid = 0;
+-			s->pc = 0;
+-			s->lr = 0;
+-			s->name[0] = '\0';
+-			s->tname[0] = '\0';
+-			os_atomic_store(&s->done, 0u, relaxed);
+ 			if (cpu == (unsigned)cpu_number()) {
+-				piano_sample_active_cb(s);
+-			} else if (cpu_xcall((int)cpu, piano_sample_active_cb, s) == KERN_SUCCESS) {
+-				for (unsigned i = 0; i < 2000u && os_atomic_load(&s->done, acquire) == 0u; i++) {
+-					delay(1);
+-				}
+-			}
+-			if (os_atomic_load(&s->done, acquire) != 0u) {
+-				printf("piano-cpuidle: cpu%u 0%% idle -> %s[%d] pri=%d tid=%llu pc=%#llx lr=%#llx%s%s\n",
+-				    cpu, s->name, s->pid, s->pri, (unsigned long long)s->tid,
+-				    (unsigned long long)s->pc, (unsigned long long)s->lr,
+-				    s->tname[0] ? " tn=" : "", s->tname);
++				printf("piano-cpuidle: cpu%u 0%% idle -> (self=piano_cpuidle_tick)\n", cpu);
+ 			} else {
+-				printf("piano-cpuidle: cpu%u 0%% idle -> (xcall timeout)\n", cpu);
++				struct piano_busy_snap *s = &piano_busy_snaps[cpu];
++				s->pid = -1;
++				s->pri = 0;
++				s->tid = 0;
++				s->pc = 0;
++				s->lr = 0;
++				s->name[0] = '\0';
++				s->tname[0] = '\0';
++				os_atomic_store(&s->done, 0u, relaxed);
++				if (cpu_xcall((int)cpu, piano_sample_active_cb, s) == KERN_SUCCESS) {
++					for (unsigned i = 0; i < 2000u && os_atomic_load(&s->done, acquire) == 0u; i++) {
++						delay(1);
++					}
++				}
++				if (os_atomic_load(&s->done, acquire) != 0u) {
++					printf("piano-cpuidle: cpu%u 0%% idle -> %s[%d] pri=%d tid=%llu pc=%#llx lr=%#llx%s%s\n",
++					    cpu, s->name, s->pid, s->pri, (unsigned long long)s->tid,
++					    (unsigned long long)s->pc, (unsigned long long)s->lr,
++					    s->tname[0] ? " tn=" : "", s->tname);
++				} else {
++					printf("piano-cpuidle: cpu%u 0%% idle -> (xcall timeout)\n", cpu);
++				}
+ 			}
+ 		}
+ 	}
+@@ -1449,10 +1451,18 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 		    "%s%u(%llu/%llu/%llu)", cpu ? " " : "", cpu,
+ 		    (unsigned long long)dt, (unsigned long long)di, (unsigned long long)dsw);
+ 	}
++	extern uint64_t piano_amp_rebal_skipped;
++	static uint64_t seen_rebal_skip;
++	uint64_t cur_rs = os_atomic_load(&piano_amp_rebal_skipped, relaxed);
++	uint64_t d_rs = cur_rs - seen_rebal_skip;
++	seen_rebal_skip = cur_rs;
++	extern uint64_t k27_deny_exec_hits;
++	uint64_t deny_tot = os_atomic_load(&k27_deny_exec_hits, relaxed);
+ 	printf("piano-cpuidle: wakeups c0..7(t/i/sw): %s\n", wbuf);
+-	printf("piano-cpuidle: sigp nop=%llu ast=%llu def=%llu xcall=%llu tmr=%llu oth=%llu\n",
++	printf("piano-cpuidle: sigp nop=%llu ast=%llu def=%llu xcall=%llu tmr=%llu oth=%llu rebal_skip=%llu deny=%llu\n",
+ 	    (unsigned long long)sigp_d[0], (unsigned long long)sigp_d[1], (unsigned long long)sigp_d[2],
+-	    (unsigned long long)sigp_d[3], (unsigned long long)sigp_d[4], (unsigned long long)sigp_d[5]);
++	    (unsigned long long)sigp_d[3], (unsigned long long)sigp_d[4], (unsigned long long)sigp_d[5],
++	    (unsigned long long)d_rs, (unsigned long long)deny_tot);
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-cpuidle: RPMh sleep %s\n", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..2c9d3cd 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -44,6 +44,8 @@
+ #include <kern/thread.h>
+ #include <machine/atomic.h>
+ #include <sys/kdebug.h>
++#include <kern/clock.h>
++#include <kern/startup.h>
+ #include <kern/sched_amp_common.h>
+ #include <stdatomic.h>
+ 
+@@ -57,7 +59,9 @@
+  * for spill.
+  */
+ int sched_amp_spill_deferred_ipi = 1;
+-int sched_amp_pcores_preempt_immediate_ipi = 1;
++TUNABLE_WRITEABLE(int, sched_amp_pcores_preempt_immediate_ipi, "muyu-amp-pcore-imm-ipi", 1);
++static TUNABLE(uint32_t, muyu_amp_rebal_us, "muyu-amp-rebal-us", 0);
++uint64_t piano_amp_rebal_skipped = 0;
+ 
+ #if !CONFIG_SCHED_EDGE
+ 
+@@ -339,6 +343,25 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ 		return false;
+ 	}
+ 
++	static uint64_t cooldown_abs = 0;
++	static uint64_t last_rebal_abs = 0;
++	if (muyu_amp_rebal_us > 0) {
++		uint64_t cd = os_atomic_load(&cooldown_abs, relaxed);
++		if (cd == 0) {
++			nanoseconds_to_absolutetime((uint64_t)muyu_amp_rebal_us * NSEC_PER_USEC, &cd);
++			if (cd == 0) {
++				cd = 1;
++			}
++			os_atomic_store(&cooldown_abs, cd, relaxed);
++		}
++		uint64_t now = mach_absolute_time();
++		uint64_t prev = os_atomic_load(&last_rebal_abs, relaxed);
++		if (prev != 0 && now >= prev && (now - prev) < cd) {
++			os_atomic_inc(&piano_amp_rebal_skipped, relaxed);
++			return false;
++		}
++	}
++
+ 	/*
+ 	 * cprocessor is an idle, recommended P core processor.
+ 	 * Look for P-eligible threads that have spilled to an E core
+@@ -372,6 +395,10 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ 		sched_ipi_perform(ast_processor, ipi_type[cpuid]);
+ 	}
+ 
++	if (ast_processor_map != 0 && muyu_amp_rebal_us > 0) {
++		os_atomic_store(&last_rebal_abs, mach_absolute_time(), relaxed);
++	}
++
+ 	/* Core should light-weight idle using WFE if it just sent out rebalance IPIs */
+ 	return ast_processor_map != 0;
+ }

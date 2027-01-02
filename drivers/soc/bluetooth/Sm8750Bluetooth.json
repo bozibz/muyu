@@ -1,0 +1,206 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU contributors; Copyright © 2026 breezeczz",
+  "name": "Sm8750Bluetooth",
+  "bundle": "com.unixnu.driver.Sm8750Bluetooth",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Bluetooth/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.unixnu.driver.NativeUfs": "1.0.0",
+    "com.apple.iokit.IOBluetoothFamily": "9.0.0"
+  },
+  "personalities": {
+    "Sm8750Bluetooth": {
+      "CFBundleIdentifier": "com.unixnu.driver.Sm8750Bluetooth",
+      "IOClass": "Sm8750Bluetooth",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Bluetooth"
+    }
+  },
+  "patch_personalities": {
+    "com.apple.driver.AppleUSBHostMergeProperties": {
+      "AnkerUsbPowerSinkCapability-3000": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple 0x9226-7 Device": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple 0x9226-7 Interface": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple Acrylic Keyboard": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple LED Display Audio Device": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple Studio Display": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple WS Device": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Apple WS Interface": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-1000": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-1300": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-1500": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-2100": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-2400": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-3000": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-500": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-700": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUsbPowerSinkCapability-800": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "BelkinUsbPowerSinkCapability-1500": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "DisplayiSight - 0x219": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Lightning Digital AV Adapter": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Lightning VGA Adapter": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Linksys USB3GIGV1": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "LogitechUsbPowerSinkCapability-2400": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Moshi USB 10/100/1000 LAN": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "SIXAXIS controller": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "eLicenser Enable Data Toggle Reset": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "iPhoneUsbPowerSinkCapability-1000": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "iPhoneUsbPowerSinkCapability-2400": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "iPod": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      }
+    },
+    "com.apple.iokit.IOAccessoryManager": {
+      "Bulk Data": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data EA": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data HID": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data HID Input": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data PD": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data Proxy PD": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data SNTP": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Bulk Data System States": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Dock 0-pin": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Dock 30-pin": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Dock USB UFP": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "HSAID Bulk Data": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "IAP ID Bus": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "IAP Serial Port": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "IOPort Auto Match": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "KeyboardA Property Merge": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "KeyboardB Property Merge": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Power Source Detect": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "VADResourceArbiter": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      }
+    },
+    "com.apple.iokit.IOBluetoothFamily": {
+      "Bluetooth Entitlement": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "IOBluetoothHCIController": {
+        "IOResourceMatch": "Sm8750BluetoothStack"
+      },
+      "MacPro6_1 BRCM20702B0 Hub": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      }
+    },
+    "com.apple.iokit.IOUSBHostFamily": {
+      "AppleUSBHostResources": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "AppleUSBHostResourcesTypeC": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      }
+    },
+    "com.apple.driver.usb.AppleUSBHostPlatformProperties": {
+      "Mac Internal Hub Properties": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      },
+      "Mac Internal Hub Properties 2": {
+        "IOProviderClass": "Sm8750BluetoothUnusedHardware"
+      }
+    }
+  }
+}

@@ -1,0 +1,655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 19:45:00 +0800
+Subject: [PATCH] arm64: park ArmCpu SPIs to boot CPU across s2idle and harden frozen secondary IRQ swallow
+
+Clean-room APSL-2.0 fix for SM8635 (muyu, cliffs) s2idle PDC/SPMI wake delivery:
+
+- Root cause: ArmCpu (gSpiCpuArg=-1, P-core round-robin) sets gSmpSpiReady=1 at
+  SMP bringup, so armcpu_spi_attach(PIANO_PDC_SPMI_INTID=513) on first
+  piano_s2idle_enter() routed GICD_IROUTER[513] to a secondary P-core instead of
+  CPU 0. Because piano_pm.c never called ArmCpu's exported
+  armcpu_spi_park_to_boot(1)/(0), level-high PMK8550 SPMI wakeups (10 s RTC WDT
+  feed or short power-key press) fired on a parked secondary core where
+  piano_swallow_pending() blindly executed IAR1+EOIR1 without clearing the SPMI
+  latch, causing a ~98k/s llcc-off spin storm and starving CPU 0 of wake IRQs.
+- SPI parking lifecycle (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - Declare extern int armcpu_spi_park_to_boot(int park) and add pure helpers
+    piano_s2idle_spi_park_enter()/exit() and piano_pdc_spi_wake_allowed().
+  - Call armcpu_spi_park_to_boot(1) in piano_s2idle_enter() BEFORE parking
+    secondary CPUs and BEFORE disable_preemption()/ml_set_interrupts_enabled(FALSE)
+    (ArmCpu acquires IOLock), routing all registered SPIs (including SPMI 513 and
+    IPCC 261) to CPU 0 before piano_pdc_arm_s2idle() arms PDC.
+  - Pair with armcpu_spi_park_to_boot(0) on EVERY exit path (normal wake AND
+    every abort/cancel path) AFTER secondary CPUs leave the park and interrupts
+    and preemption are re-enabled.
+  - If armcpu_spi_park_to_boot(1) fails, record the error and refuse PDC SPI
+    arming so s2idle degrades safely to CPU 0 local-vtimer fast polling.
+  - Also disarm PON/RTC HW latches if armcpu_spi_set_enabled(513, true) fails,
+    and handle IPCC SPI 261 if it arrives during piano_wait_power_release().
+- Frozen secondary-CPU IRQ swallow hardening (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - Add piano_intid_is_ipi() and piano_park_swallow_irq() so piano_swallow_pending()
+    only IAR1+EOIR1s IPIs (SGIs < 16 or ArmCpu SPI-IPIs 1004..1019).
+  - Never blindly IAR1+EOIR1 a non-IPI SPI (id >= 32): mask any stray SPI via
+    armcpu_spi_set_enabled(id, false) without acknowledging it (or before EOI if
+    it overtook an IPI between HPPIR1 and IAR1), record stray_spi diagnostics,
+    and avoid tight PSCI llcc-off spinning if a stray line stays pending.
+- Diagnostics (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - Latch last-suspend pon_arm/rtc_arm plus park/park_err/stray_spi in
+    machdep.piano_sleep via piano_pdc_diag_format() while preserving every
+    existing parsed token (rtc:<N>, foreign:<N>).
+
+SPDX-License-Identifier: APSL-2.0
+---
+diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
+--- a/osfmk/arm64/piano_pdc.h
++++ b/osfmk/arm64/piano_pdc.h
+@@ -365,6 +365,284 @@
+ 	out->wake_irq   = (uint16_t)buf[4] | (uint16_t)((uint16_t)buf[5] << 8);
+ 	out->reason     = (uint8_t)(buf[6] & reason_mask);
+ 	out->flags      = buf[7];
++}
++
++/* ArmCpu IPI INTID range: SGIs 0..15 or ArmCpu SPI-IPI slots 1004..1019. */
++#define PIANO_INTID_SPI_IPI_BASE    1004u
++#define PIANO_INTID_SPI_IPI_COUNT   16u
++
++static inline bool
++piano_intid_is_ipi(uint32_t id)
++{
++	return id < 16u || (id >= PIANO_INTID_SPI_IPI_BASE &&
++	    id < PIANO_INTID_SPI_IPI_BASE + PIANO_INTID_SPI_IPI_COUNT);
++}
++
++enum piano_swallow_result {
++	PIANO_SWALLOW_NONE           = 0,
++	PIANO_SWALLOW_IPI            = 1,
++	PIANO_SWALLOW_STRAY_MASKED   = 2,
++	PIANO_SWALLOW_STRAY_UNMASKED = 3,
++};
++
++struct piano_swallow_ops {
++	uint32_t (*read_hppir)(void *ctx);
++	uint32_t (*read_iar)(void *ctx);
++	void     (*write_eoir)(void *ctx, uint32_t id);
++	int      (*disable_spi)(void *ctx, uint32_t id);
++	void     *ctx;
++};
++
++/*
++ * Frozen secondary-CPU IRQ handler for piano_park_here():
++ * - Acknowledge + EOI ONLY IPIs (SGIs < 16 or ArmCpu SPI-IPIs 1004..1019).
++ * - Never blindly IAR1+EOIR1 a non-IPI SPI (id >= 32): doing so on a level-triggered
++ *   SPI (such as PMK8550 SPMI INTID 513) without clearing its peripheral latch causes
++ *   an immediate re-assert and ~98k/s llcc-off spin storm. Instead mask it via GICD
++ *   (GICD_ICENABLER) without acknowledging it.
++ * - If a non-IPI SPI overtakes an IPI between HPPIR1 and IAR1, mask it in GICD BEFORE
++ *   writing EOIR1 (mandatory once IAR1 activates the INTID).
++ * - Never acknowledge a non-IPI PPI (16..31); return STRAY_UNMASKED so the caller
++ *   avoids tight PSCI re-entry spinning.
++ */
++static inline enum piano_swallow_result
++piano_park_swallow_irq(const struct piano_swallow_ops *ops, uint32_t *intid_out)
++{
++	if (intid_out != NULL) {
++		*intid_out = 1023u;
++	}
++	if (ops == NULL || ops->read_hppir == NULL || ops->read_iar == NULL || ops->write_eoir == NULL) {
++		return PIANO_SWALLOW_NONE;
++	}
++	const uint32_t hppir = ops->read_hppir(ops->ctx) & 0xffffffu;
++	if (hppir >= 1020u) {
++		return PIANO_SWALLOW_NONE;
++	}
++	if (!piano_intid_is_ipi(hppir)) {
++		if (intid_out != NULL) {
++			*intid_out = hppir;
++		}
++		if (hppir >= 32u && ops->disable_spi != NULL && ops->disable_spi(ops->ctx, hppir) == 0) {
++			return PIANO_SWALLOW_STRAY_MASKED;
++		}
++		return PIANO_SWALLOW_STRAY_UNMASKED;
++	}
++	const uint32_t id = ops->read_iar(ops->ctx) & 0xffffffu;
++	if (id >= 1020u) {
++		return PIANO_SWALLOW_NONE;
++	}
++	if (intid_out != NULL) {
++		*intid_out = id;
++	}
++	if (piano_intid_is_ipi(id)) {
++		ops->write_eoir(ops->ctx, id);
++		return PIANO_SWALLOW_IPI;
++	}
++	bool masked = false;
++	if (id >= 32u && ops->disable_spi != NULL && ops->disable_spi(ops->ctx, id) == 0) {
++		masked = true;
++	}
++	ops->write_eoir(ops->ctx, id);
++	return masked ? PIANO_SWALLOW_STRAY_MASKED : PIANO_SWALLOW_STRAY_UNMASKED;
++}
++
++typedef int (*piano_spi_park_fn)(void *ctx, int park);
++
++struct piano_s2idle_spi_park {
++	bool     parked;
++	bool     last_ok;
++	uint32_t park_calls;
++	uint32_t unpark_calls;
++	uint32_t errs;
++	int      last_err;
++};
++
++/*
++ * Park all ArmCpu-registered peripheral SPIs (including PDC SPMI INTID 513 and IPCC
++ * INTID 261) to the boot CPU before parking secondary cores or masking interrupts.
++ * Must run in thread context with interrupts and preemption enabled (ArmCpu takes IOLock).
++ */
++static inline bool
++piano_s2idle_spi_park_enter(struct piano_s2idle_spi_park *st,
++    piano_spi_park_fn park_fn, void *ctx, bool irqs_enabled, bool preempt_enabled)
++{
++	if (st == NULL) {
++		return false;
++	}
++	st->parked = false;
++	st->last_ok = false;
++	if (park_fn == NULL || !irqs_enabled || !preempt_enabled) {
++		st->errs++;
++		st->last_err = -2;
++		return false;
++	}
++	st->park_calls++;
++	const int rc = park_fn(ctx, 1);
++	st->last_err = rc;
++	if (rc != 0) {
++		st->errs++;
++		return false;
++	}
++	st->parked = true;
++	st->last_ok = true;
++	return true;
++}
++
++/*
++ * Restore normal SMP SPI routing after secondary cores are released and interrupts &
++ * preemption are re-enabled. Paired 1:1 with every successful enter (normal wake and aborts).
++ */
++static inline int
++piano_s2idle_spi_park_exit(struct piano_s2idle_spi_park *st,
++    piano_spi_park_fn park_fn, void *ctx, bool irqs_enabled, bool preempt_enabled)
++{
++	if (st == NULL || !st->parked) {
++		return 0;
++	}
++	if (park_fn == NULL || !irqs_enabled || !preempt_enabled) {
++		st->errs++;
++		st->last_err = -2;
++		return -2;
++	}
++	st->unpark_calls++;
++	st->parked = false;
++	const int rc = park_fn(ctx, 0);
++	if (rc != 0) {
++		st->errs++;
++		st->last_err = rc;
++	}
++	return rc;
+ }
+ 
++/*
++ * Gate PDC SPI wakeup arming on confirmed SPI-to-boot parking: if peripheral SPIs could
++ * not be parked to CPU 0, refuse PDC SPI arming so s2idle falls back to fast polling on
++ * CPU 0's local vtimer instead of routing level-high INTID 513 to a parked secondary core.
++ */
++static inline bool
++piano_pdc_spi_wake_allowed(bool pdc_allowed, bool spi_attached, bool spi_parked_to_boot)
++{
++	return pdc_allowed && spi_attached && spi_parked_to_boot;
++}
++
++struct piano_pdc_diag {
++	uint32_t version;
++	bool     ok;
++	bool     hall_attached;
++	bool     spmi_attached;
++	uint32_t hall_irqs;
++	uint32_t pon_irqs;
++	uint32_t rtc_irqs;
++	uint32_t foreign_spmi;
++	uint32_t rtc_feeds;
++	uint32_t rtc_arm_fails;
++	bool     pon_armed;
++	bool     rtc_armed;
++	bool     spi_parked;
++	uint32_t spi_park_errs;
++	uint32_t stray_spis;
++};
++
++static inline size_t
++piano_pdc_append_str(char *out, size_t cap, size_t pos, const char *s)
++{
++	if (out == NULL || cap == 0u || s == NULL) {
++		return pos;
++	}
++	while (*s != '\0' && pos + 1u < cap) {
++		out[pos++] = *s++;
++	}
++	out[pos < cap ? pos : cap - 1u] = '\0';
++	return pos;
++}
++
++static inline size_t
++piano_pdc_append_u32(char *out, size_t cap, size_t pos, uint32_t v)
++{
++	char tmp[12];
++	size_t n = 0u;
++	do {
++		tmp[n++] = (char)('0' + (v % 10u));
++		v /= 10u;
++	} while (v != 0u && n < sizeof(tmp));
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (out != NULL && cap != 0u) {
++		out[pos < cap ? pos : cap - 1u] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_pdc_append_hex(char *out, size_t cap, size_t pos, uint32_t v)
++{
++	static const char hex[] = "0123456789abcdef";
++	if (v == 0u) {
++		return piano_pdc_append_str(out, cap, pos, "0");
++	}
++	pos = piano_pdc_append_str(out, cap, pos, "0x");
++	char tmp[8];
++	size_t n = 0u;
++	while (v != 0u && n < sizeof(tmp)) {
++		tmp[n++] = hex[v & 0xfu];
++		v >>= 4u;
++	}
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (out != NULL && cap != 0u) {
++		out[pos < cap ? pos : cap - 1u] = '\0';
++	}
++	return pos;
++}
++
++/*
++ * Format the PDC diagnostics segment of machdep.piano_sleep without altering
++ * existing parsed tokens (rtc:<N>, foreign:<N>) while exposing arming & SPI-park status.
++ */
++static inline size_t
++piano_pdc_diag_format(const struct piano_pdc_diag *d, char *out, size_t cap)
++{
++	if (out == NULL || cap == 0u) {
++		return 0u;
++	}
++	out[0] = '\0';
++	if (d == NULL) {
++		return 0u;
++	}
++	size_t p = piano_pdc_append_str(out, cap, 0u, "pdc v");
++	p = piano_pdc_append_hex(out, cap, p, d->version);
++	p = piano_pdc_append_str(out, cap, p, " (");
++	p = piano_pdc_append_str(out, cap, p, d->ok ? "v3.2+" : "off");
++	p = piano_pdc_append_str(out, cap, p, ", spi hall:");
++	p = piano_pdc_append_u32(out, cap, p, d->hall_attached ? 1u : 0u);
++	p = piano_pdc_append_str(out, cap, p, " spmi:");
++	p = piano_pdc_append_u32(out, cap, p, d->spmi_attached ? 1u : 0u);
++	p = piano_pdc_append_str(out, cap, p, ", irqs hall:");
++	p = piano_pdc_append_u32(out, cap, p, d->hall_irqs);
++	p = piano_pdc_append_str(out, cap, p, " pon:");
++	p = piano_pdc_append_u32(out, cap, p, d->pon_irqs);
++	p = piano_pdc_append_str(out, cap, p, " rtc:");
++	p = piano_pdc_append_u32(out, cap, p, d->rtc_irqs);
++	p = piano_pdc_append_str(out, cap, p, " foreign:");
++	p = piano_pdc_append_u32(out, cap, p, d->foreign_spmi);
++	p = piano_pdc_append_str(out, cap, p, ", rtc_feeds:");
++	p = piano_pdc_append_u32(out, cap, p, d->rtc_feeds);
++	p = piano_pdc_append_str(out, cap, p, " rtc_fail:");
++	p = piano_pdc_append_u32(out, cap, p, d->rtc_arm_fails);
++	p = piano_pdc_append_str(out, cap, p, ", pon_arm:");
++	p = piano_pdc_append_u32(out, cap, p, d->pon_armed ? 1u : 0u);
++	p = piano_pdc_append_str(out, cap, p, " rtc_arm:");
++	p = piano_pdc_append_u32(out, cap, p, d->rtc_armed ? 1u : 0u);
++	p = piano_pdc_append_str(out, cap, p, " park:");
++	p = piano_pdc_append_u32(out, cap, p, d->spi_parked ? 1u : 0u);
++	p = piano_pdc_append_str(out, cap, p, " park_err:");
++	p = piano_pdc_append_u32(out, cap, p, d->spi_park_errs);
++	p = piano_pdc_append_str(out, cap, p, " stray_spi:");
++	p = piano_pdc_append_u32(out, cap, p, d->stray_spis);
++	p = piano_pdc_append_str(out, cap, p, ")");
++	return p;
++}
++
+ #endif /* _ARM64_PIANO_PDC_H_ */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -137,6 +137,7 @@
+ extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+     void *context, uint32_t *readback, uint64_t *router);
+ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
++extern int armcpu_spi_park_to_boot(int park);
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -2292,10 +2293,19 @@
+ static bool piano_pdc_ok;
+ static bool piano_pdc_hall_attached, piano_pdc_spmi_attached;
+ static bool piano_pdc_hall_armed, piano_pdc_pon_armed, piano_pdc_rtc_armed;
++static bool piano_pdc_last_pon_armed, piano_pdc_last_rtc_armed;
+ static bool piano_pdc_hall_rising;
+ static uint32_t piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi;
+ static uint32_t piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails;
++static struct piano_s2idle_spi_park piano_pdc_spi_park;
++static _Atomic uint32_t piano_park_stray_spis, piano_park_stray_spi_last;
+ 
++static int
++piano_armcpu_spi_park_cb(void *ctx __unused, int park)
++{
++	return armcpu_spi_park_to_boot(park);
++}
++
+ static void
+ piano_pdc_spi_handler(void *ctx __unused)
+ {
+@@ -2719,15 +2729,20 @@
+ }
+ 
+ static void
+-piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
++piano_pdc_arm_s2idle(const struct piano_pm_wake *b, bool spi_parked)
+ {
+ 	piano_pdc_hall_armed = false;
+ 	piano_pdc_pon_armed = false;
+ 	piano_pdc_rtc_armed = false;
+-	if (!piano_s2idle_pdc_allowed(piano_sleep_pdc, piano_pdc_ok)) {
++	piano_pdc_last_pon_armed = false;
++	piano_pdc_last_rtc_armed = false;
++	const bool pdc_allowed = piano_s2idle_pdc_allowed(piano_sleep_pdc, piano_pdc_ok);
++	if (!pdc_allowed) {
+ 		return;
+ 	}
+-	if ((b->src & PIANO_SRC_LID) != 0u && piano_pdc_hall_attached && piano_hall != NULL) {
++	if ((b->src & PIANO_SRC_LID) != 0u &&
++	    piano_pdc_spi_wake_allowed(pdc_allowed, piano_pdc_hall_attached, spi_parked) &&
++	    piano_hall != NULL) {
+ 		uint32_t cfg = piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2];
+ 		uint32_t pin = piano_tlmm_gpio_to_pdc_pin(piano_gpio_hall);
+ 		if (pin != 0u && piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, cfg) && PIANO_PDC_HALL_INTID != 0u) {
+@@ -2744,7 +2759,7 @@
+ 			}
+ 		}
+ 	}
+-	if (piano_pdc_spmi_attached) {
++	if (piano_pdc_spi_wake_allowed(pdc_allowed, piano_pdc_spmi_attached, spi_parked)) {
+ 		if ((b->src & PIANO_SRC_POWER) != 0u && piano_pon_chnl != NULL &&
+ 		    piano_qpnpint_config_edge(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT,
+ 		    PIANO_PON_PWRKEY_IRQ_TYPE) == 0 &&
+@@ -2772,11 +2787,19 @@
+ 			    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_LEVEL_HIGH, false));
+ 			piano_pdc_set_spi_level(PIANO_PDC_SPMI_INTID, true);
+ 			if (armcpu_spi_set_enabled(PIANO_PDC_SPMI_INTID, true) != KERN_SUCCESS) {
++				if (piano_pdc_pon_armed) {
++					piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
++				}
++				if (piano_pdc_rtc_armed) {
++					piano_rtc_alarm_disarm();
++				}
+ 				piano_pdc_pon_armed = false;
+ 				piano_pdc_rtc_armed = false;
+ 			}
+ 		}
+ 	}
++	piano_pdc_last_pon_armed = piano_pdc_pon_armed;
++	piano_pdc_last_rtc_armed = piano_pdc_rtc_armed;
+ }
+ 
+ static void
+@@ -2922,20 +2945,50 @@
+ #endif
+ }
+ 
+-/* An interrupt taken by hand while frozen (an IPI sent before the freeze): acknowledged and ended, XNU's signal bits stay set
+- * and are handled after the release. Returns the INTID, 1023 when nothing was pending. */
+ static uint32_t
+-piano_swallow_pending(void)
++piano_swallow_read_hppir(void *ctx __unused)
+ {
+-	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffff);
+-	if (id < 1020) {
+-		__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
+-		__builtin_arm_isb(ISB_SY);
+-	}
+-	return id;
++	return (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffffu);
+ }
+ 
++static uint32_t
++piano_swallow_read_iar(void *ctx __unused)
++{
++	return (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffffu);
++}
++
+ static void
++piano_swallow_write_eoir(void *ctx __unused, uint32_t id)
++{
++	__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
++	__builtin_arm_isb(ISB_SY);
++}
++
++static int
++piano_swallow_disable_spi(void *ctx __unused, uint32_t id)
++{
++	return armcpu_spi_set_enabled(id, false) == KERN_SUCCESS ? 0 : -1;
++}
++
++/*
++ * An interrupt taken by hand while frozen: acknowledge + EOI ONLY IPIs (SGIs or
++ * ArmCpu SPI-IPIs). Non-IPI SPIs (e.g., level-triggered PMK8550 SPMI 513) are
++ * never blindly IAR1+EOIR1'd; they are masked in GICD to prevent a 98k/s spin storm.
++ */
++static enum piano_swallow_result
++piano_swallow_pending(uint32_t *intid_out)
++{
++	static const struct piano_swallow_ops ops = {
++		.read_hppir = piano_swallow_read_hppir,
++		.read_iar = piano_swallow_read_iar,
++		.write_eoir = piano_swallow_write_eoir,
++		.disable_spi = piano_swallow_disable_spi,
++		.ctx = NULL,
++	};
++	return piano_park_swallow_irq(&ops, intid_out);
++}
++
++static void
+ piano_park_here(int cpu)
+ {
+ 	if (__atomic_load_n(&piano_park_release, __ATOMIC_ACQUIRE) != 0u) {
+@@ -2947,6 +3000,7 @@
+ 		piano_idle_cpu_setup(cdp, pc);
+ 	}
+ 	bool swallowed = false;
++	uint32_t stray_spins = 0u;
+ 	disable_preemption();
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+@@ -2979,10 +3033,29 @@
+ 				piano_masked_forget();
+ 				ml_set_interrupts_enabled(TRUE);
+ 				ml_set_interrupts_enabled(FALSE);
+-			} else if (piano_swallow_pending() < 1020) {
+-				piano_park_swallowed[cpu]++;
+-				swallowed = true;
++			} else {
++				uint32_t sw_id = 1023u;
++				enum piano_swallow_result sr = piano_swallow_pending(&sw_id);
++				if (sr == PIANO_SWALLOW_IPI) {
++					piano_park_swallowed[cpu]++;
++					swallowed = true;
++				} else if (sr == PIANO_SWALLOW_STRAY_MASKED || sr == PIANO_SWALLOW_STRAY_UNMASKED) {
++					if (sw_id >= 32u && sw_id < 1020u) {
++						os_atomic_inc(&piano_park_stray_spis, relaxed);
++						os_atomic_store(&piano_park_stray_spi_last, sw_id, relaxed);
++					}
++					if (sr == PIANO_SWALLOW_STRAY_UNMASKED ||
++					    (__builtin_arm_rsr64("ISR_EL1") != 0 && ++stray_spins >= 2u)) {
++						/* Avoid hammering PSCI llcc-off if a stray non-IPI line stays pending. */
++						while (__atomic_load_n(&piano_park_release, __ATOMIC_ACQUIRE) == 0u &&
++						    __builtin_arm_rsr64("ISR_EL1") != 0) {
++							delay(1000);
++						}
++					}
++				}
+ 			}
++		} else {
++			stray_spins = 0u;
+ 		}
+ 	}
+ 	__atomic_store_n(&piano_park_phase[cpu], PIANO_PARK_LEAVING, __ATOMIC_RELEASE);
+@@ -3245,7 +3318,9 @@
+ static inline bool
+ piano_intid_ipi(uint32_t id)
+ {
+-	return id < 16 || (id >= PIANO_INTID_SPI_IPI && id < PIANO_INTID_SPI_IPI + 16);
++	_Static_assert(PIANO_INTID_SPI_IPI == PIANO_INTID_SPI_IPI_BASE,
++	    "PIANO_INTID_SPI_IPI must match PIANO_INTID_SPI_IPI_BASE");
++	return piano_intid_is_ipi(id);
+ }
+ 
+ /* The pending interrupt after a wake from the state (the highest one, ICC_HPPIR1): the poll timer is acknowledged and quietened
+@@ -3593,7 +3668,10 @@
+ 		piano_timer_in(step);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+-		(void)piano_take_pending(ipi);
++		uint32_t wid = piano_take_pending(ipi);
++		if (wid == PIANO_IPCC_INTID && piano_ipcc != NULL) {
++			piano_handle_ipcc_irq();
++		}
+ 	}
+ }
+ 
+@@ -3824,7 +3902,18 @@
+ 		s_ent0[sl] = os_atomic_load(&piano_sleep_state_entries[sl], relaxed);
+ 	}
+ 	const uint64_t s_res0 = os_atomic_load(&piano_sleep_pd_resumes, relaxed);
++	const uint32_t stray0 = os_atomic_load(&piano_park_stray_spis, relaxed);
+ 
++	/* 0. Park all registered peripheral SPIs (including SPMI 513 & IPCC 261) to CPU 0
++	 *    while interrupts and preemption are still enabled (ArmCpu acquires IOLock). */
++	const bool spi_parked = piano_s2idle_spi_park_enter(&piano_pdc_spi_park,
++	    piano_armcpu_spi_park_cb, NULL,
++	    ml_get_interrupts_enabled() != FALSE, get_preemption_level() == 0);
++	if (!spi_parked) {
++		printf("piano-sleep: suspend %u: armcpu_spi_park_to_boot(1) failed (%d): PDC SPI wake disabled (fast-poll fallback)\n",
++		    n, piano_pdc_spi_park.last_err);
++	}
++
+ 	/* 1. park the others */
+ 	uint32_t want = 0;
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+@@ -3898,6 +3987,12 @@
+ 		for (int i = 0; i < 10000 && os_atomic_load(&piano_parked, acquire) != 0; i++) {
+ 			delay(100);
+ 		}
++		const int unpark_rc = piano_s2idle_spi_park_exit(&piano_pdc_spi_park,
++		    piano_armcpu_spi_park_cb, NULL,
++		    ml_get_interrupts_enabled() != FALSE, get_preemption_level() == 0);
++		if (unpark_rc != 0) {
++			printf("piano-sleep: suspend %u: armcpu_spi_park_to_boot(0) failed on abort (%d)\n", n, unpark_rc);
++		}
+ 		const uint32_t unreleased = os_atomic_load(&piano_parked, acquire);
+ 		const int why = cancelled ? PIANO_WAKE_CANCELLED : PIANO_WAKE_ABORTED;
+ 		if (cancelled) {
+@@ -3928,7 +4023,7 @@
+ 	}
+ 	piano_rpmh_flush_irqs_off();
+ 	piano_rpmh_capture_snap_irqs_off();
+-	piano_pdc_arm_s2idle(&base);
++	piano_pdc_arm_s2idle(&base, spi_parked);
+ 	cpu_data_t *cdp = getCpuDatap();
+ 	struct piano_idle_cpu *pc = &piano_idle[boot];
+ 	if (!pc->ready) {
+@@ -3989,6 +4084,12 @@
+ 	if (ipi) {
+ 		(void)cpu_signal(cdp, SIGPnop, NULL, NULL);   /* the signals of the IPIs the loop took by hand */
+ 	}
++	const int unpark_rc = piano_s2idle_spi_park_exit(&piano_pdc_spi_park,
++	    piano_armcpu_spi_park_cb, NULL,
++	    ml_get_interrupts_enabled() != FALSE, get_preemption_level() == 0);
++	if (unpark_rc != 0) {
++		printf("piano-sleep: suspend %u: armcpu_spi_park_to_boot(0) failed on wake (%d)\n", n, unpark_rc);
++	}
+ 	thread_bind(prev);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+@@ -4017,6 +4118,11 @@
+ 		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej,
+ 		    piano_sleep_pd, s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_ent[4], s_ent[5], s_res);
+ 	}
++	const uint32_t stray_delta = os_atomic_load(&piano_park_stray_spis, relaxed) - stray0;
++	if (stray_delta != 0u) {
++		printf("piano-sleep: suspend %u: masked %u stray parked-CPU SPI(s) (last INTID %u)\n",
++		    n, stray_delta, os_atomic_load(&piano_park_stray_spi_last, relaxed));
++	}
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);
+ 	if (stuck != 0) {
+@@ -4291,26 +4397,37 @@
+ 		    piano_rpmh_flush_busy, piano_rpmh_flush_err, piano_rpmh_cache.adsp_handover_done ? 1 : 0));
+ 	}
+ 	if (n < len) {
++		const struct piano_pdc_diag pdc_diag = {
++			.version = piano_pdc_version,
++			.ok = piano_pdc_ok,
++			.hall_attached = piano_pdc_hall_attached,
++			.spmi_attached = piano_pdc_spmi_attached,
++			.hall_irqs = piano_pdc_hall_irqs,
++			.pon_irqs = piano_pdc_pon_irqs,
++			.rtc_irqs = piano_pdc_rtc_irqs,
++			.foreign_spmi = piano_pdc_foreign_spmi,
++			.rtc_feeds = piano_pdc_rtc_feeds,
++			.rtc_arm_fails = piano_pdc_rtc_arm_fails,
++			.pon_armed = piano_pdc_last_pon_armed,
++			.rtc_armed = piano_pdc_last_rtc_armed,
++			.spi_parked = piano_pdc_spi_park.last_ok,
++			.spi_park_errs = piano_pdc_spi_park.errs,
++			.stray_spis = os_atomic_load(&piano_park_stray_spis, relaxed),
++		};
++		char pdc_buf[256];
++		(void)piano_pdc_diag_format(&pdc_diag, pdc_buf, sizeof(pdc_buf));
+ 		const bool sdam_ok = piano_sdam2_ensure_ready();
+ 		if (piano_sdam2_boot_valid) {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-			    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u, rtc_feeds:%u rtc_fail:%u); "
+-			    "sdam2 %#x (%s, prev e:%us p:%u q:%u r:%u f:%#x)",
+-			    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
+-			    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
+-			    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
+-			    piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails,
++			    "; %s; sdam2 %#x (%s, prev e:%us p:%u q:%u r:%u f:%#x)",
++			    pdc_buf,
+ 			    (unsigned)PIANO_SLEEP_SDAM_OFFSET, sdam_ok ? "ready" : "off",
+ 			    piano_sdam2_boot.elapsed_s, piano_sdam2_boot.poll_count,
+ 			    piano_sdam2_boot.wake_irq, piano_sdam2_boot.reason, piano_sdam2_boot.flags));
+ 		} else {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-			    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u, rtc_feeds:%u rtc_fail:%u); "
+-			    "sdam2 %#x (%s, prev none)",
+-			    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
+-			    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
+-			    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
+-			    piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails,
++			    "; %s; sdam2 %#x (%s, prev none)",
++			    pdc_buf,
+ 			    (unsigned)PIANO_SLEEP_SDAM_OFFSET, sdam_ok ? "ready" : "off"));
+ 		}
+ 	}

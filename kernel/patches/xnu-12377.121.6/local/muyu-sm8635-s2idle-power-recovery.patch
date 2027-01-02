@@ -1,0 +1,210 @@
+From d5b3ed78c7e04e03858a3ddbaefd7a2d73099294 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 30 Dec 2026 23:30:03 +0800
+Subject: [PATCH] arm64: recheck owned PON latches and resume without waiting
+ for key-up
+
+---
+ osfmk/arm64/piano_pm.c | 96 +++++++++++++++++++++---------------------
+ 1 file changed, 49 insertions(+), 47 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index c462f97..3bace52 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2521,6 +2521,9 @@ static uint8_t piano_pon_diag_t[3], piano_pon_diag_en, piano_pon_diag_rt, piano_
+ static uint32_t piano_pon_diag_acc, piano_pon_diag_sts, piano_pon_diag_owner;
+ static uint32_t piano_pon_diag_intr_hit, piano_pon_diag_lat_wake;
+ 
++static uint32_t piano_pon_rescues;
++
++/* Never reuse an earlier suspend's PON sample after a failed observer read. */
+ static void
+ piano_pon_diag_capture(bool armed_snapshot)
+ {
+@@ -2534,8 +2537,10 @@ piano_pon_diag_capture(bool armed_snapshot)
+ 		(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_SET_TYPE, piano_pon_diag_t, 3u);
+ 		(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_EN_SET, &piano_pon_diag_en, 1u);
+ 	}
+-	(void)piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &piano_pon_diag_rt, 1u);
+-	(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_LATCHED_STS, &piano_pon_diag_lat, 1u);
++	uint8_t sample = 0;
++	piano_pon_diag_rt = piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &sample, 1u) == 0 ? sample : 0u;
++	piano_pon_diag_lat = piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_LATCHED_STS, &sample, 1u) == 0 ? sample : 0u;
++	piano_pon_diag_sts = 0u;
+ 	if (piano_pon_chnl != NULL) {
+ 		piano_pon_diag_acc = piano_pon_chnl[PIANO_SPMI_PIC_ACC_ENABLE >> 2];
+ 		piano_pon_diag_sts = piano_pon_chnl[PIANO_SPMI_PIC_IRQ_STATUS >> 2];
+@@ -2549,6 +2554,25 @@ piano_pon_diag_capture(bool armed_snapshot)
+ 	}
+ }
+ 
++/* Only inspect our PON line. Leave shared SPMI delivery and EOI to the IRQ
++ * path. On a non-IRQ wake the regular disarm path clears the owned latch. */
++static bool
++piano_pon_recheck(void)
++{
++	if (!piano_pdc_pon_armed || piano_pon_chnl == NULL) {
++		return false;
++	}
++	piano_pon_diag_capture(false);
++	if ((piano_pon_diag_sts & PIANO_PON_PWRKEY_IRQ_BIT) != 0u) {
++		return true;
++	}
++	if (((piano_pon_diag_rt | piano_pon_diag_lat) & PIANO_PON_PWRKEY_IRQ_BIT) != 0u) {
++		piano_pon_diag_lat_wake++;
++		return true;
++	}
++	return false;
++}
++
+ static int
+ piano_armcpu_spi_park_cb(void *ctx __unused, int park)
+ {
+@@ -2957,7 +2981,7 @@ static bool
+ piano_rtc_alarm_next(uint32_t now_s)
+ {
+ 	const uint32_t target_s = piano_s2idle_rtc_target(now_s, piano_rtc_final_s,
+-	    piano_wdt_on, PIANO_S2IDLE_RTC_FEED_S);
++	    piano_wdt_on, piano_pdc_pon_armed ? 2u : PIANO_S2IDLE_RTC_FEED_S);
+ 	if (target_s == 0u) {
+ 		return false;
+ 	}
+@@ -3035,7 +3059,7 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b, bool spi_parked)
+ 		/*
+ 		 * On SM8635, the PMK8550 RTC alarm (PPID 0x062, routed via spmi0_bus PDC pin 1 -> GIC INTID 513)
+ 		 * survives CX collapse whereas a per-CPU vtimer PPI does not. Arm it for piano-sleep-max and,
+-		 * while the 32 s Gunyah watchdog is enabled, for each 10 s feed before that.
++		 * while feeding the watchdog, recheck PON every two RTC seconds even across CX collapse.
+ 		 */
+ 		piano_rtc_final_s = 0u;
+ 		if ((piano_sleep_timer_s != 0u || piano_wdt_on) && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
+@@ -3694,6 +3718,12 @@ piano_handle_spmi_irq(void)
+ 	    piano_pdc_rtc_armed ? piano_rtc_alarm_apid : -1, rtc_sts,
+ 	    piano_pdc_pon_armed ? piano_pon_apid : -1, pon_sts,
+ 	    &rtc_hit, &pon_hit, &foreign);
++	/* Classify a simultaneous press before deciding on RTC maintenance
++	 * or a foreign APID wake. Never clear the foreign peripheral. */
++	if (!pon_hit && piano_pon_recheck()) {
++		pon_hit = true;
++		piano_pon_rescues++;
++	}
+ 	uint32_t now_s = 0u;
+ 	const bool want_feed = !pon_hit && rtc_hit && !foreign && piano_wdt_on &&
+ 	    piano_rtc_read_raw(&now_s) &&
+@@ -3714,23 +3744,6 @@ piano_handle_spmi_irq(void)
+ 	if (act == PIANO_SPMI_ACT_RTC_FEED || act == PIANO_SPMI_ACT_RTC_WAKE) {
+ 		piano_pdc_rtc_irqs++;
+ 		bool feed = (act == PIANO_SPMI_ACT_RTC_FEED) && piano_rtc_alarm_next(now_s);
+-		if (piano_pdc_pon_armed && piano_pon_chnl != NULL) {
+-			piano_pon_diag_capture(false);
+-			const bool pic_pon = (piano_pon_diag_sts & PIANO_PON_PWRKEY_IRQ_BIT) != 0u;
+-			const bool lat_pon = ((piano_pon_diag_rt | piano_pon_diag_lat) & PIANO_PON_PWRKEY_IRQ_BIT) != 0u;
+-			if (pic_pon || lat_pon) {
+-				/* Power key asserted (PIC or QPNPINT RT/LATCHED) during RTC IRQ: wake immediately. */
+-				if (!pic_pon) {
+-					piano_pon_diag_lat_wake++;
+-				}
+-				piano_rtc_alarm_disarm();
+-				piano_pdc_pon_irqs++;
+-				piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
+-				__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+-				__builtin_arm_isb(ISB_SY);
+-				return PIANO_WAKE_POWER_KEY;
+-			}
+-		}
+ 		if (feed) {
+ 			piano_pdc_rtc_feeds++;
+ 		}
+@@ -3816,6 +3829,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+ 	/* drivers/base/power/main.c / machine_routines.c: GH_WDT_SET_TIME(30000, 32000) -> 10 s feed margin (matches piano_wdt_tick). */
+ 	const uint64_t poll = frq / 1000 * piano_sleep_poll_ms;
++	/* A vtimer also bounds the retry when the RTC is unavailable. */
+ 	const uint64_t wdt_ticks = 10u * frq;
+ 	const uint64_t limit = (uint64_t)piano_sleep_timer_s * frq;
+ 	uint64_t poll_abs = 0;
+@@ -3850,9 +3864,13 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			piano_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)piano_sleep_last_polls,
+ 			    0u, 0, piano_sdam2_collapse_flags(rpmh0, false) | came_back);
+ 		}
+-		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
++		/* Match the RTC recheck interval when the virtual timer survives. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+ 		uint64_t step_abs = need_fast_poll ? poll_abs : wdt_abs;
++		if (piano_pdc_pon_armed && step_ticks > 2u * frq) {
++			step_ticks = 2u * frq;
++			nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &step_abs);
++		}
+ 		if (limit != 0 && now - start + step_ticks > limit) {
+ 			step_ticks = limit - (now - start);
+ 			uint64_t rem_ns = (step_ticks * NSEC_PER_SEC) / frq;
+@@ -3883,6 +3901,11 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		uint32_t id = piano_take_pending(ipi);
+ 		if (id == PIANO_INTID_VTIMER) {
+ 			piano_sleep_last_polls++;
++			if (piano_pon_recheck()) {
++				piano_pon_rescues++;
++				reason = PIANO_WAKE_POWER_KEY;
++				break;
++			}
+ 		} else if (id >= 1020) {
+ 			piano_sleep_last_spurious++;
+ 		} else if (piano_intid_ipi(id)) {
+@@ -3927,26 +3950,6 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	return reason;
+ }
+ 
+-/* After a power key wake: until the key is up (at most 3 s), so that PianoInput sees no press and macOS no sleep request. */
+-static void
+-piano_wait_power_release(bool *ipi)
+-{
+-	const uint64_t step = __builtin_arm_rsr64("CNTFRQ_EL0") / 50;   /* 20 ms */
+-	for (int i = 0; i < 150; i++) {
+-		uint8_t pon = 0;
+-		if (piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) != 0 || (pon & PIANO_PON_KPDPWR) == 0) {
+-			return;
+-		}
+-		piano_timer_in(step);
+-		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
+-		uint32_t wid = piano_take_pending(ipi);
+-		if (wid == PIANO_IPCC_INTID && piano_ipcc != NULL) {
+-			piano_handle_ipcc_irq();
+-		}
+-	}
+-}
+-
+ /* ==== k27 0064 begin: a driver's cancel of the suspend in progress ==== */
+ /*
+  * A driver that cannot take part in this sleep (its hardware would not go down, or not come back) asks
+@@ -4322,9 +4325,8 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	const uint64_t lvl_den = pc->denied[level] - lvl_den0;
+ 	const uint64_t lvl_rej = pc->rejected[level] - lvl_rej0;
+ 	piano_pdc_disarm_s2idle();
+-	if (reason == PIANO_WAKE_POWER_KEY) {
+-		piano_wait_power_release(&ipi);
+-	}
++	/* PianoInput resets its debounce state on unpark and waits for a
++	 * valid release. Never WFI for key-up with all secondary CPUs frozen. */
+ 
+ 	/* 4. back */
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+@@ -4712,12 +4714,12 @@ piano_sleep_format(char *buf, size_t len)
+ 	if (n < len) {
+ 		if (n < len) {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-			    "; pon(a:%d o:%u t:%#x/%#x/%#x e:%#x rt:%#x lat:%#x acc:%#x sts:%#x ih:%u lw:%u)",
++			    "; pon(a:%d o:%u t:%#x/%#x/%#x e:%#x rt:%#x lat:%#x acc:%#x sts:%#x ih:%u lw:%u rescue:%u)",
+ 			    piano_pon_apid, piano_pon_diag_owner,
+ 			    piano_pon_diag_t[0], piano_pon_diag_t[1], piano_pon_diag_t[2],
+ 			    piano_pon_diag_en, piano_pon_diag_rt, piano_pon_diag_lat,
+ 			    piano_pon_diag_acc, piano_pon_diag_sts,
+-			    piano_pon_diag_intr_hit, piano_pon_diag_lat_wake));
++			    piano_pon_diag_intr_hit, piano_pon_diag_lat_wake, piano_pon_rescues));
+ 		}
+ 		if (piano_sleep_vx == 0u) {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=off"));
+-- 
+2.50.1 (Apple Git-155)
+

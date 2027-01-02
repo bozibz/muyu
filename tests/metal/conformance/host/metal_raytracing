@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The ray tracing of metal_stdlib, which includes this, and declared in the same manner.
+#pragma once
+
+#define ray_data
+
+using packed_float2 = float2;
+using packed_float3 = float3;
+
+namespace metal {
+
+struct float4x3 {
+    float3 operator[](uint) const;
+};
+float3 operator*(float4x3, float4);
+
+namespace raytracing {
+
+struct ray {
+    explicit ray(float3 = 0, float3 = 0, float = 0, float = 0);
+    float3 origin, direction;
+    float min_distance, max_distance;
+};
+
+enum class intersection_type { none, triangle, bounding_box, curve };
+enum class winding { clockwise, counterclockwise };
+enum class triangle_cull_mode { none, front, back };
+enum class geometry_cull_mode { none, triangle, bounding_box, curve };
+enum class opacity_cull_mode { none, opaque, non_opaque };
+enum class forced_opacity { none, opaque, non_opaque };
+enum class geometry_type { none, triangle, bounding_box, curve, all };
+
+struct instancing {};
+struct triangle_data {};
+struct world_space_data {};
+struct intersection_function_buffer {};
+struct user_data {};
+template <int count> struct max_levels {};
+template <class Tag, class... Tags> concept among = (std::same_as<Tag, Tags> || ...);
+
+template <class... Tags> struct acceleration_structure {
+    uint get_instance_count() const requires among<instancing, Tags...>;
+};
+using primitive_acceleration_structure = acceleration_structure<>;
+using instance_acceleration_structure = acceleration_structure<instancing>;
+template <class... Tags> bool is_null_acceleration_structure(acceleration_structure<Tags...>);
+
+template <class... Tags> struct intersection_function_table {
+    uint size() const;
+    template <class T> T get_buffer(uint) const;
+    template <class F> visible_function_table<F> get_visible_function_table(uint) const;
+};
+
+struct intersection_function_buffer_arguments {
+    intersection_function_buffer_arguments() = default;    // and no other, so not braces either
+    const void *intersection_function_buffer;
+    unsigned long intersection_function_buffer_size, intersection_function_stride;
+};
+
+struct intersection_params {
+    void set_triangle_front_facing_winding(winding);
+    void set_triangle_cull_mode(triangle_cull_mode);
+    void set_geometry_cull_mode(geometry_cull_mode);
+    void set_opacity_cull_mode(opacity_cull_mode);
+    void force_opacity(forced_opacity);
+    void assume_geometry_type(geometry_type);
+    void assume_identity_transforms(bool);
+    void accept_any_intersection(bool);
+    void set_base_id(uint);
+    void set_geometry_multiplier(uint);
+};
+
+struct hit {
+    intersection_type type;
+    float distance;
+    uint primitive_id, geometry_id;
+    const void *primitive_data;
+};
+struct instanced_hit { uint instance_id, user_instance_id; };
+template <int levels> struct levels_hit { uint instance_count, instance_id[levels - 1], user_instance_id[levels - 1]; };
+template <class... Tags> struct instances_of { using type = instanced_hit; };
+template <int count, class... Tags> struct instances_of<max_levels<count>, Tags...> { using type = levels_hit<count>; };
+template <class Tag, class... Tags> struct instances_of<Tag, Tags...> : instances_of<Tags...> {};
+struct triangle_hit { float2 triangle_barycentric_coord; bool triangle_front_facing; };
+struct world_hit { float4x3 world_to_object_transform, object_to_world_transform; };
+template <int> struct nothing {};
+template <bool given, class T, int n> using when = std::conditional_t<given, T, nothing<n>>;
+template <class... Tags> struct intersection_result : hit, when<among<instancing, Tags...>, typename instances_of<Tags...>::type, 0>, when<among<triangle_data, Tags...>, triangle_hit, 1>,
+                                                      when<among<world_space_data, Tags...>, world_hit, 2> {};
+
+// What a callback gets: the same by functions.
+template <class... Tags> struct intersection_result_ref {
+    static constexpr bool instanced = among<instancing, Tags...>, levels = !std::is_same_v<typename instances_of<Tags...>::type, instanced_hit>;
+    intersection_type get_type() const;
+    float get_distance() const;
+    uint get_primitive_id() const;
+    uint get_geometry_id() const;
+    const void *get_primitive_data() const;
+    float3 get_ray_origin() const;
+    float3 get_ray_direction() const;
+    float get_ray_min_distance() const;
+    uint get_instance_id() const requires(instanced && !levels);
+    uint get_user_instance_id() const requires(instanced && !levels);
+    uint get_instance_count() const requires levels;
+    uint get_instance_id(uint) const requires levels;
+    uint get_user_instance_id(uint) const requires levels;
+    float2 get_triangle_barycentric_coord() const requires among<triangle_data, Tags...>;
+    bool is_triangle_front_facing() const requires among<triangle_data, Tags...>;
+    float4x3 get_object_to_world_transform() const requires among<world_space_data, Tags...>;
+    float4x3 get_world_to_object_transform() const requires among<world_space_data, Tags...>;
+};
+
+template <class... Tags> struct intersector : intersection_params {
+    using result_type = intersection_result<Tags...>;
+    result_type intersect(ray, primitive_acceleration_structure) const requires(!among<instancing, Tags...>);
+    result_type intersect(ray, primitive_acceleration_structure, intersection_function_table<Tags...>) const requires(!among<instancing, Tags...>);
+    template <class T> result_type intersect(ray, primitive_acceleration_structure, intersection_function_table<Tags...>, T &) const requires(!among<instancing, Tags...>);
+    result_type intersect(ray, instance_acceleration_structure, uint = 0) const requires among<instancing, Tags...>;
+    result_type intersect(ray, instance_acceleration_structure, uint, intersection_function_table<Tags...>) const requires among<instancing, Tags...>;
+    template <class T> result_type intersect(ray, instance_acceleration_structure, uint, intersection_function_table<Tags...>, T &) const requires among<instancing, Tags...>;
+    result_type intersect(ray, primitive_acceleration_structure, intersection_function_buffer_arguments, const void *) const
+        requires(!among<instancing, Tags...> && among<intersection_function_buffer, Tags...> && among<user_data, Tags...>);
+    template <class T> result_type intersect(ray, instance_acceleration_structure, intersection_function_buffer_arguments, const void *, T &) const
+        requires(among<instancing, Tags...> && among<intersection_function_buffer, Tags...> && among<user_data, Tags...>);
+    template <class T, std::invocable<intersection_result_ref<Tags...>, const T &> Callback>
+    void intersect(ray, instance_acceleration_structure, uint, intersection_function_table<Tags...>, const T &, Callback) const requires among<instancing, Tags...> {}
+};
+
+template <class... Tags> struct intersection_query {
+    static constexpr bool instanced = among<instancing, Tags...>, levels = !std::is_same_v<typename instances_of<Tags...>::type, instanced_hit>;
+    void reset(ray, primitive_acceleration_structure, intersection_params) requires(!instanced);
+    void reset(ray, instance_acceleration_structure, uint, intersection_params) requires instanced;
+    bool next();
+    void abort();
+    void commit_triangle_intersection();
+    void commit_bounding_box_intersection(float);
+    intersection_type get_candidate_intersection_type();
+    intersection_type get_committed_intersection_type();
+    float get_candidate_triangle_distance();
+    float get_committed_distance();
+    uint get_candidate_primitive_id();
+    uint get_committed_primitive_id();
+    uint get_candidate_geometry_id();
+    uint get_committed_geometry_id();
+    uint get_candidate_instance_id() requires(instanced && !levels);
+    uint get_committed_instance_id() requires(instanced && !levels);
+    uint get_candidate_user_instance_id() requires(instanced && !levels);
+    uint get_committed_user_instance_id() requires(instanced && !levels);
+    uint get_candidate_instance_count() requires levels;
+    uint get_committed_instance_count() requires levels;
+    uint get_candidate_instance_id(uint) requires levels;
+    uint get_committed_instance_id(uint) requires levels;
+    uint get_candidate_user_instance_id(uint) requires levels;
+    uint get_committed_user_instance_id(uint) requires levels;
+    float4x3 get_committed_world_to_object_transform() requires instanced;
+    float3 get_candidate_ray_origin();
+    float3 get_candidate_ray_direction();
+    float2 get_committed_triangle_barycentric_coord() requires among<triangle_data, Tags...>;
+    bool is_committed_triangle_front_facing() requires among<triangle_data, Tags...>;
+};
+
+}  // namespace raytracing
+}  // namespace metal

@@ -1,0 +1,202 @@
+PianoAudio is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1 only: a read-only survey. What it takes from other
+work, and from where:
+
+UniXNU-piano (this repository), BSD-2-Clause-Patent, package/PianoWifi:
+  PianoWifi.cpp (sha256 9aacfb5b5c598856c6584e27347c32310030d849a8ee46f1a7ca407a2cdfe19c): the kext's shape (probe gate on the boot
+    argument, a survey thread, the post-mortem stage word, MMIO pages mapped on demand and loaded with an explicit ldr, one summary
+    property, repeated samples), re-written for this driver.
+  WifiSurvey.h (sha256 41a9703bf079dfd4f86fe5073399c788725d43e7dc0ad4306b36ffd16c9aa219): decodePin / pullName (the TLMM decode)
+    copied into this namespace; surveySmmu / s2crType re-expressed without the context-bank read and with an overflow count.
+  tests/wifi_host.cpp (sha256 b712b9a4d938d6867aa02d5a5e9d76025fdff2be1314edd6ea8c3024c25f992f): the register-model harness
+    (Soc, CHECK), re-used in tests/audio_host.cpp.
+
+UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent (LICENSE sha256
+5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b; SM8550, its audio path hardware-verified there),
+porting.toml (sha256 8f3d462ea12a78e90ca6ee8ed182e3f6573178841589305b0a49142631598894) area "audio": facts only, no code: the audio
+streams' SMMU context banks belong to the hypervisor (programming one reset that board), which is why this survey reads no context
+bank. Its GPR / AudioReach / audio service code is the donor of later levels, not used here.
+
+xiaomipad-8pro-mainline (main 4b853f8ae9770bc6fa9f9eec3bcc996e9bc86dbf; MIT, the topology files BSD-3-Clause), facts only:
+device/audio/README.md (sha256 1a0de4bf2ad1d3a261df258dbaef043318f7e6d0b44d31e7140ca3f41905db3d) and card.json (sha256
+f91d237112702e386a14684051cfe810a5f16a4c4e8116b81abfa71e2166a7f8): the TDM frame and the slot order; tools/speaker-playback-check.py
+(sha256 4263391b8b631598029b3f5f6d422b6c63a696592e7a4f242de3e6f9d163fe4c): the amplifiers' DEVID 0x2900 and STATUS bit names.
+
+The piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840; the
+running Ubuntu DT): every address, pin, bus address, stream ID and DSP service of AudioHw.h.
+
+Specifications only (no code, comment or table copied): none at this level beyond the DT. Later levels read Linux's q6apm, gpr,
+q6prm, lpass-va-macro and the FS19xx driver (GPL-2.0) as specifications only. Not read and not
+used for anything: any Qualcomm or FourSemi binary, the amplifier preset (fs19xx.fsm), the DSP firmware, the ACDB, the topology.
+
+Levels 2+ (host-tested code, 2026-11-11; nothing of it runs on hardware yet):
+
+UniXNU-sheng (main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent, code reused:
+  package/ShengGpr.h (sha256 a274dded1f4d1e2709b9f966759bcb1f57d12747ee0f57743dea1fa97d95d23e) and package/ShengGpr.c (sha256
+    c4f498f07e2cb601b593e64a8d32474a21d6a87375618e1a67b99d52c5d3160e): PianoGpr.h / PianoGpr.c, unchanged but for the names.
+  package/tests/gpr_host.c (sha256 0ef79db96255f7f63c3479e0b512279d99ce38532ccf72e79cd0627e507ec9bd): tests/gpr_host.c, only the
+    include renamed.
+  package/ShengAudioReach.h (sha256 b135177a5feb3e24e0d8a6aabb301600e2c37078b970a09ada6e8eb7bb6a5b98) and package/ShengAudioReach.c
+    (sha256 9b198e58272d325bad48e68633f59c8cc5bdc97033d2a485abb6691a402b6a8d): PianoAudioReach.h / .c keep its packet writer,
+    graph_open, the graph, memory map, buffer and PRM commands and ar_parse; piano's graphs replace sheng's (I2S sink and codec DMA
+    TX3 out; LOG + MFC + TDM sink, the four-module stream, VA TX0 and the five-module capture stream in), and the logger, MFC and TDM
+    parameters, the channel maps, the ports and the DSP address are new.
+  package/tests/audioreach_host.c (sha256 bc95229edebbcde37de7de11c8e4f66f30f8010911570399d1478392dedc1352): the harness of
+    tests/audioreach_host.c (blocks(), CHECK); the checks are piano's.
+  package/AudioProbe.cpp (sha256 78fd6bc2700cfa697ed4fe70ad58130a02f6b1ae3611a3690a05e1d7d3b3427b): design only (the bring-up
+    order, four periods in flight, answers copied on the DSP thread); AudioSequence.c is new code.
+
+xiaomipad-8pro-mainline (main 4b853f8ae9770bc6fa9f9eec3bcc996e9bc86dbf; the topology files BSD-3-Clause), facts only: the graphs
+  of device/audio/Xiaomi-Pad-8-Pro.m4 (sha256 06e6543ff30e63b1a8a9b67d321b9bdf2863fae7ee62face512dcda0066f1563), piano/module_tdm.m4
+  (c2b8d0048bc7d1cf1411804123a89dcaaa26778af42af670b8d639006452c69c), piano/subgraph-device-tdm-playback.m4
+  (78b64aac45fa84e78b104d5792cb796e5fd170ac85e8521ecc26fb8bceeaef78), piano/subgraph-stream-playback.m4
+  (5916069380edd71815829465fa636b1bc8316610e4f6512ec3e5f8a1d4baae2f): subgraph, container and instance ids, the modules and their
+  links, the TDM frame, the logger codes, the WR_SH output port 1.
+linux-msm/audioreach-topology 2af1f1ebb8d4fd03b5f53891467ddde2e208a8a0 (BSD-3-Clause; the vendored copy's source.tar sha256
+  e970b0caf9317360dd8ffc69c3c48e531c10b077e300186913e47e51660f38d3), facts only: audioreach/audioreach.m4's constants (LPAIF types,
+  codec DMA indexes, directions, positions, GC container), subgraph-device-codec-dma-capture.m4 and subgraph-stream-capture.m4 (the
+  capture modules and links).
+
+Specifications only (GPL-2.0; behaviour, ids and layouts as facts, no code, comment or table copied):
+  yzddmr6/linux-sm8750-piano (piano/v1.1.0 d2710cd13b337ef5172bd2394839e9d9673ff88a): sound/soc/qcom/qdsp6/audioreach.{c,h}
+  (PARAM_ID_TDM_INTF_CFG 0x0800101B and its field order, the MFC, logger, hardware endpoint and frame size parameters, the default
+  channel maps), q6apm.c (the memory map command), q6apm-dai.c (the stream index in bits 32 and up of a buffer address), q6prm.{c,h}
+  (the clock request, SEC_TDM_IBIT 0x202), sc8280xp.c (the TDM bit clock and slot channel types FL FR LS RS), drivers/soc/qcom/apr.c
+  (GPR ports: services 1 and 2, dynamic ports from 0x10000000); include/uapi/sound/snd_ar_tokens.h (internal sync source 1).
+  Project-SunUEFI patches/linux/7.3/0005-audio.patch (sha256 191b05b323cca594c3f9e40efc7d6ed696cc7a1a9926f1f336ee9632c27e490c): the
+  same TDM parameter, and its note that its ADSP answered APM/PRM only from ports 3/7 (Ubuntu's piano kernel uses 1/2: an open
+  question, audio.md section 10).
+
+The FS19xx amplifiers (Fs19xx.{h,c}, tests/fs19xx_host.c) and the preset identity (AudioSha256.{h,c}): new code, from facts.
+  Specifications only (GPL-2.0, behaviour and register positions as facts; no code, comment or table copied): yzddmr6/linux-sm8750-piano
+  sound/soc/codecs/fs19xx.c (sha256 cc758c6b4e5d2b7585b98a72d25c0c215f66b7a573740c964e675c42aefc79e3) and the same driver in
+  Project-SunUEFI 0005-audio.patch: the register addresses and bits, the 8-bit address / 16-bit big-endian register format, DEVID and
+  REVID, the soft reset (unacknowledged I2CR, CHIPINI 0x0003/0x0300), the configure order (speaker coefficient, common table, music
+  scene, shut down), the start order (sample rate field and data out, the PLL under the OTP access key: one row, 6.144 MHz; blocks
+  on, power up, gain, unmute, temperature sensing), the shut-down order and its 35 ms, the gain encoding (0.375 dB steps, low byte
+  0xc0), the preset container's offsets (header, blocks, lists, unit fields, delay and wait units) and its CRC16.
+  xiaomipad-8pro-mainline tools/speaker-playback-check.py (MIT; sha256 4263391b8b631598029b3f5f6d422b6c63a696592e7a4f242de3e6f9d163fe4c):
+  the STATUS bit names, DIGSTAT (0x06) DACRUN, the running/down criteria, STATUS compared across the four rather than judged; and
+  device/audio/README.md: the gains (UCM 192, unattended 160, kernel caps 215/231), the tone limits.
+  xiaomipad-8pro-mainline firmware/piano-audio.json (sha256 03160998dc346030f4bbe65ae0b7488463a82fbd2c1cc89b5e7a2f7192bee224):
+  the stock preset's published size (4348) and SHA-256 (ab060b84...b90e), the one pinned in AudioSha256.c. The preset itself is
+  not in this repository and was not read: tests/fs19xx_host.c builds a synthetic container with made-up register data.
+
+The speaker-safety chain, test tone, stream guard and PCM ring (AudioSafety.{h,c}, tests/pcm_host.c): new code. Limits from
+ 10.2 and Ubuntu's device/audio/README.md (tones <= -20 dBFS, <= 3 s, 5 s watchdog, 20 ms ramps as its
+speaker-playback-check.py writes them); the slot order FL FR LS RS from its machine driver (specification only).
+
+The DSP link (AudioDspLink.{h,c}, AudioDsp.cpp, tests/dsplink_host.c): new code on PianoPower's client contract
+  (package/include/PianoAdspContract.h, this repository); the guard follows package/PianoSensors/SensorsGuard.h (sha256
+  d7e0fe6ea49a9ba4f310910b92c550492e427a86aaea8baccf5d39e281e955d6) in design, not in code. The readiness query is PianoGpr.c's.
+
+The macOS devices (PianoAudioDevice.cpp, AudioPcm.{h,c}): UniXNU-droidvm (github.com/Droid-VM/UniXNU-droidvm, wip/hackintosh) e29d087,
+  BSD-2-Clause-Patent, package/DroidVMAudio.cpp as macOS-DroidVM's k27/build-native-audio.sh exports it with its four
+  patches/droidvm-audio (no staged module load for a native kext, output lead, host latency, the ring a whole number of periods):
+  out/k27/src/DroidVMAudio/DroidVMAudio.cpp sha256 5ff26725120c96b9a400bda12e022b8b921886c856f50027f9139a4fcdd60fae. Kept: the two
+  IOService / IOUserClient classes, the registry description, the status page and ring memory types, the selectors, hog mode, the
+  per-device period engine, the metaclass link under IOAudio2Family's classes, the publishing on IOResources nubs. Changed: the
+  class, nub and counter names (the native kext rule refuses the source's names: tooling/k27/check-native-kexts.py), the virtio-snd transport
+  (DroidVMVirtioSnd.c, not taken) replaced by AudioPcm.h's interface with a null transport, the VM-only latencies (the virtio
+  prefill and Android's mixer) replaced by the transport's own, a failed engine thread start stops the transport again.
+  overlay/kext/DroidVMAudio/DroidVMAudioStarter.cpp (sha256 9211cc8dd4ae163445e9ab3a8540e8c2a03c8fa7a307afcc1cdaa936759f8330): the
+  reason to attach after IOBSD (PianoAudio::devices() waits for it), not its code.
+
+Levels 4-7 (2026-11-11, host-tested; nothing of it has run on hardware yet):
+
+New code, from facts: AudioSession.{h,c} (the levels as one state machine), AudioAmps.{h,c} (the four amplifiers as a group),
+  AudioPreset.{h,c} (the preset from the ESP), AudioPins.h (the pin values and the LPASS loads), AudioBoard.{h,cpp} (the kext's
+  hardware), the walk in AudioSafety.{h,c}, the PRM and microphone plans in AudioSequence.c, the GPR port sets in AudioDspLink.c,
+  tests/session_host.c, amps_host.c, preset_host.c, synthetic_fsm.h (a made-up container: no vendor data).
+
+UniXNU-piano (this repository), BSD-2-Clause-Patent, copied byte for byte but for their provenance lines (the build script checks it):
+  package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h (sha256
+    7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45): FatVolume.{c,h}.
+  package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): SmmuStream.h, the
+    namespace changed.
+  package/PianoKeyboard/BitI2c.h (sha256 c63c87803997d89a4a09be877d7f04712e5d02e3d00bae30f41bb288beb76767): BitI2c.h, the namespace and
+    the include guard changed.
+  package/PianoBacklight/PianoBacklight.cpp: the open-drain line functions and the pins given back after each burst (re-written in
+    AudioBoard.cpp); package/PianoSensors/PianoSensors.cpp: the ESP read through NativeUfs, the slice mapped write-combined and
+    zeroed with 8-byte stores, the four exact stream ids of a masked DT entry (re-written).
+
+UniXNU-sheng (main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent, facts only: package/AudioProbe.cpp (sha256
+  78fd6bc2700cfa697ed4fe70ad58130a02f6b1ae3611a3690a05e1d7d3b3427b): PRM requests from the PRM's own port 2 (its first vote from
+  0x2001 refused with status 1), APM and data from 0x2001; the audio streams 0x1001/0x1081/0x1061 through a bypass bank (a translating
+  context reset that board); the TX mclk asked at 19.2 MHz "couple no".
+
+Specifications only (GPL-2.0; behaviour, ids and layouts as facts, no code, comment or table copied): yzddmr6/linux-sm8750-piano
+  (piano/v1.1.0, the tree whose sound/soc/codecs/fs19xx.c has the sha256 recorded above):
+  sound/soc/qcom/qdsp6/q6prm.c (b01d7e9a899fdebcae6d65df2277aa2f29d6619414e510aac5d348bc8f554c8d) and q6prm.h
+  (21f3eec32168bf0a8b0d2f7a6b53015aadb16d3e2740f537bfc467dbc562dc72): the PRM request and release layouts, the answer opcodes, the
+  clock ids 0x202 and 0x30c, the hardware cores 1 and 2, the source port = the service id; q6prm-clocks.c
+  (dc9545bf1db5fbcb6b0b9a6680c4a5ee3d1f92e305c729e3b484c13be4eed44c) and q6dsp-lpass-clocks.c
+  (1546704be94be6be4803bd5f9412b4211e3f34fc323b31ee8789469543d6c189): the DT index -> PRM id mapping, the attribute from the DT's
+  second cell; q6apm-lpass-dais.c (8e0159fbdfadf359ba4670999d383fb250475c49c1579115c0371f4cb00e89a4): the bit clock set and enabled at
+  hw_params; q6apm.c (406e96316c56174c8cce2048c94bbdba165993e6f7b283aa8f2fbe637f666880) and audioreach.c
+  (9888bb8885d33ea76741b529eea56bc4321016a8a8b0866043bb6db85ee54688): MEM_MAP from the APM port, WRITE/READ from the graph's dynamic
+  port; sc8280xp.c (aa12fb28614387cedf6c94e1a435cbe9f4030ba6b20ab286fc82dcc6a686d942): piano's TDM hw_params order, the slot channel
+  map, the 231 cap note; sound/soc/codecs/lpass-va-macro.c (10594293664531b7ca7135b976e3177695c5cafba5f6fe37fcece3ee591a4744): the mclk
+  at 2 x 9.6 MHz, the clock enable order, CORE_ID_0..3; drivers/pinctrl/qcom/pinctrl-sm8750.c
+  (9772d7520ee7a6271d7fd7f3ecba58d3fe86073387569604d589d8c907d5ffff): gpio64/65's and gpio121-124's first functions, the CTL field
+  positions; pinctrl-msm.c (d6638c03c09f5c0b24d9e343e19fb04ad7d483ec4f1c5fdabde4efc3570d59f8): the eGPIO claim; pinctrl-lpass-lpi.h
+  (5903891722e5cb7a80b690d966ca6b4e1086a6d5d28aaa88ef0feb5050fa6044) and pinctrl-sm8650-lpass-lpi.c
+  (9309809f079897a34db76c35143b3adb32ce4f812f692b63e68b0aae1a6f6fa8): the LPI pin layout and the DMIC pins;
+  include/dt-bindings/sound/qcom,q6dsp-lpass-ports.h (8217bc8dbedb845b65ec1bbe87c9e9099f0f21ec097026d3f3fc381dc7bb2ed0): the DT clock
+  indices 37 and 57, the votes 102/103, the attribute values; sound/soc/codecs/fs19xx.c (above): the reset hold and the DEVID poll.
+  Project-SunUEFI patches/linux/7.3/0005-audio.patch (sha256 above): its ports 3 and 7.
+The piano boot DT (out/inputs/piano-boot.dtb, sha256 above): the bclk cell <q6prmcc 0x25 1>, the VA macro's clocks
+  <q6prmcc 0x39 1> <0x66 1> <0x67 1>, the hub's clocks and interconnects, the reset lines.
+
+Not read and not used for anything: any Qualcomm or FourSemi binary, the DSP firmware, the ACDB, the topology. The stock preset was
+  only checked, on the owner's Mac, against its pinned size and SHA-256 and by this package's own parser (verdicts and counts
+  printed, nothing of its contents); it is not in this repository, a build output or a test.
+
+Levels 8-10 and the preset's pin (2026-11-12, host-tested; nothing of it has run on hardware yet):
+
+New code, from facts: AudioLive.{h,c} (the macOS devices on the DSP: the shared rings and flags, the speaker and mic paths, one
+  command at a time over two sequencers, the drift controller, the master volume), AudioVa.{h,c} (the VA macro's DMIC path),
+  the capture pump and the level 10 capture plan in AudioSequence.c, the keep hand-over in AudioSession.c, the dsp transport in
+  AudioDsp.cpp, the VA and LPI stores in AudioBoard.cpp, tests/live_host.c and tests/va_host.c. The design of the period engine
+  (a ring between the device and the DSP, four periods in flight, answers copied on the DSP thread) follows UniXNU-sheng's
+  AudioProbe.cpp (recorded above) in design only.
+
+UniXNU-piano (this repository): the shared run-time firmware loader, package/common/PianoFirmware.cpp, PianoFirmwareCore.{h,c},
+  PianoFirmwareZlib.c and package/include/PianoFirmware.h, compiled in unchanged (as PianoVideo does), and
+  tooling/persist/firmware.py stage for the pin. The pin's two facts are the published ones recorded above
+  (xiaomipad-8pro-mainline firmware/piano-audio.json).
+
+Specifications only (GPL-2.0; register offsets, fields, values and order as facts, no code, comment or table copied), the same piano
+  tree as above: sound/soc/codecs/lpass-va-macro.c (sha256 above): the MCLK, FS counter and FS broadcast enables, the per-pair DMIC
+  clock registers and divider codes, the input muxes and each TX path's DMIC select, the TX path's rate field, the decimator's
+  power-up (clock, high-pass zero gate, the cut-off change request and its 1 ms waits, the 6 ms before the gain is written again),
+  the mute bit, the gain encoding, the power-down order; drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+  (b3a2cb72cad4575765e1fb023ee8aa8bf0c552d0a3577c178863c323d7f4da9c), pinctrl-lpass-lpi.h and pinctrl-sm8650-lpass-lpi.c (sha256
+  above): the CFG fields, the output value before the configuration, gpio6-9's dmic1/dmic2 functions (index 1); sound/soc/soc-dapm.c
+  (20409805608c88fe8282aeb8b1c9d1a87e582147a8554600c39fe30cd8e7ce29) and soc-pcm.c
+  (5ed35a0231e4c7d5009414c97d195b769478bb49b64f9a28d8c339b437cc63f2): the power-up order (supplies, muxes, then the ADC widgets: the
+  DMIC clocks after the decimators) and the unmute after it, the stop order.
+xiaomipad-8pro-mainline device/audio/ucm2/Qualcomm/sm8750/Xiaomi-Pad-8-Pro/HiFi.conf (BSD-3-Clause; sha256
+  f7c6fd2a15ee66a49742d3707e6f54d8a4e3cdab7ccf09fee77c76e9613009d4), facts only: DEC0 <- DMIC0 (side top, LPI gpio6/7), DEC1 <- DMIC2
+  (side bottom, gpio8/9), the decimators' gain 124 (+40 dB).
+The piano boot DT (sha256 above): the VA macro's qcom,dmic-sample-rate (2.4 MHz) and its fallback compatible, the LPI node's
+  fallback to sm8650's table, the dmic01/dmic23 pin states (4 mA, the clock pins driven).
+hackios-redmi-k90-annibale docs/analysis/2026-11-02-audio-and-volume.md (local research notes, facts only): on the iOS-family stacks
+  the system volume scales the samples in software when the device publishes none (audio.md 10.19).
+
+Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
+  package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
+  prefix API is used by Bluetooth only; default strict mounts are unchanged.
+  Local copies retain the existing byte-for-byte owner integrity checks.
+
+Speaker protection (2026-11-21, host-tested):
+
+New code, from facts: AudioSpkProt.{h,c}, the protection paths of AudioLive.c, the private-file loading and the battery voltage read
+  in AudioBoard.cpp, the sysctls in AudioDsp.cpp, tests/spkprot_host.c and the protection runs of tests/live_host.c, and
+  tooling/audio/spk-prot-extract.py. The subgraph, container and module ids, ports, container properties and the control link with
+  its properties are the stock ACDB's graph data (the owner's Mi_acdb_cal.acdb, decoded on the owner's Mac:
+  private/host-checks/20261121-audio-spk/); the payload layouts of Re25 (0x10001fa7), the battery voltage (0x10001fb5) and the live
+  data (0x10001fab) are facts read from the stock libar-pal.so and libfsalgocal.so (disassembly of the owner's copies, facts only).
+  No ACDB byte, calibration value or vendor binary is in this repository; the tool reads the owner's copies at run time.
+Specifications only (BSD-3-Clause-Clear, read as a specification, no code copied): the AudioReach graph services and SPF API
+  (github.com/AudioReach, args: acdb file format, apm_api.h / apm_module_api.h / apm_container_api.h / apm_memmap_api.h): the
+  out-of-band command header, APM_CMD_GET_CFG and its response, the container and control-link properties, the ACDB chunks.

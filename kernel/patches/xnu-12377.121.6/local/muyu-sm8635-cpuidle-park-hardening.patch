@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 23 Dec 2026 14:35:00 +0800
+Subject: [PATCH] arm64: harden cpuidle PoC clean, level clamp, park handshake, and stuck dump
+
+Hardening prompted by the rare pre-sleep P+Prime cluster (cpu3..cpu7,
+mask 0xf8) freeze on winZ36 B1 Boot 2 (all 5 cores stuck inside
+piano_idle_mask with piano-sleep-park pri-95 runnable in runq):
+
+- osfmk/arm64/piano_pm_policy.h: add PIANO_PM_DEFAULT_MAX_LEVEL (3) and
+  piano_cpuidle_clamp_level() so out-of-range piano-cpuidle boot-args
+  (>= 6) fail safe to l3-off (3) instead of escalating to cx-ret/llcc-off
+  (4/5), and domain states >= 3 clamp to rail-pc (2) when neither boot
+  LLCC ISLAND1 reservation nor piano-llcc-island-live=1 is active.
+- osfmk/arm64/piano_pm.c:
+  - Order piano_idle_crumb() with __ATOMIC_RELEASE before PoC cache
+    maintenance, and clean both piano_idle[cpu] and cpu_data_t to PoC
+    before normal cpuidle power-down PSCI_CPU_SUSPEND64 calls (initial
+    entry and PSCI_E_DENIED retry, matching s2idle-pd-fix.patch).
+  - Use __ATOMIC_RELEASE on pd_pending/s2idle_pd_resume in the cpuidle
+    PSCI_E_DENIED retry path, release-store crumb_out, and guard tick
+    accounting against non-monotonic counter deltas.
+  - Defensively clamp piano_cpuidle_enter() max_level <= piano_cpuidle_max.
+  - Synchronize piano_park_want/release/frozen/phase/seen with
+    acquire/release atomics, null-check cpu_datap() in piano_park_signal(),
+    re-signal missing cores once after 200 ms while parking, and clear
+    piano_park_want on abort and wake exits.
+  - Enhance lock-free piano_stuck_dump() to acquire-load idle/park crumbs
+    and emit pd/s2idle_pd/pd_lvl/cpu_flags/idle_age/reset_resumes/last_err/
+    disabled bitmask per stuck CPU.
+
+SPDX-License-Identifier: APSL-2.0
+---
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ 
+ #define PIANO_PM_LEVELS         6   /* 0 WFI, 1 pc, 2 rail-pc, 3 l3-off, 4 cx-ret, 5 llcc-off */
++#define PIANO_PM_DEFAULT_MAX_LEVEL 3 /* Daily cpuidle ceiling (l3-off); 4/5 require explicit opt-in */
+ 
+ struct piano_pm_state {
+ 	const char *name;
+@@ -105,6 +106,20 @@
+ 	return chosen;
+ }
+ 
++/* Clamp normal cpuidle boot-arg depth.
++ * Out-of-range values (>= PIANO_PM_LEVELS) fail safe to PIANO_PM_DEFAULT_MAX_LEVEL (l3-off),
++ * never silently escalating to cx-ret/llcc-off. Without live LLCC checks or boot reservation,
++ * domain states >= 3 clamp down to rail-pc (2). */
++static inline uint32_t
++piano_cpuidle_clamp_level(uint32_t req_level, bool llcc_ok, bool llcc_live)
++{
++	uint32_t level = req_level < PIANO_PM_LEVELS ? req_level : PIANO_PM_DEFAULT_MAX_LEVEL;
++	if (level >= 3u && !llcc_ok && !llcc_live) {
++		level = 2u;
++	}
++	return level;
++}
++
+ /* PSCI_FEATURES(CPU_SUSPEND): bit 1 extended StateID format, bit 0 OS-initiated mode. */
+ static inline bool
+ piano_pm_osi_supported(int64_t features)
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1351,12 +1351,12 @@
+ }
+ 
+ static inline void
+-piano_idle_crumb(struct piano_idle_cpu *pc, int level, uint32_t param)
++piano_idle_crumb(struct piano_idle_cpu *pc, int level, uint32_t param, uint64_t ts)
+ {
+ 	pc->crumb_level = level;
+ 	pc->crumb_param = param;
+ 	pc->crumb_ret = 0;
+-	pc->crumb_in = piano_counter();
++	__atomic_store_n(&pc->crumb_in, ts, __ATOMIC_RELEASE);
+ }
+ 
+ /*
+@@ -1395,13 +1395,15 @@
+ 					__atomic_store_n(&pc->s2idle_pd_resume, 0u, __ATOMIC_RELEASE);
+ 				}
+ 				__atomic_store_n(&pc->pd_pending, 1u, __ATOMIC_RELEASE);
+-				if (!s2idle_pd) {
+-					clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
+-					__builtin_arm_dsb(DSB_SY);
+-				}
+ 			}
+ 			called = piano_counter();
+-			piano_idle_crumb(pc, level, param);
++			piano_idle_crumb(pc, level, param, called);
++			if (is_pd && !s2idle_pd) {
++				/* Clean both pc (including crumbs/ICC state) and cdp to PoC for MMU-off warm reset. */
++				clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
++				clean_dcache((vm_offset_t)cdp, sizeof(*cdp), FALSE);
++				__builtin_arm_dsb(DSB_SY);
++			}
+ 			if (s2idle_pd && is_pd) {
+ 				thread_t cur = current_thread();
+ 				vm_offset_t kstack = cur ? cur->kernel_stack : 0;
+@@ -1443,14 +1445,16 @@
+ 					}
+ 					if (!s2idle_pd) {
+ 						/* Keep existing cpuidle / pd=0 single-retry behavior unchanged. */
++						called = piano_counter();
++						piano_idle_crumb(pc, level, param, called);
+ 						if (allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0)) {
+ 							pc->pd_level = (uint32_t)level;
+-							pc->pd_pending = 1;
++							__atomic_store_n(&pc->s2idle_pd_resume, 0u, __ATOMIC_RELEASE);
++							__atomic_store_n(&pc->pd_pending, 1u, __ATOMIC_RELEASE);
+ 							clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
++							clean_dcache((vm_offset_t)cdp, sizeof(*cdp), FALSE);
+ 							__builtin_arm_dsb(DSB_SY);
+ 						}
+-						called = piano_counter();
+-						piano_idle_crumb(pc, level, param);
+ 						r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 						break;
+ 					}
+@@ -1494,14 +1498,16 @@
+ 			os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+ 		}
+ 		level = 0;
+-		piano_idle_crumb(pc, 0, 0u);
++		piano_idle_crumb(pc, 0, 0u, piano_counter());
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
+ 	const uint64_t now_cnt = piano_counter();
+-	pc->crumb_out = now_cnt;
++	__atomic_store_n(&pc->crumb_out, now_cnt, __ATOMIC_RELEASE);
+ 	pc->entries[level]++;
+-	pc->ticks[level] += now_cnt - t0;
++	if (now_cnt > t0) {
++		pc->ticks[level] += now_cnt - t0;
++	}
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	return level;
+ }
+@@ -1526,8 +1532,12 @@
+ 		(void)piano_idle_do(cdp, pc, 0, 0, t0, true);
+ 		return;
+ 	}
++	int max_level = os_atomic_load(&piano_cpuidle_cur, relaxed);
++	if (max_level > piano_cpuidle_max) {
++		max_level = piano_cpuidle_max;
++	}
+ 	uint32_t param = 0;
+-	int level = piano_idle_pick(pc, cdp->cpu_number, os_atomic_load(&piano_cpuidle_cur, relaxed), mach_absolute_time(),
++	int level = piano_idle_pick(pc, cdp->cpu_number, max_level, mach_absolute_time(),
+ 	    cdp->rtcPop, &param);
+ 	(void)piano_idle_do(cdp, pc, level, param, t0, true);
+ }
+@@ -1564,10 +1574,12 @@
+ 	__atomic_store_n(&pc->pd_pending, 0u, __ATOMIC_RELEASE);
+ 	os_atomic_andnot(&piano_idle_mask, 1u << cdp->cpu_number, release);
+ 	const uint64_t now_cnt = piano_counter();
+-	pc->crumb_out = now_cnt;
++	__atomic_store_n(&pc->crumb_out, now_cnt, __ATOMIC_RELEASE);
+ 	pc->reset_resumes++;
+ 	pc->entries[lvl]++;
+-	pc->ticks[lvl] += now_cnt - pc->pd_t0;
++	if (now_cnt > pc->pd_t0) {
++		pc->ticks[lvl] += now_cnt - pc->pd_t0;
++	}
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	if (from_s2idle) {
+ 		os_atomic_inc(&piano_sleep_pd_resumes, relaxed);
+@@ -2071,8 +2083,20 @@
+ 		printf("piano-cpuidle: PSCI_FEATURES(CPU_SUSPEND) = %lld: no CPU_SUSPEND, WFI as before\n", piano_psci_suspend_features);
+ 		return;
+ 	}
+-	if (level > PIANO_IDLE_LEVELS - 1) {
+-		level = PIANO_IDLE_LEVELS - 1;
++	const uint32_t req_level = level;
++	const bool llcc_ok = piano_llcc_island_ok();
++	level = piano_cpuidle_clamp_level(req_level, llcc_ok, piano_llcc_live != 0);
++	if (req_level >= PIANO_IDLE_LEVELS) {
++		printf("piano-cpuidle: out-of-range level %u clamped to %u (l3-off); 4/5 require explicit opt-in\n",
++		    req_level, level);
++	} else if (req_level >= 3u && !llcc_ok) {
++		if (piano_llcc_live != 0) {
++			printf("piano-cpuidle: level %u awaits live LLCC ISLAND1 reservation (piano-llcc-island-live=1)\n",
++			    level);
++		} else {
++			printf("piano-cpuidle: level %u refused (LLCC ISLAND1 not reserved): clamped to level %u\n",
++			    req_level, level);
++		}
+ 	}
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
+@@ -2207,7 +2231,7 @@
+ }
+ 
+ static thread_t piano_park_thread[MAX_CPUS];
+-static uint32_t piano_park_want;                  /* the CPUs that park for this suspend */
++static volatile uint32_t piano_park_want;         /* the CPUs that park for this suspend */
+ static _Atomic uint32_t piano_parked;             /* the CPUs parked now */
+ static _Atomic uint32_t piano_frozen_ack;         /* the parked CPUs that take no more interrupts */
+ static _Atomic uint32_t piano_park_gen;
+@@ -2814,7 +2838,7 @@
+ static void
+ piano_park_here(int cpu)
+ {
+-	if (piano_park_release) {
++	if (__atomic_load_n(&piano_park_release, __ATOMIC_ACQUIRE) != 0u) {
+ 		return;
+ 	}
+ 	cpu_data_t *cdp = getCpuDatap();
+@@ -2829,12 +2853,12 @@
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);   /* this CPU's timer cannot wake it */
+ 	__builtin_arm_isb(ISB_SY);
+ 	os_atomic_or(&piano_parked, 1u << cpu, release);
+-	piano_park_phase[cpu] = PIANO_PARK_PARKED;
++	__atomic_store_n(&piano_park_phase[cpu], PIANO_PARK_PARKED, __ATOMIC_RELEASE);
+ 	for (;;) {
+-		if (piano_park_release) {
++		if (__atomic_load_n(&piano_park_release, __ATOMIC_ACQUIRE) != 0u) {
+ 			break;
+ 		}
+-		const bool frozen = piano_park_frozen != 0;
++		const bool frozen = __atomic_load_n(&piano_park_frozen, __ATOMIC_ACQUIRE) != 0u;
+ 		if (frozen) {
+ 			os_atomic_or(&piano_frozen_ack, 1u << cpu, release);   /* from here on no XNU code runs on this CPU */
+ 		}
+@@ -2844,7 +2868,7 @@
+ 		if (actual >= 0 && actual < PIANO_IDLE_LEVELS) {
+ 			os_atomic_inc(&piano_sleep_state_entries[actual], relaxed);
+ 		}
+-		if (piano_park_release) {
++		if (__atomic_load_n(&piano_park_release, __ATOMIC_ACQUIRE) != 0u) {
+ 			break;
+ 		}
+ 		if (__builtin_arm_rsr64("ISR_EL1") != 0) {
+@@ -2861,7 +2885,7 @@
+ 			}
+ 		}
+ 	}
+-	piano_park_phase[cpu] = PIANO_PARK_LEAVING;
++	__atomic_store_n(&piano_park_phase[cpu], PIANO_PARK_LEAVING, __ATOMIC_RELEASE);
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	timer_resync_deadlines();
+@@ -2885,7 +2909,7 @@
+ 	thread_bind(cpu_to_processor(cpu));
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	for (;;) {
+-		piano_park_phase[cpu] = PIANO_PARK_WAITING;
++		__atomic_store_n(&piano_park_phase[cpu], PIANO_PARK_WAITING, __ATOMIC_RELEASE);
+ 		assert_wait((event_t)&piano_park_gen, THREAD_UNINT);
+ 		if (os_atomic_load(&piano_park_gen, acquire) != seen) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -2897,9 +2921,9 @@
+ 			continue;
+ 		}
+ 		seen = gen;
+-		piano_park_seen[cpu] = gen;
+-		piano_park_phase[cpu] = PIANO_PARK_WOKEN;
+-		if ((piano_park_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
++		__atomic_store_n(&piano_park_seen[cpu], gen, __ATOMIC_RELEASE);
++		__atomic_store_n(&piano_park_phase[cpu], PIANO_PARK_WOKEN, __ATOMIC_RELEASE);
++		if ((__atomic_load_n(&piano_park_want, __ATOMIC_ACQUIRE) & (1u << cpu)) != 0u && cpu_number() == cpu) {
+ 			piano_park_here(cpu);
+ 		}
+ 	}
+@@ -2928,7 +2952,10 @@
+ 	__builtin_arm_dsb(DSB_ISH);
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+ 		if (mask & (1u << cpu)) {
+-			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
++			cpu_data_t *cdp = cpu_datap(cpu);
++			if (cdp != NULL) {
++				(void)cpu_signal(cdp, SIGPnop, NULL, NULL);
++			}
+ 		}
+ 	}
+ }
+@@ -3021,15 +3048,24 @@
+ 		const struct piano_idle_cpu *pc = &piano_idle[cpu];
+ 		const uint32_t irqs = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
+ 		const arm_saved_state_t *st = (const arm_saved_state_t *)cdp->cpu_int_state;
++		const uint64_t idle_in = __atomic_load_n(&pc->crumb_in, __ATOMIC_ACQUIRE);
++		const uint64_t idle_out = __atomic_load_n(&pc->crumb_out, __ATOMIC_ACQUIRE);
++		const uint64_t idle_t0 = os_atomic_load(&pc->idle_enter_t0, acquire);
+ 		const struct piano_stuck_view v = {
+-			.idle_in = pc->crumb_in,
+-			.idle_out = pc->crumb_out,
++			.idle_in = idle_in,
++			.idle_out = idle_out,
+ 			.irq_in = piano_irq_crumbs[cpu].in,
+ 			.irq_out = piano_irq_crumbs[cpu].out,
+ 			.in_irq = st != NULL,
+ 			.poked = poke && poked[cpu] == KERN_SUCCESS,
+ 			.poke_irqs = irqs - irq0[cpu],
+ 		};
++		uint32_t dis_mask = 0u;
++		for (int dl = 0; dl < PIANO_IDLE_LEVELS; dl++) {
++			if (pc->disabled[dl] != 0u) {
++				dis_mask |= (1u << dl);
++			}
++		}
+ 		const int level = pc->crumb_level;
+ 		const int32_t affinity = (int32_t)piano_pm_call(PSCI_AFFINITY_INFO64, cdp->cpu_phys_id, 0, 0);
+ 		printf("piano-stuck: cpu%d verdict=%s idle=%s param=%#x entered=%lldus left=%lldus psci=%d affinity=%d signal=%#x ast=%#x pop=%lldus\n",
+@@ -3040,6 +3076,16 @@
+ 		    v.idle_out >= v.idle_in ? piano_stuck_ago_us(now, v.idle_out, frq) : -1,
+ 		    pc->crumb_ret, affinity, cdp->cpu_signal, cdp->cpu_pending_ast,
+ 		    cdp->rtcPop == EndOfAllTime ? -1 : piano_abs_us(now_abs, cdp->rtcPop));
++		printf("piano-stuck: cpu%d pd=%u s2idle_pd=%u pd_lvl=%u flags=%#x idle_age=%lldus reset_resumes=%llu last_err=%lld dis=%#x\n",
++		    cpu,
++		    __atomic_load_n(&pc->pd_pending, __ATOMIC_RELAXED),
++		    __atomic_load_n(&pc->s2idle_pd_resume, __ATOMIC_RELAXED),
++		    pc->pd_level,
++		    os_atomic_load(&cdp->cpu_flags, relaxed),
++		    piano_stuck_ago_us(now, idle_t0, frq),
++		    (unsigned long long)pc->reset_resumes,
++		    (long long)pc->last_error,
++		    dis_mask);
+ 
+ 		char poke_text[32] = "-";
+ 		if (v.poked) {
+@@ -3065,12 +3111,13 @@
+ 		}
+ 		piano_stuck_thread(cpu, "thread", cdp->cpu_active_thread, now_abs);
+ 		if (piano_park_thread[cpu] != THREAD_NULL) {
+-			const uint8_t phase = piano_park_phase[cpu];
++			const uint8_t phase = __atomic_load_n(&piano_park_phase[cpu], __ATOMIC_ACQUIRE);
++			const uint32_t seen_gen = __atomic_load_n(&piano_park_seen[cpu], __ATOMIC_ACQUIRE);
+ 			char what[40];
+ 			(void)snprintf(what, sizeof(what), "park phase=%s seen=%u",
+ 			    phase < (uint8_t)(sizeof(piano_park_phase_names) / sizeof(piano_park_phase_names[0])) ?
+ 			        piano_park_phase_names[phase] : "?",
+-			    piano_park_seen[cpu]);
++			    seen_gen);
+ 			piano_stuck_thread(cpu, what, piano_park_thread[cpu], now_abs);
+ 		}
+ 	}
+@@ -3657,24 +3704,32 @@
+ 			want |= 1u << cpu;
+ 		}
+ 	}
+-	piano_park_release = 0;
+-	piano_park_frozen = 0;
++	__atomic_store_n(&piano_park_release, 0u, __ATOMIC_RELEASE);
++	__atomic_store_n(&piano_park_frozen, 0u, __ATOMIC_RELEASE);
+ 	piano_park_level = level;
+-	piano_park_want = want;
++	__atomic_store_n(&piano_park_want, want, __ATOMIC_RELEASE);
+ 	os_atomic_store(&piano_parked, 0, relaxed);
+ 	os_atomic_store(&piano_frozen_ack, 0, relaxed);
+ 	os_atomic_inc(&piano_park_gen, release);
+ 	thread_wakeup((event_t)&piano_park_gen);
+ 	const char *abort_why = NULL;
+ 	uint32_t missing = 0;
+-	uint64_t deadline;
++	bool nudged = false;
++	uint64_t nudge_deadline, deadline;
++	clock_interval_to_deadline(200, NSEC_PER_MSEC, &nudge_deadline);
+ 	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+ 	while ((os_atomic_load(&piano_parked, acquire) & want) != want) {
+ 		if (piano_cancel_is_pending()) {   /* k27 0064: a driver's cancel while the others park */
+ 			abort_why = "cancelled";
+ 			break;
+ 		}
+-		if (mach_absolute_time() > deadline) {
++		const uint64_t now_wait = mach_absolute_time();
++		if (!nudged && now_wait > nudge_deadline) {
++			/* Re-signal any core still missing in case the initial reschedule IPI was lost. */
++			nudged = true;
++			piano_park_signal(want & ~os_atomic_load(&piano_parked, acquire));
++		}
++		if (now_wait > deadline) {
+ 			missing = want & ~os_atomic_load(&piano_parked, acquire);
+ 			abort_why = "did not park within 1 s";
+ 			break;
+@@ -3692,7 +3747,7 @@
+ 		abort_why = "cancelled";
+ 	}
+ 	if (abort_why == NULL) {
+-		piano_park_frozen = 1;
++		__atomic_store_n(&piano_park_frozen, 1u, __ATOMIC_RELEASE);
+ 		piano_park_signal(want);
+ 		for (uint64_t until = piano_counter() + frq / 10; (os_atomic_load(&piano_frozen_ack, acquire) & want) != want;) {
+ 			if (piano_counter() > until) {
+@@ -3703,8 +3758,9 @@
+ 		}
+ 	}
+ 	if (abort_why != NULL) {
+-		piano_park_frozen = 0;
+-		piano_park_release = 1;
++		__atomic_store_n(&piano_park_frozen, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&piano_park_want, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&piano_park_release, 1u, __ATOMIC_RELEASE);
+ 		piano_park_signal(want);
+ 		piano_masked_forget();
+ 		abandon_preemption_disable_measurement();
+@@ -3784,8 +3840,9 @@
+ 	if (active != NULL) {
+ 		active();
+ 	}
+-	piano_park_frozen = 0;
+-	piano_park_release = 1;
++	__atomic_store_n(&piano_park_frozen, 0u, __ATOMIC_RELEASE);
++	__atomic_store_n(&piano_park_want, 0u, __ATOMIC_RELEASE);
++	__atomic_store_n(&piano_park_release, 1u, __ATOMIC_RELEASE);
+ 	piano_park_signal(want);
+ 	uint32_t stuck = 0;
+ 	for (uint64_t until = piano_counter() + frq / 2; os_atomic_load(&piano_parked, acquire) != 0;) {

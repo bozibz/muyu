@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 29 Dec 2026 15:12:00 +0800
+Subject: [PATCH] iokit/sandbox: support comma-separated process list in
+ native_sandbox_grant
+
+Extend native_sandbox_grant() in IOUserClient.cpp so a driver's
+NativeSandboxGrantProcess OSString property accepts either a single
+process name or a comma-separated list of process names (inspired by
+Snapdragon8Elite-Hackintosh v0.7.6.1 467ef50 k27/patches/k273/0023, MIT).
+
+Performs exact per-token matching (preserving proc_selfname 16-byte
+MAXCOMLEN truncation semantics and internal spaces such as "System
+Settings"), trims leading/trailing spaces and tabs around commas,
+skips empty tokens, and bounds token count (64) and scanned length
+(2048 bytes) while preserving exact single-name behavior.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ iokit/Kernel/IOUserClient.cpp | 53 +++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e92c3a1..36d1304 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4449,20 +4449,61 @@ is_io_service_set_authorization_id(
+ 
+ /* Routine io_service_open_ndr */
+ /*
+- * The native GPU driver names, by the property NativeSandboxGrantProcess on its accelerator service, the one process (the render server) to which it
+- * grants its own user client in place of the sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
++ * A driver names, by the property NativeSandboxGrantProcess on its service,
++ * one process name or a comma-separated list of process names to which it
++ * grants its own user client in place of the sandbox's verdict: the original
++ * profiles name no class of that driver. Nothing else is affected.
+  */
+ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
+-	OSString * process = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+-	char name[17] = {};
+-	if (!process) {
++	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
++	if (!list) {
++		return false;
++	}
++	const char * cur = list->getCStringNoCopy();
++	if (!cur || !*cur) {
+ 		return false;
+ 	}
++	char name[17] = {};
+ 	proc_selfname(name, sizeof(name));
+-	return 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);
++	if (!name[0]) {
++		return false;
++	}
++	const size_t kMaxNameLen = sizeof(name) - 1;
++	const unsigned int kMaxTokens = 64;
++	const size_t kMaxScanBytes = 2048;
++	size_t scanned = 0;
++	for (unsigned int tokens = 0; cur[scanned] && tokens < kMaxTokens && scanned < kMaxScanBytes; ++tokens) {
++		size_t tok_start = scanned;
++		while (scanned < kMaxScanBytes && cur[scanned] && cur[scanned] != ',') {
++			++scanned;
++		}
++		if (scanned == kMaxScanBytes && cur[scanned] != '\0' && cur[scanned] != ',') {
++			break;
++		}
++		size_t tok_end = scanned;
++		if (scanned < kMaxScanBytes && cur[scanned] == ',') {
++			++scanned;
++		}
++		while (tok_start < tok_end && (cur[tok_start] == ' ' || cur[tok_start] == '\t')) {
++			++tok_start;
++		}
++		while (tok_end > tok_start && (cur[tok_end - 1] == ' ' || cur[tok_end - 1] == '\t')) {
++			--tok_end;
++		}
++		const size_t tok_len = tok_end - tok_start;
++		if (tok_len == 0) {
++			continue;
++		}
++		const size_t cmp_len = tok_len < kMaxNameLen ? tok_len : kMaxNameLen;
++		if (0 == strncmp(name, cur + tok_start, cmp_len) &&
++		    (tok_len >= kMaxNameLen || name[tok_len] == '\0')) {
++			return true;
++		}
++	}
++	return false;
+ }
+ 
+ kern_return_t

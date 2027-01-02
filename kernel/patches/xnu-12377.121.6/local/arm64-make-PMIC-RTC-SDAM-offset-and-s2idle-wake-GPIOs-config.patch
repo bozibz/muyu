@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 22:07:04 +0800
+Subject: [PATCH] arm64: make PMIC RTC SDAM offset and s2idle wake GPIOs
+ configurable
+
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 751a84c..249a9e0 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1693,7 +1693,11 @@ piano_rtc_setup(void)
+ 	const char *source = "piano-rtc-offset";
+ 	if (!PE_parse_boot_argn("piano-rtc-offset", &piano_rtc_offset, sizeof(piano_rtc_offset))) {
+ 		uint8_t cell[4];
+-		if (sdam < 0 || piano_rtc_spmi_read((void *)(uintptr_t)sdam, PIANO_RTC_SDAM_OFFSET, cell, 4) != 0) {
++		uint32_t sdam_off = PIANO_RTC_SDAM_OFFSET;
++		if (PE_parse_boot_argn("piano-rtc-sdam-offset", &sdam_off, sizeof(sdam_off)) && sdam_off > 0xfc) {
++			sdam_off = PIANO_RTC_SDAM_OFFSET;
++		}
++		if (sdam < 0 || piano_rtc_spmi_read((void *)(uintptr_t)sdam, (uint8_t)sdam_off, cell, 4) != 0) {
+ 			printf("piano-rtc: no piano-rtc-offset and the SDAM offset cell does not read: the calendar is not set from the RTC\n");
+ 			return -1;
+ 		}
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index daed751..ba4a170 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -830,6 +830,7 @@ static uint32_t piano_sleep_wake = PIANO_SRC_POWER; /* piano-sleep-wake */
+ static uint32_t piano_sleep_max_s;                /* piano-sleep-max: wake after S s (0 never) */
+ static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
+ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
++static uint32_t piano_gpio_hall = PIANO_GPIO_HALL, piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+ 
+ static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv;
+ static uint32_t piano_spmi_count;
+@@ -1000,11 +1001,11 @@ piano_sleep_hw_setup(void)
+ 			printf("piano-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
+ 		}
+ 	}
+-	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_HALL * 0x1000ULL, 0x1000);
+-	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
+-	printf("piano-sleep: wake sources: power key and volume-down PON APID %d, cover gpio80 IO %#x, keyboard gpio95 INTR_CFG %#x, "
+-	    "Type-C APID %d\n", piano_pon_apid, piano_hall ? piano_hall[1] : 0, piano_kbd_status ? piano_kbd_status[2] : 0,
+-	    piano_typec_apid);
++	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + (uint64_t)piano_gpio_hall * 0x1000ULL, 0x1000);
++	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + (uint64_t)piano_gpio_kbd_status * 0x1000ULL, 0x1000);
++	printf("piano-sleep: wake sources: power key and volume-down PON APID %d, cover gpio%u IO %#x, keyboard gpio%u INTR_CFG %#x, "
++	    "Type-C APID %d\n", piano_pon_apid, piano_gpio_hall, piano_hall ? piano_hall[1] : 0, piano_gpio_kbd_status,
++	    piano_kbd_status ? piano_kbd_status[2] : 0, piano_typec_apid);
+ }
+ 
+ /* What the sources read before the suspend (thread context, interrupts on): an edge from there wakes. */
+@@ -1750,6 +1751,12 @@ piano_sleep_init(void)
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+ 	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));
+ 	PE_parse_boot_argn("piano-sleep-test", &piano_sleep_test_s, sizeof(piano_sleep_test_s));
++	if (PE_parse_boot_argn("piano-sleep-hall-gpio", &piano_gpio_hall, sizeof(piano_gpio_hall)) && piano_gpio_hall >= 256) {
++		piano_gpio_hall = PIANO_GPIO_HALL;
++	}
++	if (PE_parse_boot_argn("piano-sleep-kbd-gpio", &piano_gpio_kbd_status, sizeof(piano_gpio_kbd_status)) && piano_gpio_kbd_status >= 256) {
++		piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
++	}
+ 	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
+ 	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));

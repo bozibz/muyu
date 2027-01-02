@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "platform": "sm8635-muyu",
+  "description": "Read-only SM8635 (cliffs / Xiaomi Pad 7 Pro) register manifest for Android-vs-macOS diffing. Never contains write commands.",
+  "subsystems": {
+    "llcc": {
+      "description": "LLCC v50 common status, write-SCID enables, and slices 1/9/11/12 (MuyuGpuLlcc.h)",
+      "access": "mmio_ro",
+      "power_domain_note": "Always readable while LLCC clocks are active",
+      "registers": [
+        {"name": "llcc.bank0.hw_info", "addr": "0x25034000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "llcc.bank0.status0", "addr": "0x2503400c", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "llcc.bcast.dis_cap", "addr": "0x25821f00", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.dis_cap"},
+        {"name": "llcc.bcast.wr_scid_en", "addr": "0x25821f20", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.wr_scid_en"},
+        {"name": "llcc.bcast.wr_scid_cache_en", "addr": "0x25821f2c", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.wr_scid_cache_en"},
+        {"name": "llcc.scid1.attr0", "addr": "0x25821008", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid1.attr0"},
+        {"name": "llcc.scid1.attr1", "addr": "0x2582100c", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid1.attr1"},
+        {"name": "llcc.scid1.attr2", "addr": "0x25821104", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid1.attr2"},
+        {"name": "llcc.scid9.attr0", "addr": "0x25821048", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid9.attr0"},
+        {"name": "llcc.scid9.attr1", "addr": "0x2582104c", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid9.attr1"},
+        {"name": "llcc.scid9.attr2", "addr": "0x25821124", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid9.attr2"},
+        {"name": "llcc.scid11.attr0", "addr": "0x25821058", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid11.attr0"},
+        {"name": "llcc.scid11.attr1", "addr": "0x2582105c", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "llcc.scid11.attr1"},
+        {"name": "llcc.scid12.attr0", "addr": "0x25821060", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "llcc.scid12.attr1", "addr": "0x25821064", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"}
+      ]
+    },
+    "dpu_qos": {
+      "description": "DPU 10.x MDSS UBWC, top danger/safe, SSPP QoS/LUT/CDP, and INTF prog_fetch (DpuHw.h, DpuCursor.h)",
+      "access": "mmio_ro",
+      "power_domain_note": "Requires mdss_core_gdsc + mdss_ahb clock ON",
+      "registers": [
+        {"name": "dpu.mdss.hw_version", "addr": "0x0ae00000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "dpu.mdss.ubwc_static", "addr": "0x0ae00144", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.ubwc_static"},
+        {"name": "dpu.mdss.ubwc_ctrl2", "addr": "0x0ae00150", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "dpu.ubwc_ctrl2"},
+        {"name": "dpu.mdss.ubwc_pred_mode", "addr": "0x0ae00154", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "dpu.ubwc_pred_mode"},
+        {"name": "dpu.top.danger", "addr": "0x0ae01360", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.top_danger"},
+        {"name": "dpu.top.safe", "addr": "0x0ae01364", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.top_safe"},
+        {"name": "dpu.vig0.fetch_config", "addr": "0x0ae05048", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "dpu.vig0.fetch_config"},
+        {"name": "dpu.vig0.danger_lut", "addr": "0x0ae05060", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "dpu.vig0.danger_lut"},
+        {"name": "dpu.vig0.safe_lut", "addr": "0x0ae05064", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "dpu.vig0.safe_lut"},
+        {"name": "dpu.vig0.qos_ctrl", "addr": "0x0ae0506c", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.vig0.qos_ctrl"},
+        {"name": "dpu.vig0.creq0", "addr": "0x0ae05074", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff", "override_key": "dpu.vig0.creq0"},
+        {"name": "dpu.vig0.creq1", "addr": "0x0ae05078", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff", "override_key": "dpu.vig0.creq1"},
+        {"name": "dpu.vig0.cdp_cntl", "addr": "0x0ae05134", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff", "override_key": "dpu.vig0.cdp_cntl"},
+        {"name": "dpu.dma0.fetch_config", "addr": "0x0ae25048", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "dpu.dma0.fetch_config"},
+        {"name": "dpu.dma0.danger_lut", "addr": "0x0ae25060", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "dpu.dma0.danger_lut"},
+        {"name": "dpu.dma0.safe_lut", "addr": "0x0ae25064", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "dpu.dma0.safe_lut"},
+        {"name": "dpu.dma0.qos_ctrl", "addr": "0x0ae2506c", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.dma0.qos_ctrl"},
+        {"name": "dpu.dma0.creq0", "addr": "0x0ae25074", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff", "override_key": "dpu.dma0.creq0"},
+        {"name": "dpu.dma0.creq1", "addr": "0x0ae25078", "width": 32, "severity": "perf", "verified": false, "override_key": "dpu.dma0.creq1"},
+        {"name": "dpu.dma0.cdp_cntl", "addr": "0x0ae25134", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff", "override_key": "dpu.dma0.cdp_cntl"},
+        {"name": "dpu.intf1.prog_fetch", "addr": "0x0ae36170", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.intf1.prog_fetch"},
+        {"name": "dpu.intf2.prog_fetch", "addr": "0x0ae37170", "width": 32, "severity": "critical", "verified": true, "mask": "0xffffffff", "override_key": "dpu.intf2.prog_fetch"}
+      ]
+    },
+    "gpu_gmu_acd": {
+      "description": "Adreno 735 GBIF SCACHE routing & GMU/ACD state (MuyuGpuLlcc.h, ShengGmuVotesSource.h)",
+      "access": "mixed",
+      "power_domain_note": "GBIF registers require GPU GX/CX ON; ACD LUT values are collected via debugfs/cmd-db metadata on Android",
+      "registers": [
+        {"name": "gpu.gbif.scache_cntl0", "addr": "0x03d0f004", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "gpu.gbif_scache_cntl0", "note": "dword offset 0x3c01 from KGSL base (confirm live GPU base before MMIO read)"},
+        {"name": "gpu.gbif.scache_cntl1", "addr": "0x03d0f008", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff", "override_key": "gpu.gbif_scache_cntl1", "note": "dword offset 0x3c02 from KGSL base (confirm live GPU base before MMIO read)"},
+        {"name": "gpu.acd.l1_255mhz", "addr": "logical:acd.l1", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "gpu.acd.l1", "expected": "0x882f5ffd"},
+        {"name": "gpu.acd.l6_736mhz", "addr": "logical:acd.l6", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "gpu.acd.l6", "expected": "0x88295ffd"},
+        {"name": "gpu.acd.l9_950mhz", "addr": "logical:acd.l9", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "gpu.acd.l9", "expected": "0xa8285ffd"},
+        {"name": "gpu.acd.l11_1100mhz", "addr": "logical:acd.l11", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "gpu.acd.l11", "expected": "0xa02f5ffd"}
+      ]
+    },
+    "icc_bcm": {
+      "description": "ICC / RPMh BCM active votes (MC0, SH1, SH0) and ARC corners (MuyuThermalGuard.h)",
+      "access": "logical",
+      "power_domain_note": "Read from debugfs/rpmh_stats on Android and MuyuThermal status on macOS (never read raw TCS MMIO)",
+      "registers": [
+        {"name": "icc.bcm.mc0_active", "addr": "logical:bcm.MC0", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "icc.bcm.mc0"},
+        {"name": "icc.bcm.sh1_active", "addr": "logical:bcm.SH1", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "icc.bcm.sh1"},
+        {"name": "icc.bcm.sh0_active", "addr": "logical:bcm.SH0", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "icc.bcm.sh0"},
+        {"name": "icc.arc.cx_vlvl", "addr": "logical:arc.cx", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "icc.arc.cx_vlvl"},
+        {"name": "icc.arc.mx_vlvl", "addr": "logical:arc.mx", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff", "override_key": "icc.arc.mx_vlvl"}
+      ]
+    },
+    "epss_lut": {
+      "description": "SM8635 3-domain EPSS cpufreq-hw status, SRB, and PERF_STATE (MuyuThermal.cpp; never map 0x17d90000)",
+      "access": "mmio_ro",
+      "power_domain_note": "Safe read-only inside 4 KiB domain pages",
+      "registers": [
+        {"name": "epss.dom0.enable", "addr": "0x17d91000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom0.debug_status", "addr": "0x17d9101c", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom0.domain_state", "addr": "0x17d91020", "width": 32, "severity": "perf", "verified": true, "mask": "0x000000ff"},
+        {"name": "epss.dom0.dcvs_ctrl", "addr": "0x17d910b0", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom0.debug_srb", "addr": "0x17d910bc", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom0.perf_state", "addr": "0x17d91320", "width": 32, "severity": "info", "verified": true, "mask": "0x000000ff"},
+        {"name": "epss.dom1.enable", "addr": "0x17d92000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom1.debug_status", "addr": "0x17d9201c", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom1.domain_state", "addr": "0x17d92020", "width": 32, "severity": "perf", "verified": true, "mask": "0x000000ff"},
+        {"name": "epss.dom1.dcvs_ctrl", "addr": "0x17d920b0", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom1.debug_srb", "addr": "0x17d920bc", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom1.perf_state", "addr": "0x17d92320", "width": 32, "severity": "info", "verified": true, "mask": "0x000000ff"},
+        {"name": "epss.dom2.enable", "addr": "0x17d93000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom2.debug_status", "addr": "0x17d9301c", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom2.domain_state", "addr": "0x17d93020", "width": 32, "severity": "perf", "verified": true, "mask": "0x000000ff"},
+        {"name": "epss.dom2.dcvs_ctrl", "addr": "0x17d930b0", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom2.debug_srb", "addr": "0x17d930bc", "width": 32, "severity": "perf", "verified": true, "mask": "0xffffffff"},
+        {"name": "epss.dom2.perf_state", "addr": "0x17d93320", "width": 32, "severity": "info", "verified": true, "mask": "0x000000ff"}
+      ]
+    },
+    "smmu_attrs": {
+      "description": "apps_smmu@15000000 (qcom,qsmmu-v500) global config and DPU stream context bank attributes (DpuHw.h, ArmSmmu4K)",
+      "access": "mmio_ro",
+      "power_domain_note": "Read-only only when SMMU global clock is active; never write SMR/CB registers",
+      "registers": [
+        {"name": "smmu.apps.cr0", "addr": "0x15000000", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "smmu.apps.idr0", "addr": "0x15000020", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "smmu.apps.idr1", "addr": "0x15000024", "width": 32, "severity": "info", "verified": true, "mask": "0xffffffff"},
+        {"name": "smmu.dpu_cb.sctlr", "addr": "logical:smmu.dpu_cb.sctlr", "width": 32, "severity": "critical", "verified": false, "mask": "0x00001fff", "note": "mask excludes ASIDPNE/impl variance; resolve live CB index from SMR=0x1c00"},
+        {"name": "smmu.dpu_cb.tcr", "addr": "logical:smmu.dpu_cb.tcr", "width": 32, "severity": "critical", "verified": false, "mask": "0x007fffff", "note": "mask ignores EPD1 dynamic bit"},
+        {"name": "smmu.dpu_cb.tcr2", "addr": "logical:smmu.dpu_cb.tcr2", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffff9f", "note": "mask ignores TBI0/TBI1 (bits 5/6)"},
+        {"name": "smmu.dpu_cb.mair0", "addr": "logical:smmu.dpu_cb.mair0", "width": 32, "severity": "critical", "verified": false, "mask": "0xffffffff"},
+        {"name": "smmu.dpu_cb.mair1", "addr": "logical:smmu.dpu_cb.mair1", "width": 32, "severity": "perf", "verified": false, "mask": "0xffffffff"}
+      ]
+    }
+  }
+}

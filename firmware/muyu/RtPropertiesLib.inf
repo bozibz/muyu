@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = RtPropertiesLib
+  FILE_GUID      = 6B143F9B-5D08-4D17-9F42-92A1E9C0C8E1
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = NULL|DXE_RUNTIME_DRIVER
+  CONSTRUCTOR    = RtPropertiesLibConstructor
+
+[Sources]
+  RtPropertiesLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+
+[Guids]
+  gEfiRtPropertiesTableGuid

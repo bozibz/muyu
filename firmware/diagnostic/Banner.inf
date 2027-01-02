@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = DiagnosticBanner
+  FILE_GUID = b141feb8-93f2-4000-bb79-9b4abec03188
+  MODULE_TYPE = DXE_DRIVER
+  ENTRY_POINT = BannerEntry
+[Sources]
+  Banner.c
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  MsGraphicsPkg/MsGraphicsPkg.dec
+  MsCorePkg/MsCorePkg.dec
+[LibraryClasses]
+  UefiDriverEntryPoint
+  HobLib
+  CacheMaintenanceLib
+  MemoryMapHelperLib
+[Guids]
+  gSiliciumEntryArgHobGuid
+[Depex]
+  TRUE

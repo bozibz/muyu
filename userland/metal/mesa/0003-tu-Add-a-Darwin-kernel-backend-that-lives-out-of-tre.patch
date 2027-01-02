@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:58:58 +0800
+Subject: [PATCH] tu: Add a Darwin kernel backend that lives out of tree
+
+freedreno-kmds=darwin builds the sources in darwin/backend, which bring
+tu_knl_darwin_load(). With default_library=static Turnip is a static library,
+for a driver that is one image with it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ meson.options                     |  2 +-
+ src/freedreno/vulkan/meson.build  | 12 +++++++++++-
+ src/freedreno/vulkan/tu_device.cc |  6 +++++-
+ src/freedreno/vulkan/tu_knl.cc    |  2 ++
+ src/freedreno/vulkan/tu_knl.h     |  1 +
+ src/util/cache_ops_aarch64.c      |  5 +++++
+ 6 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/meson.options b/meson.options
+index e3a115a..a881cc7 100644
+--- a/meson.options
++++ b/meson.options
+@@ -209,7 +209,7 @@ option(
+   'freedreno-kmds',
+   type : 'array',
+   value : ['msm'],
+-  choices : ['msm', 'kgsl', 'virtio', 'wsl'],
++  choices : ['msm', 'kgsl', 'virtio', 'wsl', 'darwin'],
+   description : 'List of kernel-mode drivers to enable for freedreno ' +
+                 'gallium and vulkan driver',
+ )
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index f7d6192..4c049f1 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -165,6 +165,10 @@ if freedreno_kmds.contains('virtio')
+   tu_deps += dep_libdrm
+ endif
+ 
++if freedreno_kmds.contains('darwin')
++  tu_flags += '-DTU_HAS_DARWIN'
++endif
++
+ tu_build_id = get_option('tu-build-id')
+ if tu_build_id != ''
+   tu_flags += '-DTU_BUILD_ID_OVERRIDE="' + tu_build_id + '"'
+@@ -215,9 +219,15 @@ if cpp.get_id() == 'gcc'
+   tu_cpp_args += cpp.get_supported_arguments(['-Wno-misleading-indentation'])
+ endif
+ 
+-libvulkan_freedreno = shared_library(
++# The out-of-tree driver for Darwin: its kernel backend and what sits on top.
++if freedreno_kmds.contains('darwin')
++  subdir('darwin/backend')
++endif
++
++libvulkan_freedreno = build_target(
+   'vulkan_freedreno',
+   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
++  target_type : get_option('default_library') == 'static' ? 'static_library' : 'shared_library',
+   include_directories : libtu_includes,
+   link_with : [
+     libfreedreno_ir3,
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index b3c2e45..91fedcc 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1763,9 +1763,13 @@ tu_physical_device_init(struct tu_physical_device *device,
+       device->dev_info = info;
+       device->info = &device->dev_info;
+ 
+-      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix. */
++      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix. The
++       * Darwin kernel driver leaves b20 clear and loads the stock firmware.
++       */
++#ifndef TU_HAS_DARWIN
+       if (!is_kgsl(instance))
+          device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
++#endif
+ 
+       device->usable_gmem_size_gmem =
+          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index e2b0a14..b9f89de 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -390,6 +390,8 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
+       mesa_logi("Found compatible device '%s'.", path);
+ 
+    return result;
++#elif defined(TU_HAS_DARWIN)
++   return tu_knl_darwin_load(container_of(vk_instance, struct tu_instance, vk));
+ #else
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
+ #endif
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 99049cb..0e667a2 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -286,6 +286,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+                           struct tu_sparse_vma *vma);
+ 
+ VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
++VkResult tu_knl_darwin_load(struct tu_instance *instance);
+ 
+ struct _drmVersion;
+ VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..c5ec193 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -43,6 +43,11 @@ get_ctr_cwg(void)
+ size_t
+ util_cache_granularity(void)
+ {
++#ifdef __APPLE__
++   /* Darwin traps CTR_EL0 at EL0 with SIGILL. */
++   return 0;
++#endif
++
+    static uint32_t cached_size = 0;
+    uint32_t size = p_atomic_read(&cached_size);
+    if (likely(size > 0))

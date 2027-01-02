@@ -1,0 +1,803 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 18:45:00 +0800
+Subject: [PATCH] sched_edge: enable native HAS_MCORE tri-cluster (1 Super + 4 Performance + 3 Efficiency) on SM8635
+
+Enable Apple XNU's native HAS_MCORE=1 + CONFIG_SCHED_EDGE=1 three-tier
+cluster topology on ARM64_BOARD_CONFIG_BCM2837 for Xiaomi Pad 7 Pro
+(SM8635: 3x Cortex-A520 'E' Efficiency + 4x Cortex-A720 'M' Performance +
+1x Cortex-X4 'P' Super):
+
+- libkern/os/atomic_private.h: recognize standard __ARM_FEATURE_ATOMICS
+  alongside Apple-Clang-only __ARM_ARCH_8_2__ so ARMv8.5+ LSE builds use
+  hardware CAS/CASP (OS_ATOMIC_USE_LLSC=0) required by sched_edge
+  stir-the-pot 128-bit atomic registry.
+- pexpert/pexpert/arm64/board_config.h: set MAX_CPU_CLUSTERS=3, HAS_MCORE=1,
+  and remove CONFIG_SCHED_EDGE_OPT_OUT so XNU compiles sched_clutch +
+  sched_edge and exports 3 perflevels (Super / Performance / Efficiency)
+  to sysctl hw.perflevel{0,1,2} and macOS System Information.
+- osfmk/arm64/machine_routines.c: map non-HAS_CLUSTER phys_cluster_id as
+  E->0, M->1, P->2 under HAS_MCORE.
+- osfmk/arm64/piano_pm.c: route CLUSTER_TYPE_M (A720) to piano_pm_states_p
+  instead of falling back to piano_pm_states_e.
+- osfmk/kern/sched_edge_mcore_policy.h + sched_clutch.c + thread_group.{h,c}:
+  install clean-room CLPC-free per-TG QoS preferred-pset defaults (normal
+  user apps FIXPRI/FG/IN -> P Super 3.014 GHz X4 spilling P->M w=16 -> E,
+  DF -> M Performance 4x A720 spilling M->P w=24 -> E; WindowServer/compositor
+  CRITICAL FIXPRI/FG/IN/DF -> P Super 3.014 GHz X4 spilling P->M w=16 onto
+  4x A720 -> E; kernel/system/isolated connectivity -> M for urgent / E for
+  background), per-bucket SM8635 edge weights satisfying
+  sched_edge_config_verify() (with UT/BG barred from X4), and bounded
+  sched_clutch bucket_load <= 2 * processor_avail_count ageout.
+- osfmk/kern/sched_rt.c: allow P->M RT spill when only one M pset exists,
+  and guard sched_amp-only X4 helpers with !CONFIG_SCHED_EDGE.
+- osfmk/kern/sched_prim.c: guard sched_amp-only X4 helpers with
+  !CONFIG_SCHED_EDGE while keeping sysctl tunable symbols intact.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/kern/kern_mib.c                  |   6 +
+ libkern/os/atomic_private.h          |   2 +-
+ osfmk/arm64/machine_routines.c       |   3 +
+ osfmk/arm64/piano_pm.c               |   2 +-
+ osfmk/kern/sched_clutch.c            | 133 +++++++++++++++++++-
+ osfmk/kern/sched_edge_mcore_policy.h | 244 +++++++++++++++++++++++++++++++++++
+ osfmk/kern/sched_prim.c              |  26 ++--
+ osfmk/kern/sched_rt.c                |  15 ++-
+ osfmk/kern/thread_group.c            |  35 +++++
+ osfmk/kern/thread_group.h            |   2 +
+ pexpert/pexpert/arm64/board_config.h |  14 ++-
+ 11 files changed, 449 insertions(+), 33 deletions(-)
+
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..8c805b8 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1014,6 +1014,9 @@ SYSCTL_PROC(_hw, OID_AUTO, mempath, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED
+  */
+ SYSCTL_NODE(_hw, OID_AUTO, perflevel0, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, NULL, "Perf level 0 topology and cache geometry parameters");
+ SYSCTL_NODE(_hw, OID_AUTO, perflevel1, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, NULL, "Perf level 1 topology and cache geometry parameters");
++#if HAS_MCORE
++SYSCTL_NODE(_hw, OID_AUTO, perflevel2, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, NULL, "Perf level 2 topology and cache geometry parameters");
++#endif /* HAS_MCORE */
+ SYSCTL_PROC(_hw, OID_AUTO, nperflevels, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, (void *)0, HW_NPERFLEVELS, sysctl_hw_generic, "I", "Number of performance levels supported by this system");
+ 
+ #define PERFLEVEL_SYSCTLS(lvl) \
+@@ -1031,6 +1034,9 @@ SYSCTL_PROC(_hw, OID_AUTO, nperflevels, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN
+ 
+ PERFLEVEL_SYSCTLS(0)
+ PERFLEVEL_SYSCTLS(1)
++#if HAS_MCORE
++PERFLEVEL_SYSCTLS(2)
++#endif /* HAS_MCORE */
+ 
+ #undef PERFLEVEL_SYSCTLS
+ 
+diff --git a/libkern/os/atomic_private.h b/libkern/os/atomic_private.h
+index 9fa4a87..53525ff 100644
+--- a/libkern/os/atomic_private.h
++++ b/libkern/os/atomic_private.h
+@@ -148,7 +148,7 @@
+  * @discussion
+  * OS_ATOMIC_USE_LLSC implies OS_ATOMIC_HAS_LLSC.
+  */
+-#if defined(__arm64__) && defined(__ARM_ARCH_8_2__)
++#if defined(__arm64__) && (defined(__ARM_ARCH_8_2__) || defined(__ARM_FEATURE_ATOMICS))
+ #define OS_ATOMIC_USE_LLSC  0
+ #else
+ #define OS_ATOMIC_USE_LLSC  OS_ATOMIC_HAS_LLSC
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index af2fb22..461c47f 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3014,6 +3014,9 @@ ml_parse_cpu_topology(void)
+ 		 */
+ #if HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
++#elif HAS_MCORE
++		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P) ? 2u :
++		    ((cpu->cluster_type == CLUSTER_TYPE_M) ? 1u : 0u);
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+ #endif
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index faffe5a..fc0681e 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1269,7 +1269,7 @@ piano_cpuidle_start(void)
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	pc->table = cdp->cpu_number == 7 ? piano_pm_states_prime : (cdp->cpu_cluster_type == CLUSTER_TYPE_P ? piano_pm_states_p : piano_pm_states_e);
++	pc->table = cdp->cpu_number == 7 ? piano_pm_states_prime : ((cdp->cpu_cluster_type == CLUSTER_TYPE_P || cdp->cpu_cluster_type == CLUSTER_TYPE_M) ? piano_pm_states_p : piano_pm_states_e);
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 7cf846f..461bd91 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -35,6 +35,7 @@
+ #include <kern/queue.h>
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_clutch_interactivity.h>
++#include <kern/sched_edge_mcore_policy.h>
+ #include <kern/sched_common.h>
+ #include <kern/sched.h>
+ #include <kern/task.h>
+@@ -2540,8 +2541,11 @@ sched_clutch_bucket_group_pending_ageout(
+ 		 * this clutch bucket group's interactivity score, at least when the entire root
+ 		 * bucket is getting a large enough share of CPU.
+ 		 */
+-		uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-		if (pending_delta < interactivity_delta) {
++		uint64_t interactivity_delta = sched_clutch_bounded_interactivity_delta(
++		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++		    bucket_load, (int)processor_avail_count);
++		if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		        os_atomic_rmw_loop_give_up();
+ 		}
+ 		cpu_usage_shift = sched_clutch_pending_intervals(pending_delta, interactivity_delta);
+@@ -2626,8 +2630,11 @@ sched_clutch_bucket_group_pending_ageout(
+ 	 * this clutch bucket group's interactivity score, at least when the entire root
+ 	 * bucket is getting a large enough share of CPU.
+ 	 */
+-	uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-	if (pending_delta < interactivity_delta) {
++	uint64_t interactivity_delta = sched_clutch_bounded_interactivity_delta(
++	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++	    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++	    bucket_load, (int)processor_avail_count);
++	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		return 0;
+ 	}
+ 	uint8_t cpu_usage_shift = sched_clutch_pending_intervals(pending_delta, interactivity_delta);
+@@ -6373,12 +6380,37 @@ sched_edge_cpu_init_completed(void)
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* SM8635 tri-cluster: spill Super(P) -> Perf(M) first (w=16), M->E (48), P->E (64), E->M (64). */
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_M] = (sched_clutch_edge){
++		.sce_migration_weight = SCHED_EDGE_MCORE_WEIGHT_P_TO_M,
++		.sce_migration_allowed = 1,
++		.sce_steal_allowed = 1,
++	};
++	edge_config_defaults[PSET_AMP_M][PSET_AMP_E] = (sched_clutch_edge){
++		.sce_migration_weight = SCHED_EDGE_MCORE_WEIGHT_M_TO_E,
++		.sce_migration_allowed = 1,
++		.sce_steal_allowed = 1,
++	};
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = (sched_clutch_edge){
++		.sce_migration_weight = SCHED_EDGE_MCORE_WEIGHT_P_TO_E,
++		.sce_migration_allowed = 1,
++		.sce_steal_allowed = 1,
++	};
++	/* E -> M: allow saturated 3x A520 E-cores to spill onto idle 4x A720 M-cores. */
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_M] = (sched_clutch_edge){
++		.sce_migration_weight = SCHED_EDGE_MCORE_WEIGHT_E_TO_M,
++		.sce_migration_allowed = 1,
++		.sce_steal_allowed = 1,
++	};
++#else /* !ARM64_BOARD_CONFIG_BCM2837 */
+ 	/* P -> M */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_M] = weighted_spill;
+ 	/* M -> E */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_E] = weighted_spill;
+ 	/* E -> M */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_M] = no_spill;
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+ 	/* M -> P */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_P] = no_spill;
+ #endif /* HAS_MCORE */
+@@ -6433,6 +6465,23 @@ sched_edge_cpu_init_completed(void)
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++#if HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837)
++				{
++					uint32_t mcore_weight = 0u;
++					bool mcore_mig = false;
++					bool mcore_steal = false;
++					sched_edge_mcore_edge_params_for_bucket(
++					    (uint32_t)src_pset->pset_type,
++					    (uint32_t)dst_pset->pset_type,
++					    (uint32_t)bucket,
++					    &mcore_weight, &mcore_mig, &mcore_steal);
++					edge_config = (sched_clutch_edge){
++						.sce_migration_weight = mcore_weight,
++						.sce_migration_allowed = mcore_mig ? 1 : 0,
++						.sce_steal_allowed = mcore_steal ? 1 : 0,
++					};
++				}
++#endif /* HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) */
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {
+@@ -6471,7 +6520,83 @@ sched_edge_cpu_init_completed(void)
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
+ 	splx(s);
++#if CONFIG_SCHED_EDGE && HAS_MCORE && CONFIG_THREAD_GROUPS && !SCHED_TEST_HARNESS
++	/* Backfill preferred psets for early-boot TGs created while sched_num_psets == 1. */
++	thread_group_mcore_apply_all_defaults();
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE && CONFIG_THREAD_GROUPS && !SCHED_TEST_HARNESS */
++}
++
++#if CONFIG_SCHED_EDGE && HAS_MCORE && !SCHED_TEST_HARNESS
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_FIXPRI == TH_BUCKET_FIXPRI, "mcore bucket FIXPRI mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_FG == TH_BUCKET_SHARE_FG, "mcore bucket FG mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_IN == TH_BUCKET_SHARE_IN, "mcore bucket IN mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_DF == TH_BUCKET_SHARE_DF, "mcore bucket DF mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_UT == TH_BUCKET_SHARE_UT, "mcore bucket UT mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_BG == TH_BUCKET_SHARE_BG, "mcore bucket BG mismatch");
++_Static_assert(SCHED_EDGE_MCORE_BUCKET_MAX == TH_BUCKET_SCHED_MAX, "mcore bucket MAX mismatch");
++_Static_assert(SCHED_EDGE_MCORE_PSET_E == PSET_AMP_E, "mcore pset E mismatch");
++_Static_assert(SCHED_EDGE_MCORE_PSET_P == PSET_AMP_P, "mcore pset P mismatch");
++_Static_assert(SCHED_EDGE_MCORE_PSET_M == PSET_AMP_M, "mcore pset M mismatch");
++#if CONFIG_THREAD_GROUPS
++_Static_assert(SCHED_EDGE_MCORE_TGID_SYSTEM == THREAD_GROUP_SYSTEM, "mcore TG SYSTEM mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TGID_BACKGROUND == THREAD_GROUP_BACKGROUND, "mcore TG BACKGROUND mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TGID_VM == THREAD_GROUP_VM, "mcore TG VM mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TGID_IO_STORAGE == THREAD_GROUP_IO_STORAGE, "mcore TG IO_STORAGE mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TGID_PERF_CONTROLLER == THREAD_GROUP_PERF_CONTROLLER, "mcore TG PERF_CONTROLLER mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TGID_CELLULAR == THREAD_GROUP_CELLULAR, "mcore TG CELLULAR mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TG_EFFICIENT == THREAD_GROUP_FLAGS_EFFICIENT, "mcore TG EFFICIENT mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TG_CRITICAL == THREAD_GROUP_FLAGS_CRITICAL, "mcore TG CRITICAL mismatch");
++_Static_assert(SCHED_EDGE_MCORE_TG_BEST_EFFORT == THREAD_GROUP_FLAGS_BEST_EFFORT, "mcore TG BEST_EFFORT mismatch");
++#endif /* CONFIG_THREAD_GROUPS */
++
++static pset_id_t
++sched_edge_mcore_pset_for_type(pset_type_t target_type)
++{
++	pset_node_t node = pset_node_for_pset_type(target_type);
++	if (node != PSET_NODE_NULL && !pset_node_is_empty(node)) {
++		return (pset_id_t)lsb_first(node->pset_map);
++	}
++	if (target_type == PSET_AMP_P) {
++		node = pset_node_for_pset_type(PSET_AMP_M);
++		if (node != PSET_NODE_NULL && !pset_node_is_empty(node)) {
++			return (pset_id_t)lsb_first(node->pset_map);
++		}
++	}
++	if (target_type != PSET_AMP_E) {
++		node = pset_node_for_pset_type(PSET_AMP_E);
++		if (node != PSET_NODE_NULL && !pset_node_is_empty(node)) {
++			return (pset_id_t)lsb_first(node->pset_map);
++		}
++	}
++	return sched_boot_pset->pset_id;
++}
++
++void
++sched_edge_mcore_apply_tg_defaults(struct thread_group *tg, bool is_isolated_conn, bool migrate)
++{
++	if (tg == NULL || sched_num_psets <= 1) {
++		return;
++	}
++	uint64_t tg_id = thread_group_get_id(tg);
++	uint32_t tg_flags = thread_group_get_flags(tg);
++	pset_id_t tg_bucket_preferred_pset[TH_BUCKET_SCHED_MAX];
++	for (sched_bucket_t bucket = TH_BUCKET_FIXPRI; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++		uint32_t target = sched_edge_mcore_bucket_pset_type(tg_id, tg_flags, is_isolated_conn, (uint32_t)bucket);
++		tg_bucket_preferred_pset[bucket] = sched_edge_mcore_pset_for_type((pset_type_t)target);
++	}
++	if (migrate && sched_is_cpu_init_completed()) {
++		sched_edge_tg_preferred_pset_change(tg, tg_bucket_preferred_pset,
++		    (sched_perfcontrol_preferred_pset_options_t)(SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING |
++		    SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNABLE));
++	} else {
++		sched_clutch_t clutch = sched_clutch_for_thread_group(tg);
++		for (sched_bucket_t bucket = TH_BUCKET_FIXPRI; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++			os_atomic_store(&clutch->sc_clutch_groups[bucket].scbg_preferred_pset,
++			    tg_bucket_preferred_pset[bucket], relaxed);
++		}
++	}
+ }
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE && !SCHED_TEST_HARNESS */
+ 
+ static bool
+ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+diff --git a/osfmk/kern/sched_edge_mcore_policy.h b/osfmk/kern/sched_edge_mcore_policy.h
+new file mode 100644
+index 0000000..47c2e22
+--- /dev/null
++++ b/osfmk/kern/sched_edge_mcore_policy.h
+@@ -0,0 +1,244 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Clean-room SM8635 (cliffs / muyu) tri-cluster HAS_MCORE + sched_edge policy.
++ *
++ * Maps Qualcomm SM8635 3-cluster topology onto Apple XNU's native HAS_MCORE
++ * 3-tier perflevel & Edge scheduler model:
++ *   - Cluster 0 (CPU 0..2, 3x Cortex-A520, 'E') -> PSET_AMP_E ("Efficiency")
++ *   - Cluster 1 (CPU 3..6, 4x Cortex-A720, 'M') -> PSET_AMP_M ("Performance")
++ *   - Cluster 2 (CPU 7,    1x Cortex-X4,   'P') -> PSET_AMP_P ("Super")
++ *
++ * Pure C header (no XNU kernel headers required) so host ASan/UBSan tests
++ * exercise the exact same QoS-to-cluster, per-bucket edge-weight, and
++ * clutch interactivity ageout logic.
++ */
++#ifndef _KERN_SCHED_EDGE_MCORE_POLICY_H_
++#define _KERN_SCHED_EDGE_MCORE_POLICY_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Mirrors osfmk/kern/sched.h sched_bucket_t */
++#define SCHED_EDGE_MCORE_BUCKET_FIXPRI 0u
++#define SCHED_EDGE_MCORE_BUCKET_FG     1u
++#define SCHED_EDGE_MCORE_BUCKET_IN     2u
++#define SCHED_EDGE_MCORE_BUCKET_DF     3u
++#define SCHED_EDGE_MCORE_BUCKET_UT     4u
++#define SCHED_EDGE_MCORE_BUCKET_BG     5u
++#define SCHED_EDGE_MCORE_BUCKET_MAX    6u
++
++/* Mirrors osfmk/kern/processor.h pset_type_t */
++#define SCHED_EDGE_MCORE_PSET_E        0u
++#define SCHED_EDGE_MCORE_PSET_P        1u
++#define SCHED_EDGE_MCORE_PSET_M        2u
++
++/* Mirrors osfmk/kern/thread_group.h well-known IDs & flags */
++#define SCHED_EDGE_MCORE_TGID_SYSTEM          0ULL
++#define SCHED_EDGE_MCORE_TGID_BACKGROUND      1ULL
++#define SCHED_EDGE_MCORE_TGID_VM              3ULL
++#define SCHED_EDGE_MCORE_TGID_IO_STORAGE      4ULL
++#define SCHED_EDGE_MCORE_TGID_PERF_CONTROLLER 5ULL
++#define SCHED_EDGE_MCORE_TGID_CELLULAR        6ULL
++
++#define SCHED_EDGE_MCORE_TG_EFFICIENT   0x1u
++#define SCHED_EDGE_MCORE_TG_CRITICAL    0x4u
++#define SCHED_EDGE_MCORE_TG_BEST_EFFORT 0x8u
++
++/*
++ * Default Edge migration weights on SM8635 (1 Super + 4 Performance + 3 Efficiency):
++ *   - P -> M = 16 (adjusted by -dst_pset_id under CONFIG_SCHED_PERF_ISLANDS -> 15)
++ *   - M -> P = 24 for FIXPRI..DF (allows DF user work and urgent M-preferred
++ *                  threads to spill onto idle 3.014 GHz X4 when all 4x A720s are
++ *                  busy, before spilling down to E-cores; WindowServer CRITICAL
++ *                  directly prefers P and spills P->M w=16); disallowed for UT/BG.
++ *   - M -> E = 48
++ *   - P -> E = 64
++ *   - E -> M = 64 (allows saturated 3x A520 E-cores to spill UT/BG/boot storms
++ *                  onto idle 4x A720 Performance cores without ever touching Super X4)
++ *   - E -> P = 80 for FIXPRI..DF (required by sched_edge_config_verify() transitivity
++ *                  E->M & M->P => E->P; weight 80 > E->M 64 ensures E-preferred threads
++ *                  always spill onto all 4x A720 M-cores first); disallowed for UT/BG.
++ * Because weight(P->M) < weight(P->E) and weight(M->P) < weight(M->E), interactive
++ * threads always prefer Super/Performance cores over Efficiency cores, while UT/BG
++ * threads remain strictly barred from Super (X4). Per-bucket transitivity and
++ * non-decreasing QoS strictness hold across all 6 buckets.
++ */
++#define SCHED_EDGE_MCORE_WEIGHT_P_TO_M 16u
++#define SCHED_EDGE_MCORE_WEIGHT_M_TO_P 24u
++#define SCHED_EDGE_MCORE_WEIGHT_M_TO_E 48u
++#define SCHED_EDGE_MCORE_WEIGHT_P_TO_E 64u
++#define SCHED_EDGE_MCORE_WEIGHT_E_TO_M 64u
++#define SCHED_EDGE_MCORE_WEIGHT_E_TO_P 80u
++
++static inline bool
++sched_edge_mcore_tg_is_system_or_bg(uint64_t tg_id, uint32_t tg_flags)
++{
++	if (tg_id == SCHED_EDGE_MCORE_TGID_SYSTEM ||
++	    tg_id == SCHED_EDGE_MCORE_TGID_BACKGROUND ||
++	    tg_id == SCHED_EDGE_MCORE_TGID_VM ||
++	    tg_id == SCHED_EDGE_MCORE_TGID_IO_STORAGE ||
++	    tg_id == SCHED_EDGE_MCORE_TGID_PERF_CONTROLLER ||
++	    tg_id == SCHED_EDGE_MCORE_TGID_CELLULAR) {
++		return true;
++	}
++	if ((tg_flags & (SCHED_EDGE_MCORE_TG_EFFICIENT | SCHED_EDGE_MCORE_TG_BEST_EFFORT)) != 0u) {
++		return true;
++	}
++	return false;
++}
++
++/*
++ * Choose the default preferred pset type (E / M / P) for a (thread_group, bucket)
++ * pair when no Apple CLPC daemon is pushing dynamic cluster recommendations.
++ */
++static inline uint32_t
++sched_edge_mcore_bucket_pset_type(
++	uint64_t tg_id,
++	uint32_t tg_flags,
++	bool is_isolated_conn,
++	uint32_t bucket)
++{
++	/* Utility & Background QoS always prefer Efficiency (3x A520). */
++	if (bucket >= SCHED_EDGE_MCORE_BUCKET_UT) {
++		return SCHED_EDGE_MCORE_PSET_E;
++	}
++
++	/* Explicitly efficient / best-effort / isolated connectivity daemons:
++	 * FIXPRI workloops get M (Performance) for glitch-free audio/Wi-Fi,
++	 * everything else stays on E (Efficiency). */
++	if (is_isolated_conn ||
++	    (tg_flags & (SCHED_EDGE_MCORE_TG_EFFICIENT | SCHED_EDGE_MCORE_TG_BEST_EFFORT)) != 0u) {
++		return (bucket == SCHED_EDGE_MCORE_BUCKET_FIXPRI)
++		    ? SCHED_EDGE_MCORE_PSET_M
++		    : SCHED_EDGE_MCORE_PSET_E;
++	}
++
++	/* Compositor / UI-critical thread groups (WindowServer, CA_RENDER_SERVER,
++	 * FRAME_COMPOSITOR): prefer P (8-wide 3.014 GHz Cortex-X4 Super) for
++	 * FIXPRI..DF so single-threaded ws_main_thread gets full X4 IPC headroom
++	 * and spills P->M (w=16) onto 4x A720 Performance whenever X4 is busy,
++	 * while normal user DF stays on M so helpers never compete on X4. */
++	if ((tg_flags & SCHED_EDGE_MCORE_TG_CRITICAL) != 0u) {
++		return SCHED_EDGE_MCORE_PSET_P;
++	}
++
++	/* Kernel / system / VM / storage / cellular background TGs:
++	 * urgent FIXPRI/FG/IN run on M (Performance), DF stays on E (Efficiency),
++	 * keeping system noise off the lone 3.0 GHz X4 Super core. */
++	if (sched_edge_mcore_tg_is_system_or_bg(tg_id, tg_flags)) {
++		return (bucket <= SCHED_EDGE_MCORE_BUCKET_IN)
++		    ? SCHED_EDGE_MCORE_PSET_M
++		    : SCHED_EDGE_MCORE_PSET_E;
++	}
++
++	/* Normal user apps & benchmarks:
++	 *   - FIXPRI / FG / IN: prefer P (Super, 3.014 GHz X4) and spill P -> M (w=16) -> E
++	 *     for immediate 1T foreground UI/benchmark headroom.
++	 *   - DF (Default QoS): prefer M (4x A720 Performance) so LaunchAgents and
++	 *     default-priority user helpers never compete with WindowServer on X4,
++	 *     spilling M -> P (w=24) onto idle X4 when all 4x A720s are busy. */
++	return (bucket <= SCHED_EDGE_MCORE_BUCKET_IN)
++	    ? SCHED_EDGE_MCORE_PSET_P
++	    : SCHED_EDGE_MCORE_PSET_M;
++}
++
++/*
++ * Return default Edge migration parameters for a (src_type -> dst_type, bucket) triple.
++ * For FIXPRI..DF, M->P (weight 24) and E->P (weight 80) are enabled so saturated
++ * M-preferred work (DF user threads, urgent system work) can spill onto idle X4
++ * instead of E-cores (WindowServer CRITICAL prefers P and spills P->M w=16),
++ * preserving transitivity and QoS strictness; UT/BG remain barred from Super.
++ */
++static inline void
++sched_edge_mcore_edge_params_for_bucket(
++	uint32_t src_type,
++	uint32_t dst_type,
++	uint32_t bucket,
++	uint32_t *weight_out,
++	bool *migration_allowed_out,
++	bool *steal_allowed_out)
++{
++	if (src_type == dst_type) {
++		*weight_out = 0u;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++		*weight_out = SCHED_EDGE_MCORE_WEIGHT_P_TO_M;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++		*weight_out = SCHED_EDGE_MCORE_WEIGHT_M_TO_E;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_P && dst_type == SCHED_EDGE_MCORE_PSET_E) {
++		*weight_out = SCHED_EDGE_MCORE_WEIGHT_P_TO_E;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_M) {
++		*weight_out = SCHED_EDGE_MCORE_WEIGHT_E_TO_M;
++		*migration_allowed_out = true;
++		*steal_allowed_out = true;
++		return;
++	}
++	if (bucket <= SCHED_EDGE_MCORE_BUCKET_DF) {
++		if (src_type == SCHED_EDGE_MCORE_PSET_M && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++			*weight_out = SCHED_EDGE_MCORE_WEIGHT_M_TO_P;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++		if (src_type == SCHED_EDGE_MCORE_PSET_E && dst_type == SCHED_EDGE_MCORE_PSET_P) {
++			*weight_out = SCHED_EDGE_MCORE_WEIGHT_E_TO_P;
++			*migration_allowed_out = true;
++			*steal_allowed_out = true;
++			return;
++		}
++	}
++	/* UT/BG edges into Super (E->P, M->P) disallow spill/steal to protect X4 headroom. */
++	*weight_out = 0u;
++	*migration_allowed_out = false;
++	*steal_allowed_out = false;
++}
++
++static inline void
++sched_edge_mcore_edge_params(
++	uint32_t src_type,
++	uint32_t dst_type,
++	uint32_t *weight_out,
++	bool *migration_allowed_out,
++	bool *steal_allowed_out)
++{
++	sched_edge_mcore_edge_params_for_bucket(src_type, dst_type,
++	    SCHED_EDGE_MCORE_BUCKET_UT, weight_out, migration_allowed_out, steal_allowed_out);
++}
++
++/*
++ * Cap sched_clutch bucket_load at 2 * cpu_count when computing the interactivity
++ * pending-ageout interval so boot/multi-tab runnable storms cannot stretch ageout
++ * recovery unboundedly.
++ */
++static inline uint64_t
++sched_clutch_bounded_interactivity_delta(
++	uint64_t pending_delta,
++	uint64_t thread_quantum,
++	int bucket_load,
++	int cpu_count)
++{
++	if (bucket_load <= 0) {
++		return pending_delta;
++	}
++	const int max_load = (cpu_count > 0) ? (cpu_count * 2) : 2;
++	const int effective_load = (bucket_load > max_load) ? max_load : bucket_load;
++	return pending_delta + ((uint64_t)effective_load * thread_quantum);
++}
++
++#endif /* _KERN_SCHED_EDGE_MCORE_POLICY_H_ */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 91d8c04..1a2b3c4 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -151,7 +151,7 @@ static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
+ TUNABLE_WRITEABLE(uint32_t, muyu_amp_prime_bias, "muyu-amp-prime-bias", 0);
+ TUNABLE_WRITEABLE(uint64_t, muyu_amp_prime_mask, "muyu-amp-prime-mask", 0);
+ 
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ static uint64_t muyu_amp_prime_auto_mask_cached = UINT64_MAX;
+ 
+ uint64_t
+@@ -201,7 +201,7 @@ muyu_amp_prime_pick_map(processor_set_t pset, uint64_t map, thread_t thread)
+ 	return sched_amp_prime_pick_idle_cpu(map, muyu_amp_prime_get_mask(), muyu_amp_prime_bias,
+ 	    thread->sched_pri >= BASEPRI_RTQUEUES, muyu_amp_prime_thread_is_critical(thread));
+ }
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
+@@ -5271,7 +5271,7 @@ choose_processor(
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 						if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P &&
+ 						    !sched_amp_prime_hint_ok(processor->cpu_id, idle_map, muyu_amp_prime_get_mask(),
+ 						    muyu_amp_prime_bias, thread->sched_pri >= BASEPRI_RTQUEUES,
+@@ -5279,7 +5279,7 @@ choose_processor(
+ 							processor = PROCESSOR_NULL;
+ 							break;
+ 						}
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 						return processor;
+ 					}
+ 				}
+@@ -5353,9 +5353,9 @@ choose_processor(
+ 		 * Look at the preferred cores first.
+ 		 */
+ 		int cpuid = -1;
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 		cpuid = muyu_amp_prime_pick_map(pset, preferred_idle_map, thread);
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+ 		}
+@@ -5375,9 +5375,9 @@ choose_processor(
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 			cpuid = muyu_amp_prime_pick_map(pset, non_avoided_idle_map, thread);
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			}
+@@ -5394,9 +5394,9 @@ choose_processor(
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 		cpuid = muyu_amp_prime_pick_map(pset, idle_map, thread);
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(idle_map);
+ 		}
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+index e74d5a1..2e0174a 100644
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -168,10 +168,9 @@ rt_init_completed(void)
+ 	 * realtime threads spill. */
+ 	pset_id_t reserve_pset_id = PSET_ID_INVALID;
+ 
+-	if (!pset_node_is_empty(m_node)) {
+-		/* Choose an M pset to be the reserve pset. We should choose the same
+-		 * pset as sched_edge_cpu_init_completed() uses for a low-M performance
+-		 * island. */
++	if (!pset_node_is_empty(m_node) && bit_count(m_node->pset_map) > 1) {
++		/* Only reserve a dedicated M island when multiple M psets exist;
++		 * on single-M-cluster SoCs (SM8635 1P+4M+3E), allow P->M RT spill. */
+ 		reserve_pset_id = (pset_id_t)lsb_first(m_node->pset_map);
+ 	}
+ 
+@@ -1073,11 +1072,11 @@ skip_secondaries:
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT*/
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ #include <kern/sched_amp_prime_bias.h>
+ extern uint32_t muyu_amp_prime_bias;
+ extern uint64_t muyu_amp_prime_get_mask(void);
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ /* pset is locked */
+ processor_t
+ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
+@@ -1091,12 +1090,12 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 	}
+ 
+ 	int rotid = -1;
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 	if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
+ 		rotid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
+ 		    muyu_amp_prime_bias, true, false);
+ 	}
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 	if (rotid < 0) {
+ 		rotid = lsb_first(cpu_map);
+ 	}
+@@ -1115,12 +1114,12 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 		cpu_map = non_realtime_map;
+ 		assert(cpu_map != 0);
+ 		int cpuid = -1;
+-#if __AMP__
++#if __AMP__ && !CONFIG_SCHED_EDGE
+ 		if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
+ 			cpuid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
+ 			    muyu_amp_prime_bias, true, false);
+ 		}
+-#endif /* __AMP__ */
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 		if (cpuid < 0) {
+ 			cpuid = bit_first(cpu_map);
+ 		}
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5f7686d..6276502 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -237,6 +237,28 @@ thread_group_flags_update_unlock(void)
+  * Inform platform code about already existing thread groups
+  * or ask it to free state for all thread groups
+  */
++#if CONFIG_SCHED_EDGE && HAS_MCORE
++void
++thread_group_mcore_apply_all_defaults(void)
++{
++	struct thread_group *tg;
++
++	/*
++	 * Called from sched_edge_cpu_init_completed() before pcs_init_completed
++	 * is true: hold tg_flags_update_lock -> tg_lock (matching thread_group_resync)
++	 * and pass migrate=false so scbg_preferred_pset is updated via atomic relaxed
++	 * stores (matching sched_edge_update_preferred_pset) without taking pset locks.
++	 */
++	thread_group_flags_update_lock();
++	lck_mtx_lock(&tg_lock);
++	qe_foreach_element(tg, &tg_queue, tg_queue_chain) {
++		sched_edge_mcore_apply_tg_defaults(tg, false, false);
++	}
++	lck_mtx_unlock(&tg_lock);
++	thread_group_flags_update_unlock();
++}
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE */
++
+ void
+ thread_group_resync(boolean_t create)
+ {
+@@ -289,6 +311,10 @@ thread_group_create_and_retain(uint32_t flags)
+ 	machine_thread_group_init(tg);
+ 	lck_mtx_unlock(&tg_lock);
+ 
++#if CONFIG_SCHED_EDGE && HAS_MCORE
++	sched_edge_mcore_apply_tg_defaults(tg, false, false);
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE */
++
+ 	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_NEW), thread_group_id(tg), thread_group_get_flags(tg));
+ 	if (flags) {
+ 		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS), thread_group_id(tg), thread_group_get_flags(tg), 0);
+@@ -366,6 +392,9 @@ thread_group_mark_ui_critical(struct thread_group *tg)
+ 		    tg->tg_id, tg->tg_flags, old_flags);
+ 	}
+ 	thread_group_flags_update_unlock();
++#if CONFIG_SCHED_EDGE && HAS_MCORE
++	sched_edge_mcore_apply_tg_defaults(tg, false, true);
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE */
+ }
+ 
+ void
+@@ -374,6 +403,9 @@ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ 	thread_group_flags_update_lock();
+ 	thread_group_set_flags_locked(tg, flags);
+ 	thread_group_flags_update_unlock();
++#if CONFIG_SCHED_EDGE && HAS_MCORE
++	sched_edge_mcore_apply_tg_defaults(tg, false, true);
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE */
+ }
+ 
+ /*
+@@ -981,6 +1013,9 @@ native_task_isolate_thread_group(task_t task, const char *name)
+ 		return;
+ 	}
+ 	thread_group_set_name(tg, name);
++#if CONFIG_SCHED_EDGE && HAS_MCORE
++	sched_edge_mcore_apply_tg_defaults(tg, true, false);
++#endif /* CONFIG_SCHED_EDGE && HAS_MCORE */
+ 
+ 	bool installed = false;
+ 	task_lock(task);
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+index da4e1c2..83d6f13 100644
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -172,6 +172,8 @@ void            native_task_isolate_thread_group(task_t task, const char *name);
+ 
+ #if XNU_KERNEL_PRIVATE
+ void            thread_group_vm_add(void);
++void            sched_edge_mcore_apply_tg_defaults(struct thread_group *tg, bool is_isolated_conn, bool migrate);
++void            thread_group_mcore_apply_all_defaults(void);
+ #endif
+ 
+ __END_DECLS
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 69f6787..1987577 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -310,14 +310,16 @@
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* SM8550 (sheng) and SM8350 (zeta) have eight cores */
+ /*
+- * Two clusters: the device tree's cpus carry cluster-type 'E' or 'P' from the host's cpu capacities (make-droidvm-adt.py; all
+- * 'P' when the host gives every vCPU the same). The AMP scheduler (sched_amp, not Edge: Edge places threads by CLPC's thread group
+- * recommendations, and without CLPC every thread prefers the boot cluster) puts user threads above utility priority on P cores and
+- * background, utility and kernel threads on E cores, spilling to E cores when the P cores are loaded.
++ * Tri-cluster native HAS_MCORE + sched_edge (SM8635 cliffs / muyu):
++ *   - 'E' (Efficiency,  3x Cortex-A520, cluster 0) -> PSET_AMP_E
++ *   - 'M' (Performance, 4x Cortex-A720, cluster 1) -> PSET_AMP_M
++ *   - 'P' (Super,       1x Cortex-X4,   cluster 2) -> PSET_AMP_P
++ * Default CLPC-free per-TG QoS recommendations and P->M->E edge weights are
++ * installed by sched_edge_mcore_policy.h / sched_clutch.c.
+  */
+-#define MAX_CPU_CLUSTERS               2
++#define MAX_CPU_CLUSTERS               3
++#define HAS_MCORE                      1
+ #define __ARM_AMP__                    1
+-#define CONFIG_SCHED_EDGE_OPT_OUT      1
+ 
+ #define NO_XNU_PLATFORM_ERROR_HANDLER  1
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */

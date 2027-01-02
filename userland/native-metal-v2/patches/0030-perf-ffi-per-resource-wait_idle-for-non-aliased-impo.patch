@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:34:11 +0800
+Subject: [PATCH 30/38] perf(ffi): per-resource wait_idle for non-aliased
+ imported resources
+
+Replaces the unsafe cross-ring FIFO event wait elision and isComplete
+lock-contention polling with ONLY the safe per-resource wait_idle fast
+path for non-aliased idle imported swapchain IOSurfaces (active_leases == 0
+and retired last_use_fences). Aliased imports fall back conservatively to
+last_submitted_fence.
+---
+ rust/backend-xnu-adreno/src/lib.rs  |  39 ++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs | 114 +++++++++++++++++++++++++---
+ 2 files changed, 144 insertions(+), 9 deletions(-)
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index e368bd0..64eda6c 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -5156,6 +5156,45 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             .is_some_and(|b| b.token == token && b.is_imported)
+     }
+ 
++    /// Returns true if any other live imported BO overlaps `token_id`'s host VA range (or if
++    /// import metadata is incomplete), requiring conservative device-wide fence synchronization.
++    pub fn imported_has_overlapping_alias(&self, token_id: u64) -> bool {
++        let Some(me) = self.bos.get(&token_id) else {
++            return true;
++        };
++        if !me.is_imported {
++            return false;
++        }
++        let Some(my_ptr) = me.cpu_ptr else {
++            return true;
++        };
++        if me.size_bytes == 0 {
++            return true;
++        }
++        let my_start = my_ptr as usize as u64;
++        let my_end = my_start.saturating_add(me.size_bytes);
++        for &other_id in &self.imported_ids {
++            if other_id == token_id {
++                continue;
++            }
++            let Some(other) = self.bos.get(&other_id) else {
++                continue;
++            };
++            let Some(o_ptr) = other.cpu_ptr else {
++                return true;
++            };
++            if other.size_bytes == 0 {
++                return true;
++            }
++            let o_start = o_ptr as usize as u64;
++            let o_end = o_start.saturating_add(other.size_bytes);
++            if my_start < o_end && o_start < my_end {
++                return true;
++            }
++        }
++        false
++    }
++
+     pub fn pending_ib_count(&self) -> usize {
+         self.pending_ibs.len()
+             + self
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 0955784..8e80b6d 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2132,9 +2132,9 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64)
+     })
+ }
+ 
+-/// Capture the last use of a whole owned allocation under the same lock
+-/// order as submit. Views are covered by the ancestor leases. An aliasable
+-/// heap, external memory or untracked owner needs the conservative prefix.
++/// Capture the last use of a whole owned or non-aliased imported allocation under the same lock
++/// order as submit. Views are covered by the ancestor leases. An aliasable heap, aliased import,
++/// or untracked owner needs the conservative prefix.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_resource_wait_idle(
+     dev: *mut NmV2Device, id: u64, generation: u32, kind: u16, flags: u16, timeout_ns: u64,
+@@ -2151,19 +2151,27 @@ pub extern "C" fn nm_v2_resource_wait_idle(
+             let root = g.registry.get_live(tok).ok()
+                 .and_then(|r| g.registry.get_live(r.root_token).ok());
+             match root {
+-                Some(r) if !r.root_is_heap && !g.backend.is_imported_id(r.descriptor.token.id) => {
+-                    let mut newest = 0;
+-                    let mut domains = 0;
++                Some(r)
++                    if !r.root_is_heap
++                        && (!g.backend.is_imported_id(r.descriptor.token.id)
++                            || !g.backend.imported_has_overlapping_alias(r.descriptor.token.id)) =>
++                {
++                    let mut newest = 0u64;
++                    let mut domains = 0u32;
+                     r.last_use_fences.for_each_fence(|f| {
+                         newest = newest.max(f.value);
+                         domains += 1;
+                     });
+                     if domains > 1 {
+                         g.last_submitted_fence
+-                    } else if r.active_leases != 0 && newest == 0 {
+-                        g.lifecycle
++                    } else if r.active_leases != 0 {
++                        let inflight = g
++                            .lifecycle
+                             .newest_inflight_fence_for(r.descriptor.token.id)
+-                            .unwrap_or(g.last_submitted_fence)
++                            .unwrap_or(g.last_submitted_fence);
++                        newest.max(inflight)
++                    } else if newest <= g.last_completed_fence {
++                        0
+                     } else {
+                         newest
+                     }
+@@ -21072,6 +21080,94 @@ mod tests {
+         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
+         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+     }
++
++    #[test]
++    fn test_non_aliased_imported_resource_wait_idle() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        #[repr(align(4096))]
++        struct AlignedPage([u8; 4096]);
++        let mut page_a = Box::new(AlignedPage([0u8; 4096]));
++        let mut page_b = Box::new(AlignedPage([0u8; 4096]));
++        let mut imp_a = NmV2ResourceInfo::default();
++        let mut imp_b = NmV2ResourceInfo::default();
++        let mut owned = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096,
++                page_a.0.as_mut_ptr() as u64, &mut imp_a,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096,
++                page_b.0.as_mut_ptr() as u64, &mut imp_b,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096,
++                0, &mut owned,
++            ),
++            NM_V2_OK
++        );
++
++        let mut b0: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b0), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_blit_copy_buffer(
++                b0,
++                owned.token_id, owned.token_generation, owned.token_kind, owned.token_flags, 0,
++                imp_b.token_id, imp_b.token_generation, imp_b.token_kind, imp_b.token_flags, 0,
++                256,
++            ),
++            NM_V2_OK
++        );
++        let mut f0 = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b0, &mut f0), NM_V2_OK);
++        assert_eq!(f0, 1);
++        nm_v2_batch_destroy(b0);
++
++        // Idle non-aliased imported root must NOT stall on unrelated in-flight fence 1.
++        assert_eq!(
++            nm_v2_resource_wait_idle(
++                dev, imp_a.token_id, imp_a.token_generation, imp_a.token_kind, imp_a.token_flags,
++                1_000_000_000,
++            ),
++            NM_V2_OK
++        );
++        let (mut sub_f, mut comp_f) = (0u64, 0u64);
++        assert_eq!(nm_v2_device_fence_state(dev, &mut sub_f, &mut comp_f), NM_V2_OK);
++        assert_eq!((sub_f, comp_f), (1, 0));
++
++        // Overlapping imported alias of page_a MUST fall back conservatively to waiting fence 1.
++        let mut imp_a_alias = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096,
++                page_a.0.as_mut_ptr() as u64, &mut imp_a_alias,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_wait_idle(
++                dev, imp_a.token_id, imp_a.token_generation, imp_a.token_kind, imp_a.token_flags,
++                1_000_000_000,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(nm_v2_device_fence_state(dev, &mut sub_f, &mut comp_f), NM_V2_OK);
++        assert_eq!(comp_f, 1);
++
++        assert_eq!(nm_v2_resource_destroy(dev, imp_a_alias.token_id, imp_a_alias.token_generation, imp_a_alias.token_kind, imp_a_alias.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, imp_a.token_id, imp_a.token_generation, imp_a.token_kind, imp_a.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, imp_b.token_id, imp_b.token_generation, imp_b.token_kind, imp_b.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, owned.token_id, owned.token_generation, owned.token_kind, owned.token_flags), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
+ }
+ 
+ 

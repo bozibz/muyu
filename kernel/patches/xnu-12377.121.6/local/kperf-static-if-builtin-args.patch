@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:47:40 +0800
+Subject: [PATCH] kern/static_if: read board PE_builtin_boot_args before
+ command-line boot-args
+
+Ported from UniXNU/UniXNU@4a9aab78c1f42c1819ad8e994da7743e4ad1e14a
+(profiles/os/macos-27.3-26C5035r/patches/xnu-12377/kperf-static-if-builtin-args.patch,
+BSD-2-Clause-Patent).
+
+static_if_init() parses static-key boot-args (validation_disables, lcks, wdt,
+serverperfmode) before PE_parse_boot_argn() is active. Fall back to a weak
+PE_builtin_boot_args[] string while letting explicit command-line boot-args
+win.
+
+diff --git a/osfmk/kern/static_if_common.c b/osfmk/kern/static_if_common.c
+index 5e60de8..980ee45 100644
+--- a/osfmk/kern/static_if_common.c
++++ b/osfmk/kern/static_if_common.c
+@@ -177,8 +177,9 @@ get_val(const char *s, uint64_t *val)
+ 	}
+ }
+ 
+-MARK_AS_FIXUP_TEXT uint64_t
+-static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
++__attribute__((always_inline))
++static inline uint64_t
++static_if_boot_arg_lookup(const char *args, const char *key, uint64_t defval)
+ {
+ 	uint64_t ret = defval;
+ 
+@@ -200,6 +201,26 @@ static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
+ 	return ret;
+ }
+ 
++#ifndef STATIC_IF_TEST
++/* The arguments a board builds into its kernel: its own object defines them, a kernel without one gets this empty string. */
++extern char PE_builtin_boot_args[];
++__attribute__((weak)) char PE_builtin_boot_args[] = "";
++#endif /* STATIC_IF_TEST */
++
++/*
++ * The static keys are set from the command line before PE_parse_boot_argn() can be used. The board's built-in
++ * arguments apply here as they do there (pexpert/gen/bootargs.c): an argument on the command line wins, one absent
++ * from it is looked up in the built-in ones.
++ */
++MARK_AS_FIXUP_TEXT uint64_t
++static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
++{
++#ifndef STATIC_IF_TEST
++	defval = static_if_boot_arg_lookup(PE_builtin_boot_args, key, defval);
++#endif /* STATIC_IF_TEST */
++	return static_if_boot_arg_lookup(args, key, defval);
++}
++
+ 
+ #pragma mark patching
+ #ifndef STATIC_IF_TEST

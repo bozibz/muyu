@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:39:37 +0800
+Subject: [PATCH] arm64: export serialized PMIC SDAM read/write helpers
+
+Provide piano_sdam_read8 and piano_sdam_write8 sharing piano_spmi_lock and cached APID mappings with piano_set_restart_reason and piano_rtc_set_calendar so native kexts can access SDAM2 without racing the SPMI arbiter.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index f87eb1e..3cd6fca 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1109,8 +1109,12 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
+ 
+-/* Commands on the SPMI channels this file uses (the restart reason, the RTC and its offset cell): one at a time. */
++/* Commands on the SPMI channels this file uses (the restart reason, the RTC, its offset cell and the boot mailbox): one at a time. */
+ static SIMPLE_LOCK_DECLARE(piano_spmi_lock, 0);
++static uint16_t piano_sdam_cached_ppid;
++static uint32_t piano_sdam_cached_apid;
++static volatile uint32_t *piano_sdam_cached_obsv;
++static volatile uint32_t *piano_sdam_cached_chnl;
+ 
+ static bool
+ piano_spmi_wait(volatile uint32_t *status)
+@@ -1125,8 +1129,23 @@ piano_spmi_wait(volatile uint32_t *status)
+ }
+ 
+ static int
+-piano_set_restart_reason(uint8_t reason, const char *who)
++piano_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t **chnl_out, uint32_t *apid_out)
+ {
++	if (ppid == 0) {
++		return -3;
++	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	if (piano_sdam_cached_ppid == ppid && piano_sdam_cached_obsv != NULL && piano_sdam_cached_chnl != NULL) {
++		*obsv_out = piano_sdam_cached_obsv;
++		*chnl_out = piano_sdam_cached_chnl;
++		if (apid_out != NULL) {
++			*apid_out = piano_sdam_cached_apid;
++		}
++		simple_unlock(&piano_spmi_lock);
++		return 0;
++	}
++	simple_unlock(&piano_spmi_lock);
++
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+ 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+ 	if (core == NULL || cnfg == NULL) {
+@@ -1139,7 +1158,7 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	uint32_t apid = count;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map != 0 && ((map >> 8) & 0xfff) == SDAM_PPID && (cnfg[i] & 7) == 0) {
++		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (cnfg[i] & 7) == 0) {
+ 			apid = i;
+ 			break;
+ 		}
+@@ -1153,6 +1172,88 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	if (obsv_page == 0 || chnl == NULL) {
+ 		return -4;
+ 	}
++
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	if (piano_sdam_cached_ppid != ppid) {
++		piano_sdam_cached_ppid = ppid;
++		piano_sdam_cached_apid = apid;
++		piano_sdam_cached_obsv = obsv;
++		piano_sdam_cached_chnl = chnl;
++	}
++	*obsv_out = piano_sdam_cached_obsv;
++	*chnl_out = piano_sdam_cached_chnl;
++	if (apid_out != NULL) {
++		*apid_out = piano_sdam_cached_apid;
++	}
++	simple_unlock(&piano_spmi_lock);
++	return 0;
++}
++
++int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
++int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
++
++__attribute__((used)) int
++piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val)
++{
++	if (val == NULL) {
++		return -1;
++	}
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	int err = piano_sdam_map(ppid, &obsv, &chnl, NULL);
++	if (err != 0) {
++		return err;
++	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++	bool ok = piano_spmi_wait(&obsv[2]);
++	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
++	simple_unlock(&piano_spmi_lock);
++	if (!ok) {
++		return -5;
++	}
++	*val = v;
++	return 0;
++}
++
++__attribute__((used)) int
++piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
++{
++	if (reg < 0x40u) {
++		return -1;
++	}
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	int err = piano_sdam_map(ppid, &obsv, &chnl, NULL);
++	if (err != 0) {
++		return err;
++	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	chnl[4] = (uint32_t)val;
++	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
++	bool ok = piano_spmi_wait(&chnl[2]);
++	uint8_t rb = (uint8_t)~val;
++	if (ok) {
++		obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++		ok = piano_spmi_wait(&obsv[2]);
++		if (ok) {
++			rb = (uint8_t)obsv[6];
++		}
++	}
++	simple_unlock(&piano_spmi_lock);
++	if (!ok) {
++		return -6;
++	}
++	return rb == val ? 0 : -7;
++}
++
++static int
++piano_set_restart_reason(uint8_t reason, const char *who)
++{
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	uint32_t apid = 0;
++	int err = piano_sdam_map(SDAM_PPID, &obsv, &chnl, &apid);
++	if (err != 0) {
++		return err;
++	}
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!piano_spmi_wait(&obsv[2])) {

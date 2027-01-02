@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Mon, 21 Dec 2026 12:15:48 +0800
+Subject: [PATCH] vm: add default-OFF KC segment release (kc-segment-release=1)
+
+Rebased from UniXNU memwired-kc-segment-release.patch + payload-radix-root-at-startup.patch.
+Default changed to 0 (opt-in via kc-segment-release=1) until CP3 A/B
+validates reclaiming __LINKEDIT/__BOOTDATA/__KLD/__KLDDATA (~40 MiB wired).
+---
+ osfmk/arm64/arm_vm_init.c      | 42 ++++++++++++++++++++++++++++++++++
+ osfmk/arm64/machine_routines.c | 10 ++++++--
+ osfmk/vm/vm_resident.c         | 20 ++++++++++++++++
+ 3 files changed, 70 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index db33709..53f709f 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1574,9 +1574,51 @@ arm_vm_auxkc_init(void)
+ 	return true;
+ }
+ 
++/*
++ * kc-segment-release (default 0; set kc-segment-release=1 to enable): allow
++ * ml_static_protect()/ml_static_mfree() to reclaim the kernel collection's
++ * __LINKEDIT, __BOOTDATA, __KLD, and __KLDDATA segments by their static address
++ * on non-monitor, non-SPTM, non-ARM_LARGE_MEMORY kernels (~40 MiB wired RAM).
++ * arm_vm_prot_init() already maps all four segments with granule 0.
++ */
++SECURITY_READ_ONLY_LATE(static uint32_t) kc_segment_release = 0;
++
++bool arm_vm_static_segment_releasable(vm_offset_t vaddr, vm_size_t size);
++
++bool
++arm_vm_static_segment_releasable(vm_offset_t vaddr, vm_size_t size)
++{
++#if !XNU_MONITOR && !defined(CONFIG_SPTM) && !defined(ARM_LARGE_MEMORY)
++	const struct {
++		vm_offset_t base;
++		vm_size_t   size;
++	} segments[] = {
++		{ segLINKB, segSizeLINK },
++		{ segBOOTDATAB, segSizeBOOTDATA },
++		{ segKLDB, segSizeKLD },
++		{ segKLDDATAB, segSizeKLDDATA },
++	};
++
++	if (kc_segment_release != 1 || size == 0) {
++		return false;
++	}
++	for (unsigned int i = 0; i < sizeof(segments) / sizeof(segments[0]); i++) {
++		if (segments[i].size != 0 && vaddr >= segments[i].base &&
++		    vaddr - segments[i].base < segments[i].size &&
++		    size <= segments[i].size - (vaddr - segments[i].base)) {
++			return true;
++		}
++	}
++#else
++#pragma unused(vaddr, size)
++#endif
++	return false;
++}
++
+ void
+ arm_vm_prot_init(__unused boot_args * args)
+ {
++	(void)PE_parse_boot_argn("kc-segment-release", &kc_segment_release, sizeof(kc_segment_release));
+ 	segLOWESTTEXT = UINT64_MAX;
+ 	if (segSizePRELINKTEXT && (segPRELINKTEXTB < segLOWESTTEXT)) {
+ 		segLOWESTTEXT = segPRELINKTEXTB;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 671a8cd..6636deb 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -140,6 +140,7 @@ extern vm_offset_t   vm_kernelcache_top;
+ 
+ /* Location of the physmap / physical aperture */
+ extern uint64_t physmap_base;
++extern bool arm_vm_static_segment_releasable(vm_offset_t vaddr, vm_size_t size);
+ 
+ #if defined(CONFIG_SPTM)
+ extern const arm_physrange_t *arm_vm_kernelcache_ranges;
+@@ -3488,7 +3489,7 @@ ml_static_protect(
+ 	ppnum_t       ppn;
+ 	kern_return_t result = KERN_SUCCESS;
+ 
+-	if (vaddr < physmap_base) {
++	if (vaddr < physmap_base && !arm_vm_static_segment_releasable(vaddr, size)) {
+ 		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
+ 		return KERN_FAILURE;
+ 	}
+@@ -3805,7 +3806,8 @@ ml_static_mfree(
+ 
+ 
+ 	/* It is acceptable (if bad) to fail to free. */
+-	if (vaddr < physmap_base) {
++	const bool kc_static_release = (vaddr < physmap_base) && arm_vm_static_segment_releasable(vaddr, size);
++	if (vaddr < physmap_base && !kc_static_release) {
+ 		return;
+ 	}
+ 
+@@ -3863,6 +3865,10 @@ ml_static_mfree(
+ 	vm_page_wire_count_initial -= freed_pages;
+ 	vm_page_kernelcache_count -= freed_kernelcache_pages;
+ 	vm_page_unlock_queues();
++	if (kc_static_release && freed_pages > 0) {
++		printf("[kc-segment-release] freed %u pages (%llu KiB) at %p\n",
++		    freed_pages, ((uint64_t)freed_pages << PAGE_SHIFT) >> 10, (void *)vaddr);
++	}
+ #if DEBUG
+ 	kprintf("%s: Released %u pages at VA %p, size: %llu, last ppn: %#x, +%u bad\n",
+ 	    __func__, freed_pages, (void *)vaddr, (uint64_t)size, ppn, bad_page_cnt);
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 36bb68e..ed9b039 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -3010,6 +3010,24 @@ vm_pages_radix_init_root(uint32_t *levelp)
+ 	return root;
+ }
+ 
++static vm_page_radix_node_t vm_pages_radix_load_root(uint32_t *level);
++
++/*
++ * vm_pages_radix_root is read-only after lockdown. Create it during startup whenever
++ * pages before the page array exist so post-lockdown ml_static_mfree() (e.g. under
++ * kc-segment-release=1) can insert them without faulting on a read-only write.
++ */
++__startup_func
++static void
++vm_pages_radix_startup(void)
++{
++	uint32_t level;
++
++	if (vm_pages_first_pnum > pmap_first_pnum && vm_pages_radix_load_root(&level) == NULL) {
++		(void)vm_pages_radix_init_root(&level);
++	}
++}
++
+ static vm_page_radix_node_t
+ vm_pages_radix_node_alloc(vm_page_radix_ptr_t *slot)
+ {
+@@ -3103,6 +3121,8 @@ SYSCTL_TEST_REGISTER(vm_page_radix_verify, vm_page_radix_verify_test);
+ 
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++STARTUP(ZALLOC, STARTUP_RANK_LAST, vm_pages_radix_startup);
++
+ __attribute__((noinline))
+ static void
+ vm_pages_radix_insert(ppnum_t pnum, vm_page_t page)

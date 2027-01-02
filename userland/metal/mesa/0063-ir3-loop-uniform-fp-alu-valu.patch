@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Mon, 28 Dec 2026 19:00:00 +0800
+Subject: [PATCH] ir3: move safe loop-body uniform FP ALU off 1-wide SALU onto VALU
+
+On Adreno A7XX (has_scalar_alu), the 1-wide SALU is shared across all
+resident waves per SP (~1 op/cycle/SP, half the per-thread throughput
+in THREAD64 waves) and every SALU->VALU transition adds a (ss) stall.
+When 0061 keeps multi-use constant fmul + fadd fans unfused inside a
+hot loop (e.g. WebGPU WGSL Compute `fi = (f32(i) - 63.5) * 1e-6;
+scale = c + vec4(fi)`), 0030's fmad-only check does not see them and
+leaves 5 extra FP ops per iteration on SALU (4 -> 9 SALU ops/iter),
+saturating SALU and regressing throughput by ~39% at WG=64.
+
+After 0030 runs, promote safe non-preamble loop-body uniform FP ALU
+(fadd/fmul/fmulz/fsub/fmad/ffma/flrp/fmin/fmax/fsat/fneg/fabs) onto
+the 64/128-wide VALU only when every transitive uniform use stays
+within loop-body FP/vector ALU and terminates at already-divergent
+instructions (never touching uniform branches, uniform phis, integer
+loop control, u2f32 conversions, or memory/addressing ops), capped at
+48 promoted scalar components per loop to preserve max_waves.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+ src/freedreno/ir3/ir3_context.c | 207 +++++++++++++++++++++++++++++++-
+ 1 file changed, 205 insertions(+), 2 deletions(-)
+
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -282,9 +282,242 @@
+          }
+       }
+       changed |= propagate_cf_control_divergence(&impl->body);
++   }
++}
++
++static nir_loop *
++innermost_enclosing_loop(nir_block *block)
++{
++   for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
++      if (node->type == nir_cf_node_loop)
++         return nir_cf_node_as_loop(node);
+    }
++   return NULL;
+ }
+ 
++static bool
++alu_is_loop_valu_fp_op(nir_op op)
++{
++   switch (op) {
++   case nir_op_fadd:
++   case nir_op_fmul:
++   case nir_op_fmulz:
++   case nir_op_fsub:
++   case nir_op_fmad:
++   case nir_op_ffma:
++   case nir_op_flrp:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_fsat:
++   case nir_op_fneg:
++   case nir_op_fabs:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++alu_is_vec_or_mov(nir_op op)
++{
++   switch (op) {
++   case nir_op_mov:
++   case nir_op_vec2:
++   case nir_op_vec3:
++   case nir_op_vec4:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Returns true iff every transitive uniform use of `root` stays inside pure
++ * loop-body FP arithmetic / vector packing and terminates at already-divergent
++ * VALU instructions (never touching a uniform `if`, `phi`, memory/address op,
++ * integer conversion, or non-divergent intrinsic/tex).
++ */
++static bool
++def_feeds_only_safe_loop_valu(nir_def *root)
++{
++   nir_def *stack[64];
++   nir_def *visited[64];
++   unsigned sp = 0, nv = 0;
++   bool reaches_divergent = false;
++
++   stack[sp++] = root;
++   visited[nv++] = root;
++
++   while (sp > 0) {
++      nir_def *cur = stack[--sp];
++      nir_foreach_use_including_if (use_src, cur) {
++         if (nir_src_is_if(use_src))
++            return false;
++         nir_instr *user = nir_src_use_instr(use_src);
++         if (user->type == nir_instr_type_alu) {
++            nir_alu_instr *ualu = nir_instr_as_alu(user);
++            if (ualu->def.divergent) {
++               reaches_divergent = true;
++               continue;
++            }
++            if (!block_in_loop(user->block) || block_in_preamble(user->block))
++               return false;
++            if (!alu_is_loop_valu_fp_op(ualu->op) &&
++                !alu_is_vec_or_mov(ualu->op))
++               return false;
++            bool seen = false;
++            for (unsigned i = 0; i < nv; i++) {
++               if (visited[i] == &ualu->def) {
++                  seen = true;
++                  break;
++               }
++            }
++            if (!seen) {
++               if (nv >= 64 || sp >= 64)
++                  return false;
++               visited[nv++] = &ualu->def;
++               stack[sp++] = &ualu->def;
++            }
++         } else if (user->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
++            if (nir_intrinsic_infos[intr->intrinsic].has_dest &&
++                intr->def.divergent) {
++               reaches_divergent = true;
++               continue;
++            }
++            return false;
++         } else if (user->type == nir_instr_type_tex) {
++            nir_tex_instr *tex = nir_instr_as_tex(user);
++            if (tex->def.divergent) {
++               reaches_divergent = true;
++               continue;
++            }
++            return false;
++         } else {
++            return false;
++         }
++      }
++   }
++
++   return reaches_divergent;
++}
++
++/* On A7XX+ (has_scalar_alu), the 1-wide SALU is shared across all resident
++ * waves per SP (~1 op/cycle/SP, half the per-thread throughput in THREAD64
++ * waves) and every SALU->VALU handoff inserts a (ss) sync stall. Wave-uniform
++ * FP ALU inside hot loops (e.g. `fi = (f32(i) - 63.5) * 1e-6; scale = c + fi`
++ * kept unfused by 0061) bottlenecks on the 1-wide SALU when left uniform.
++ * Promote safe loop-body uniform FP arithmetic that solely feeds divergent
++ * VALU math onto the 64/128-wide VALU while keeping integer loop control,
++ * u2f32 conversions, uniform branches, and uniform addressing on SALU.
++ */
++static void
++ir3_mark_loop_uniform_fp_alu_divergent(nir_shader *s)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(s);
++   nir_loop *loops[32];
++   unsigned promoted[32];
++   unsigned nloops = 0;
++   bool changed = false;
++
++   nir_foreach_block (block, impl) {
++      if (block_in_preamble(block))
++         continue;
++      nir_loop *loop = innermost_enclosing_loop(block);
++      if (!loop)
++         continue;
++
++      unsigned lidx = nloops;
++      for (unsigned i = 0; i < nloops; i++) {
++         if (loops[i] == loop) {
++            lidx = i;
++            break;
++         }
++      }
++      if (lidx == nloops) {
++         if (nloops >= 32)
++            continue;
++         loops[nloops] = loop;
++         promoted[nloops] = 0;
++         nloops++;
++      }
++
++      nir_foreach_instr (instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         if (alu->def.divergent || !alu_is_loop_valu_fp_op(alu->op))
++            continue;
++         if (promoted[lidx] + alu->def.num_components > 48)
++            continue;
++         if (!def_feeds_only_safe_loop_valu(&alu->def))
++            continue;
++         alu->def.divergent = true;
++         promoted[lidx] += alu->def.num_components;
++         changed = true;
++      }
++   }
++
++   while (changed) {
++      changed = false;
++      nir_foreach_block (block, impl) {
++         if (block_in_preamble(block))
++            continue;
++         nir_foreach_instr (instr, block) {
++            if (instr->type == nir_instr_type_phi) {
++               nir_phi_instr *phi = nir_instr_as_phi(instr);
++               if (phi->def.divergent)
++                  continue;
++               nir_foreach_phi_src (src, phi) {
++                  if (src->src.ssa->divergent) {
++                     phi->def.divergent = true;
++                     changed = true;
++                     break;
++                  }
++               }
++            } else if (instr->type == nir_instr_type_alu) {
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               if (alu->def.divergent)
++                  continue;
++               const nir_op_info *info = &nir_op_infos[alu->op];
++               for (unsigned i = 0; i < info->num_inputs; i++) {
++                  if (alu->src[i].src.ssa->divergent) {
++                     alu->def.divergent = true;
++                     changed = true;
++                     break;
++                  }
++               }
++            } else if (instr->type == nir_instr_type_tex) {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               if (tex->def.divergent)
++                  continue;
++               for (unsigned i = 0; i < tex->num_srcs; i++) {
++                  if (tex->src[i].src.ssa->divergent) {
++                     tex->def.divergent = true;
++                     changed = true;
++                     break;
++                  }
++               }
++            } else if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               if (!nir_intrinsic_infos[intr->intrinsic].has_dest ||
++                   intr->def.divergent ||
++                   intrinsic_is_uniform_producing(intr->intrinsic))
++                  continue;
++               for (unsigned i = 0;
++                    i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
++                  if (intr->src[i].ssa->divergent) {
++                     intr->def.divergent = true;
++                     changed = true;
++                     break;
++                  }
++               }
++            }
++         }
++      }
++      changed |= propagate_cf_control_divergence(&impl->body);
++   }
++}
++
+ struct ir3_context *
+ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+                  struct ir3_shader_variant *so)
+@@ -425,8 +658,10 @@
+     * correctly marked.
+     */
+    nir_divergence_analysis(ctx->s);
+-   if (ctx->compiler->info->props.has_scalar_alu)
++   if (ctx->compiler->info->props.has_scalar_alu) {
+       ir3_mark_loop_fmad_divergent(ctx->s);
++      ir3_mark_loop_uniform_fp_alu_divergent(ctx->s);
++   }
+ 
+    /* Super crude heuristic to limit # of tex prefetch in small
+     * shaders.  This completely ignores loops.. but that's really

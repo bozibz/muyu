@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: classify system wakes and coalesce standby checks
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3419,11 +3419,8 @@
+ 		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
+ 
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+-		/*
+-		 * piano (k27 0062): a suspend-to-idle wake. Every wake source it has is the user's (power key, cover, keyboard, USB-C,
+-		 * volume-down) or a test's (piano-sleep-max, an interrupt): a full wake, as the dark wake promotion boot-arg does;
+-		 * the reason in the wake reason key and claimed as the wake event. An aborted suspend (a CPU did not park) wakes so too.
+-		 */
++		/* General-interest clients may only see HasPoweredOn after full wake.
++		 * Use the effective clamshell state already reported by board policy. */
+ 		bool piano_wake = piano_sleep_enabled();
+ 		if (piano_wake) {
+ 			const char *piano_reason = piano_s2idle_reason_name(piano_s2idle_last_reason());
+@@ -3432,9 +3429,17 @@
+ 			setProperty(kIOPMRootDomainWakeReasonKey, piano_name);
+ 			setProperty("piano-wake-reason", piano_reason);
+ 			claimSystemWakeEvent(this, kIOPMWakeEventSource, piano_name, NULL);
+-			wranglerTickled = true;
+-			fullWakeReason = kFullWakeReasonLocalUser;
+-			requestUserActive(this, piano_name);
++			const bool human = (!clamshellClosed && !strcmp(piano_reason, "power-key")) ||
++			    !strcmp(piano_reason, "lid");
++			uint32_t timerTest = 0;
++			const bool test = !strcmp(piano_reason, "timer") &&
++			    PE_parse_boot_argn("piano-sleep-test-light", &timerTest, sizeof(timerTest)) && timerTest == 1;
++			setProperty("muyu-wake-promoted", human);
++			if (test || human) {
++				wranglerTickled = true;
++				fullWakeReason = kFullWakeReasonLocalUser;
++				requestUserActive(this, piano_name);
++			}
+ 			piano_sleep_system_up(&piano_request_sleep);
+ 		} else
+ #endif
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -183,15 +183,37 @@
+ /* What each source read before the suspend. */
+ struct piano_pm_wake {
+ 	uint32_t src;                   /* the sources armed */
+-	bool     pon_known, power_down, volume_down, usb_attached;
++	bool     pon_known, power_down, volume_down;
++	uint8_t  usb_role;
+ 	bool     closed;                /* the cover, at the last reading (Hall pin polarity 待对照 muyu 实时 FDT/厂商模块核实) */
+ 	uint32_t open_samples;
+ };
++
++/* TYPE_C_MISC_STATUS. Ignore an empty receptacle toggling its role.
++ * Only consume this register when the board has opted into USB wake. */
++enum { PIANO_PORT_IDLE, PIANO_PORT_SINK, PIANO_PORT_SOURCE };
++static inline uint8_t
++piano_port_role(uint8_t misc)
++{
++	if (!(misc & 0x01u)) return PIANO_PORT_IDLE;
++	if (misc & 0x40u) return PIANO_PORT_SOURCE;
++	return (misc & 0x20u) ? PIANO_PORT_SINK : PIANO_PORT_IDLE;
++}
++
++/* Lengthen the interval only after a routed key IRQ, and revert on a
++ * recovered key. Never exceed the watchdog maintenance interval. */
++static inline uint32_t
++piano_maintenance_s(bool armed, uint32_t irqs, uint32_t rescued, uint32_t override_s)
++{
++	if (!armed) return 10u;
++	if (override_s >= 1u && override_s <= 10u) return override_s;
++	return irqs && !rescued ? 10u : 2u;
++}
+ 
+ /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (hall line low = closed;
+  * exact SM8635 Hall pin polarity 待对照 muyu 实时 FDT/厂商模块核实) wakes by opening, also when it closed after suspend began;
+  * the keyboard's status line only with the cover open and its owner latching rising edges (raw status), after clearing the
+- * previous epoch's latch; USB on any attach change. */
++ * previous epoch's latch; USB on incoming power or loss of a powered partner. */
+ static inline void
+ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+     bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+@@ -201,7 +223,7 @@
+ 	b->pon_known = pon_ok;
+ 	b->power_down = pon_ok && (pon & PIANO_PON_KPDPWR) != 0;
+ 	b->volume_down = pon_ok && (pon & PIANO_PON_RESIN) != 0;
+-	b->usb_attached = usb_ok && (typec_misc & 1) != 0;
++	b->usb_role = usb_ok ? piano_port_role(typec_misc) : PIANO_PORT_IDLE;
+ 	if (!pon_present) {
+ 		b->src &= ~(uint32_t)(PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN);
+ 	}
+@@ -262,8 +284,12 @@
+ 	if ((b->src & PIANO_SRC_KEYBOARD) && (kbd_status & 1)) {
+ 		return PIANO_PM_WAKE_KEYBOARD;
+ 	}
+-	if ((b->src & PIANO_SRC_USB) && usb_ok && ((typec_misc & 1) != 0) != b->usb_attached) {
+-		return PIANO_PM_WAKE_USB;
++	if ((b->src & PIANO_SRC_USB) && usb_ok) {
++		const uint8_t prev = b->usb_role;
++		b->usb_role = piano_port_role(typec_misc);
++		if (prev != b->usb_role && (prev == PIANO_PORT_SOURCE || b->usb_role == PIANO_PORT_SINK)) {
++			return PIANO_PM_WAKE_USB;
++		}
+ 	}
+ 	return 0;
+ }
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2522,6 +2522,7 @@
+ static uint32_t piano_pon_diag_intr_hit, piano_pon_diag_lat_wake;
+ 
+ static uint32_t piano_pon_rescues;
++static uint32_t piano_recheck_s;
+ 
+ /* Never reuse an earlier suspend's PON sample after a failed observer read. */
+ static void
+@@ -2614,6 +2615,9 @@
+ 
+ static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
+ static int piano_sleep_last_reason;
++/* PMRD may return without reaching CPU suspend. Preserve the diagnostic
++ * history, but never promote that transition using a previous wake. */
++static int piano_transition_reason;
+ static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_polls, piano_sleep_last_spurious,
+     piano_sleep_last_ipis, piano_sleep_last_ipcc;
+ static uint64_t piano_sleep_reasons[10];
+@@ -2676,7 +2680,7 @@
+ int
+ piano_s2idle_last_reason(void)
+ {
+-	return piano_sleep_last_reason;
++	return piano_transition_reason;
+ }
+ 
+ /* ---- the wake sources: SPMI observer reads (as k27 0057/0060) and TLMM levels; read only ---- */
+@@ -2981,7 +2985,7 @@
+ piano_rtc_alarm_next(uint32_t now_s)
+ {
+ 	const uint32_t target_s = piano_s2idle_rtc_target(now_s, piano_rtc_final_s,
+-	    piano_wdt_on, piano_pdc_pon_armed ? 2u : PIANO_S2IDLE_RTC_FEED_S);
++	    piano_wdt_on, piano_maintenance_s(piano_pdc_pon_armed, piano_pdc_pon_irqs, piano_pon_rescues, piano_recheck_s));
+ 	if (target_s == 0u) {
+ 		return false;
+ 	}
+@@ -3837,7 +3841,7 @@
+ 	/* machine_routines.c: Gunyah WDT bark 30 s / bite 32 s -> 10 s idle feed cadence. */
+ 	uint64_t wdt_abs = 0;
+ 	nanoseconds_to_absolutetime(10u * NSEC_PER_SEC, &wdt_abs);
+-	const bool need_fast_poll = (b->src & (PIANO_SRC_KEYBOARD | PIANO_SRC_USB | PIANO_SRC_VOLUME_DOWN)) != 0u ||
++	const bool need_fast_poll = (b->src & (PIANO_SRC_KEYBOARD | PIANO_SRC_VOLUME_DOWN)) != 0u ||
+ 	    ((b->src & PIANO_SRC_POWER) != 0u && !piano_pdc_pon_armed) ||
+ 	    ((b->src & PIANO_SRC_LID) != 0u && !piano_pdc_hall_armed);
+ 	uint32_t rpmh0[3] = { 0u, 0u, 0u };
+@@ -3867,9 +3871,13 @@
+ 		/* Match the RTC recheck interval when the virtual timer survives. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+ 		uint64_t step_abs = need_fast_poll ? poll_abs : wdt_abs;
+-		if (piano_pdc_pon_armed && step_ticks > 2u * frq) {
+-			step_ticks = 2u * frq;
+-			nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &step_abs);
++		const uint64_t maintenance = piano_maintenance_s(piano_pdc_pon_armed, piano_pdc_pon_irqs,
++		    piano_pon_rescues, piano_recheck_s);
++		if (step_ticks > maintenance * frq) {
++			step_ticks = maintenance * frq;
++		}
++		if (!need_fast_poll) {
++			nanoseconds_to_absolutetime((step_ticks * NSEC_PER_SEC) / frq, &step_abs);
+ 		}
+ 		if (limit != 0 && now - start + step_ticks > limit) {
+ 			step_ticks = limit - (now - start);
+@@ -3986,6 +3994,9 @@
+ 		return;
+ 	}
+ 	boolean_t istate = piano_cancel_lock_take();
++	if (fresh) {
++		piano_transition_reason = PIANO_WAKE_CANCELLED;
++	}
+ 	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh, lid_sleep && (piano_sleep_wake & PIANO_SRC_LID));
+ 	piano_cancel_lock_drop(istate);
+ }
+@@ -4130,7 +4141,7 @@
+ 	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
+ 	if (piano_cancel_take(false, cancel_who, cancel_why)) {
+ 		piano_sleep_last_ms = 0;
+-		piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
++		piano_transition_reason = piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
+ 		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
+ 		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
+ 		    cancel_who, cancel_why);
+@@ -4291,7 +4302,7 @@
+ 			piano_stuck_dump("piano-sleep", unreleased, true);
+ 		}
+ 		piano_sleep_last_ms = 0;
+-		piano_sleep_last_reason = why;
++		piano_transition_reason = piano_sleep_last_reason = why;
+ 		piano_sleep_reasons[why]++;
+ 		piano_cancel_end();
+ 		thread_bind(prev);
+@@ -4381,7 +4392,7 @@
+ 	const uint64_t s_res = os_atomic_load(&piano_sleep_pd_resumes, relaxed) - s_res0;
+ 	piano_sleep_last_ms = ms;
+ 	piano_sleep_total_ms += ms;
+-	piano_sleep_last_reason = reason;
++	piano_transition_reason = piano_sleep_last_reason = reason;
+ 	piano_sleep_reasons[reason]++;
+ 	if (reason == PIANO_WAKE_IRQ) {
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+@@ -4769,6 +4780,7 @@
+ 		piano_pd_probe.step = "armed";
+ 	}
+ 	PE_parse_boot_argn("piano-sleep-poll", &piano_sleep_poll_ms, sizeof(piano_sleep_poll_ms));
++	PE_parse_boot_argn("piano-sleep-recheck", &piano_recheck_s, sizeof(piano_recheck_s));
+ 	PE_parse_boot_argn("piano-sleep-wake", &piano_sleep_wake, sizeof(piano_sleep_wake));
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+ 	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));

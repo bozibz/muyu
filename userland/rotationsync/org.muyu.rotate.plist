@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Configurable 4-way auto-rotation LaunchAgent for Xiaomi Pad 7 Pro (muyu).
+     Reads MuyuSensors orientation (muyu-sensors-orient) and applies 0/90/180/270
+     display rotation via MonitorPanel.framework inside the Aqua user session.
+     Create /var/run/muyu-autorotate-lock to temporarily pause auto-rotation. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.rotate</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/muyu-rotate</string>
+		<string>--poll-ms</string>
+		<string>250</string>
+		<string>--dwell-ms</string>
+		<string>100</string>
+		<string>--cooldown-ms</string>
+		<string>600</string>
+		<string>--lock-file</string>
+		<string>/var/run/muyu-autorotate-lock</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>MUYU_ROTATE_OFFSET</key>
+		<string>0</string>
+		<key>MUYU_ROTATE_ORIENT_MAP</key>
+		<string>muyu</string>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+</dict>
+</plist>

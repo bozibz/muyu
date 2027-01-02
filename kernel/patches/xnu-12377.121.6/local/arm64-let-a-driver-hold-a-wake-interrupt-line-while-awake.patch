@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 02:16:00 +0800
+Subject: [PATCH] arm64: let a driver hold a wake interrupt line while awake
+
+ArmCpu gives an interrupt line one handler for the boot. The first suspend
+attached the PMIC arbiter's line and, had a driver taken it before, would
+have gone on without the power key's and the RTC's interrupts. Accept
+kIOReturnExclusiveAccess in piano_pdc_line_take() so s2idle can still arm
+and poll the line during suspend while preserving SM8635's
+piano_pdc_gpio_wakeup_allowed() guard.
+
+Clean-room adaptation of erhai arm64-let-a-driver-hold-a-wake-interrupt-line-while-awake.patch.
+SPDX-License-Identifier: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 1db6b82..faffe5a 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -71,6 +71,7 @@ extern char *proc_name_address(void *);
+ #include <arm64/piano_rpmh_stats.h>
+ #include <arm64/piano_sys_pm_vx.h>
+ #include <arm64/piano_pdc.h>
++#include <IOKit/IOReturn.h>
+ #include <arm64/piano_ipcc.h>
+ #include <arm64/piano_reset_cause.h>   /* the wake-reason byte's high half */
+ 
+@@ -2737,6 +2738,21 @@ piano_typec_find(void)
+ 	return piano_spmi_apid((7u << 8) | (typec >> 8));
+ }
+ 
++/*
++ * A driver's handler may hold the line while the system is awake (e.g. a buttons driver on the PMIC arbiter's SPI).
++ * A suspend enables the line itself and takes its interrupts by hand, whoever attached it; the driver restores it at wake.
++ */
++static bool
++piano_pdc_line_take(uint32_t intid, bool edge)
++{
++	const kern_return_t kr = armcpu_spi_attach(intid, edge, piano_pdc_spi_handler, NULL, NULL, NULL);
++	if (kr != KERN_SUCCESS && kr != kIOReturnExclusiveAccess) {
++		return false;
++	}
++	(void)armcpu_spi_set_enabled(intid, false);
++	return true;
++}
++
+ static void
+ piano_sleep_hw_setup(void)
+ {
+@@ -2782,16 +2798,10 @@ piano_sleep_hw_setup(void)
+ 		if (hall_pin != 0u && piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, hall_cfg) &&
+ 		    PIANO_PDC_HALL_INTID != 0u && piano_pdc_pin_to_intid(hall_pin) == PIANO_PDC_HALL_INTID &&
+ 		    piano_hall != NULL) {
+-			if (armcpu_spi_attach(PIANO_PDC_HALL_INTID, true, piano_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
+-				(void)armcpu_spi_set_enabled(PIANO_PDC_HALL_INTID, false);
+-				piano_pdc_hall_attached = true;
+-			}
++			piano_pdc_hall_attached = piano_pdc_line_take(PIANO_PDC_HALL_INTID, true);
+ 		}
+ 		if (piano_spmi_intr != NULL && piano_pdc_pin_to_intid(PIANO_PDC_SPMI_PIN) == PIANO_PDC_SPMI_INTID) {
+-			if (armcpu_spi_attach(PIANO_PDC_SPMI_INTID, false, piano_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
+-				(void)armcpu_spi_set_enabled(PIANO_PDC_SPMI_INTID, false);
+-				piano_pdc_spmi_attached = true;
+-			}
++			piano_pdc_spmi_attached = piano_pdc_line_take(PIANO_PDC_SPMI_INTID, false);
+ 		}
+ 	}
+ 	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */

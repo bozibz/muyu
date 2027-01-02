@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:11:55 +0800
+Subject: [PATCH] tu: Build acceleration structures without the shader compiler
+
+Only the pipelines that do it need one. vk_acceleration_structure.c and
+Turnip's part ask vk_meta.c for them, which is full of NIR. Who builds Turnip
+with builtin shaders provides these functions, as it does the shaders of every
+other pipeline.
+
+Based on a patch of AetherMetal.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/meson.build   | 8 ++++++--
+ src/freedreno/vulkan/tu_device.cc  | 6 +-----
+ src/freedreno/vulkan/tu_formats.cc | 2 +-
+ src/vulkan/runtime/meson.build     | 3 ++-
+ 4 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -33,6 +33,7 @@ tu_drirc = custom_target(
+ libtu_files = files(
+   'bvh/tu_bvh_defines.h',
+   'layers/tu_rmv_layer.cc',
++  'tu_acceleration_structure.cc',
+   'tu_autotune.cc',
+   'tu_buffer.cc',
+   'tu_buffer_view.cc',
+@@ -103,7 +104,6 @@ tu_builtin_shaders = get_option('turnip-builtin-shaders')
+ if tu_builtin_shaders == ''
+   tu_flags += '-DTU_HAS_COMPILER=1'
+   libtu_files += files(
+-    'tu_acceleration_structure.cc',
+     'tu_nir_lower_demote_samples.cc',
+     'tu_nir_lower_multiview.cc',
+     'tu_nir_lower_ray_query.cc',
+@@ -111,8 +111,12 @@ if tu_builtin_shaders == ''
+   tu_runtime = idep_vulkan_runtime
+ else
+   tu_flags += ['-DTU_HAS_COMPILER=0', '-DTU_BUILTIN_SHADERS="' + tu_builtin_shaders + '"']
+-  # What is needed of the full runtime, which has the compiler in it.
++  # What is needed of the full runtime, which has the compiler in it. The
++  # pipelines that build acceleration structures come through vk_meta.h, whose
++  # functions for that are the user's to provide.
++  libtu_files += vk_bvh_spv
+   libtu_files += files(
++    '../../vulkan/runtime/vk_acceleration_structure.c',
+     '../../vulkan/runtime/vk_pipeline_cache.c',
+     '../../vulkan/runtime/vk_shader_module.c',
+   )
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -216,7 +216,7 @@ get_device_extensions(const struct tu_physical_device *device,
+     * kgsl returns false. If it does have a fuse, enable raytracing if the
+     * fuse is set and we have ray_intersection.
+     */
+-   bool has_raytracing = TU_HAS_COMPILER &&
++   bool has_raytracing =
+       device->info->props.has_ray_intersection &&
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
+@@ -2971,9 +2971,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    }
+ 
+    device->vk.command_buffer_ops = &tu_cmd_buffer_ops;
+-#if TU_HAS_COMPILER
+    device->vk.as_build_ops = &tu_as_build_ops;
+-#endif
+    device->vk.check_status = tu_device_check_status;
+    device->vk.get_timestamp = tu_device_get_timestamp;
+ 
+@@ -3158,7 +3156,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    device->global_bo_map = global;
+    tu_init_clear_blit_shaders(device);
+ 
+-#if TU_HAS_COMPILER
+    if (device->vk.enabled_features.accelerationStructure &&
+        device->vk.enabled_features.nullDescriptor) {
+       result = tu_init_null_accel_struct(device);
+@@ -3167,7 +3164,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_null_accel_struct;
+       }
+    }
+-#endif
+ 
+    result = tu_init_empty_shaders(device);
+    if (result != VK_SUCCESS) {
+diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_formats.cc
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -375,7 +375,7 @@ tu_physical_device_get_format_properties(
+    if (vk_format == VK_FORMAT_R8_UINT)
+       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+ 
+-   if (TU_HAS_COMPILER && vk_acceleration_struct_vtx_format_supported(vk_format))
++   if (vk_acceleration_struct_vtx_format_supported(vk_format))
+       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+ 
+ end:
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -276,7 +276,8 @@ if prog_glslang.found()
+   if with_bvh
+     subdir('bvh')
+     vulkan_runtime_files += files('vk_acceleration_structure.c')
+-    vulkan_runtime_files += bvh_spv
++    vk_bvh_spv = bvh_spv
++    vulkan_runtime_files += vk_bvh_spv
+   endif
+   vulkan_runtime_files += files('vk_texcompress_astc.c')
+   vulkan_runtime_files += custom_target(

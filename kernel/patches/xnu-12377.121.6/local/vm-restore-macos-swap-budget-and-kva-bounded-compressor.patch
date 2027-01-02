@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:05:00 +0800
+Subject: [PATCH] vm: restore macOS swap file budget and KVA-bounded compressor
+ sizing
+
+Previously, CONFIG_FREEZE added vm_swap_get_max_configured_space() on top
+of compressor_pool_size in vm_compressor_set_size(), which forced
+VM_MAX_SWAP_FILE_NUM down from 100 to 5 (a hard 5 GiB swap cap) to avoid
+exhausting the 48 GiB 4 KiB-arm64 kernel VA window.
+
+Now that MASTER.arm64.bcm2837 uses macOS VM_BASE (CONFIG_FREEZE=0,
+CONFIG_JETSAM=0), VM_MAX_SWAP_FILE_NUM no longer expands compressor_map
+VA, and the CONFIG_JETSAM-only VM_*_SWAP_FILE_SWAP_ENABLED_NUM /
+VM_SWAP_MIN_VOLUME_CAPACITY port stubs in the macOS branch of
+vm_compressor_backing_store.c are unused. Restore VM_MAX_SWAP_FILE_NUM to
+upstream macOS's 100 and drop those stale stubs.
+
+On 4 KiB arm64 without ARM_LARGE_MEMORY, stock XNU's default
+compressor_pool_size (4x max_mem = 48-64 GiB) still exceeds the kernel VA
+hole remaining after the physical aperture, excluded memory holes, KASLR
+slide, g_kext_map, zone map, fixed submaps, and kmem_io. Rather than
+guessing fixed VA reserves in vm_compressor_set_size(), size the default
+compressor claim inside kmem_add_extra_claims() against the exact runtime
+avail_va = free_size - other_claims via vm_compressor_fit_kva(): use an
+explicit 50/50 budget split (compressor_size <= avail_va / 2) so
+kmem_ptr and kmem_data always retain at least half of the remaining
+kernel VA (mirroring kmem_add_extra_claims()'s own ~half/half split of
+the remaining space), without hardcoded window/reserve constants and
+without ever clamping upward on tight VA. Explicit vm_compression_limit
+boot-args continue to take precedence, and ARM_LARGE_MEMORY (as well as
+typical <= 64 GiB x86_64 macOS configurations) remain untouched because
+stock compressor_size fits within avail_va / 2.
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 5666b8b..c2f712b 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -75,6 +75,7 @@
+ #endif /* HAS_MTE */
+ 
+ #include <IOKit/IOHibernatePrivate.h>
++#include "vm_compressor_kva_policy.h"
+ 
+ /*
+  * The segment buffer size is a tradeoff.
+@@ -968,6 +969,51 @@ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+ 	return compressor_size;
+ });
+ 
++vm_map_size_t
++vm_compressor_fit_kva(vm_map_size_t avail_va)
++{
++	vm_size_t c_segments_arr_size = 0;
++	uint64_t fixed_overhead = c_seg_bufsize;
++	uint32_t new_limit;
++
++	if (vm_compression_limit != 0) {
++		return compressor_size;
++	}
++
++#if RECORD_THE_COMPRESSED_DATA
++	fixed_overhead += (uint64_t)c_seg_allocsize + ((uint64_t)PAGE_SIZE * 2ULL);
++#endif /* RECORD_THE_COMPRESSED_DATA */
++
++	new_limit = vm_compressor_kva_cap_segments(avail_va, c_segments_limit,
++	    c_seg_allocsize, (uint32_t)sizeof(union c_segu), fixed_overhead,
++	    VM_MAP_PAGE_SIZE(kernel_map));
++	if (new_limit == c_segments_limit) {
++		return compressor_size;
++	}
++	if (new_limit == 0) {
++		panic("vm_compressor_fit_kva: insufficient kernel VA (%llu) for compressor",
++		    (unsigned long long)avail_va);
++	}
++
++	c_segments_limit = new_limit;
++	compressor_pool_size = (uint64_t)new_limit * (uint64_t)c_seg_allocsize;
++	c_segments_nearing_limit = (uint32_t)(((uint64_t)new_limit * 98ULL) / 100ULL);
++	c_segment_pages_compressed_limit = (new_limit * (c_seg_bufsize / PAGE_SIZE) * compressor_pool_multiplier);
++	if (c_segment_pages_compressed_limit < (uint32_t)(max_mem / PAGE_SIZE)) {
++		c_segment_pages_compressed_limit = (uint32_t)(max_mem / PAGE_SIZE);
++	}
++	c_segment_pages_compressed_nearing_limit = (uint32_t)(((uint64_t)c_segment_pages_compressed_limit * 98ULL) / 100ULL);
++
++	c_segments_arr_size = vm_map_round_page((sizeof(union c_segu) * c_segments_limit), VM_MAP_PAGE_MASK(kernel_map));
++	c_buffers_size = vm_map_round_page(((vm_size_t)c_seg_allocsize * (vm_size_t)c_segments_limit), VM_MAP_PAGE_MASK(kernel_map));
++	compressor_size = c_segments_arr_size + c_buffers_size + c_seg_bufsize;
++#if RECORD_THE_COMPRESSED_DATA
++	compressor_size += (vm_size_t)c_seg_allocsize + (PAGE_SIZE * 2);
++#endif /* RECORD_THE_COMPRESSED_DATA */
++	assert(compressor_size <= avail_va / 2ULL);
++	return compressor_size;
++}
++
+ bool
+ osenvironment_is_diagnostics(void)
+ {
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index 03e234d..96f36cc 100644
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -172,11 +172,7 @@ boolean_t vm_swap_force_defrag = FALSE, vm_swap_force_reclaim = FALSE;
+ 
+ #else /* !XNU_TARGET_OS_OSX */
+ 
+-#define VM_MAX_SWAP_FILE_NUM            5 /* port: 100 swap files reserve ~150 GB of kernel VA for the compressor, more than this 4 KiB-page layout has */
+-/* port: the macOS-target code at vm_swap_init() still scales by these; values as the !XNU_TARGET_OS_OSX branch gives a non-large-memory device */
+-#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+-#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+-#define VM_SWAP_MIN_VOLUME_CAPACITY (128ULL * (1ULL << 30))
++#define VM_MAX_SWAP_FILE_NUM            100
+ #define VM_SWAPFILE_DELAYED_TRIM_MAX    128
+ 
+ #define VM_SWAP_SHOULD_DEFRAGMENT()     (((vm_swap_force_defrag == TRUE) || (c_swappedout_sparse_count > (vm_swapfile_total_segs_used / 4))) ? 1 : 0)
+diff --git a/osfmk/vm/vm_compressor_kva_policy.h b/osfmk/vm/vm_compressor_kva_policy.h
+new file mode 100644
+index 0000000..7db98c9
+--- /dev/null
++++ b/osfmk/vm/vm_compressor_kva_policy.h
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Runtime kernel-VA budget policy for compressor_map sizing
++ * (osfmk/vm/vm_compressor.c, vm_compressor_fit_kva), written in plain inline C
++ * so host unit tests compile the exact same logic.
++ */
++#ifndef _VM_VM_COMPRESSOR_KVA_POLICY_H_
++#define _VM_VM_COMPRESSOR_KVA_POLICY_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline uint64_t
++vm_compressor_kva_round_page(uint64_t val, uint64_t map_page_size)
++{
++	uint64_t mask = map_page_size - 1ULL;
++	if (val > UINT64_MAX - mask) {
++		return UINT64_MAX;
++	}
++	return (val + mask) & ~mask;
++}
++
++static inline uint64_t
++vm_compressor_kva_total_size(uint32_t segments, uint32_t seg_allocsize,
++    uint32_t entry_size, uint64_t fixed_overhead, uint64_t map_page_size)
++{
++	uint64_t arr;
++	uint64_t bufs;
++	uint64_t sum;
++
++	if (map_page_size == 0 || (map_page_size & (map_page_size - 1ULL)) != 0) {
++		return UINT64_MAX;
++	}
++	arr = vm_compressor_kva_round_page((uint64_t)entry_size * (uint64_t)segments, map_page_size);
++	bufs = vm_compressor_kva_round_page((uint64_t)seg_allocsize * (uint64_t)segments, map_page_size);
++	if (arr > UINT64_MAX - bufs) {
++		return UINT64_MAX;
++	}
++	sum = arr + bufs;
++	if (sum > UINT64_MAX - fixed_overhead) {
++		return UINT64_MAX;
++	}
++	return sum + fixed_overhead;
++}
++
++/* Half of the VA left after the other claims, the same split kmem_add_extra_claims() gives kmem_ptr and kmem_data. */
++static inline uint32_t
++vm_compressor_kva_cap_segments(uint64_t avail_va, uint32_t current_segments,
++    uint32_t seg_allocsize, uint32_t entry_size, uint64_t fixed_overhead,
++    uint64_t map_page_size)
++{
++	uint64_t budget = avail_va / 2ULL;
++	uint64_t per_seg;
++	uint64_t est;
++	uint32_t capped;
++
++	if (current_segments == 0 || seg_allocsize == 0 ||
++	    map_page_size == 0 || (map_page_size & (map_page_size - 1ULL)) != 0) {
++		return 0;
++	}
++	if (vm_compressor_kva_total_size(current_segments, seg_allocsize,
++	    entry_size, fixed_overhead, map_page_size) <= budget) {
++		return current_segments;
++	}
++	if (budget <= fixed_overhead) {
++		return 0;
++	}
++	per_seg = (uint64_t)seg_allocsize + (uint64_t)entry_size;
++	est = (budget - fixed_overhead) / per_seg;
++	capped = (est > (uint64_t)current_segments) ? current_segments : (uint32_t)est;
++	while (capped > 0 && vm_compressor_kva_total_size(capped, seg_allocsize,
++	    entry_size, fixed_overhead, map_page_size) > budget) {
++		capped--;
++	}
++	return capped;
++}
++
++#endif /* _VM_VM_COMPRESSOR_KVA_POLICY_H_ */
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index 7afe53d..ff15f45 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -586,6 +586,7 @@ extern bool vm_compressor_swapout_conditions_met(void);
+ extern bool vm_compressor_low_on_space(void);
+ extern bool vm_compressor_compressed_pages_nearing_limit(void);
+ extern bool vm_compressor_out_of_space(void);
++extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t avail_va);
+ 
+ #if HAS_MTE
+ // number of tagged pages ever sent to the compressor
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index e71e45b..4cd0e24 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3075,6 +3075,33 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 		.kc_flags = KC_NO_ENTRY,
+ 	};
+ 
++	/*
++	 * Bound the compressor submap against the actual remaining kernel VA
++	 * hole (after all other fixed/dynamic claims, including kmem_io) so
++	 * kmem_ptr and kmem_data always keep at least half of the remaining VA.
++	 */
++	{
++		uint32_t compressor_idx = UINT32_MAX;
++		vm_map_size_t other_claims = 0;
++
++		for (uint32_t i = 0; i < kmem_claim_count; i++) {
++			struct kmem_range_startup_spec sp_i = kmem_claims[i];
++
++			if (strcmp(sp_i.kc_name, "compressor") == 0) {
++				compressor_idx = i;
++			} else {
++				other_claims += kmem_claim_to_allocation_size(
++					sp_i.kc_size, /* known_last */ false);
++			}
++		}
++		if (compressor_idx != UINT32_MAX) {
++			vm_map_size_t avail_va = (free_size > other_claims) ?
++				(free_size - other_claims) : 0;
++			kmem_claims[compressor_idx].kc_size =
++				vm_compressor_fit_kva(avail_va);
++		}
++	}
++
+ 	/*
+ 	 * Determine size of data and pointer kmem_ranges
+ 	 */

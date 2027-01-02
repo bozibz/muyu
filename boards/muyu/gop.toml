@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeGopDisplay geometry for Xiaomi Pad 7 Pro (muyu, CSOT O81 dual-DSI 3200x2136).
+# Physical dimensions (238.7 x 163.2 mm -> 239 x 163 mm) and splash_region (0xe3940000,
+# 0x2b00000) verified directly from the unit's live /sys/firmware/fdt.
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 3200
+framebuffer-height = 2136
+framebuffer-stride = 12800
+panel-width-mm = 239
+panel-height-mm = 163
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xe3940000
+framebuffer-size = 0x2b00000
+
+# Without this CoreBrightness takes the machine for one with a colour sensor and offers True Tone even while no light sensor reports a
+# colour, which tints the panel warm for good. A light sensor that does report one says so itself, with its crgb property.
+[arm-io.aop.iop-aop-nub.als.u32]
+als-supports-color = 0

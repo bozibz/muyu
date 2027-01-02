@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 11 Dec 2026 01:20:00 +0800
+Subject: [PATCH] arm64: use SM8635 apps_rsc drv-2 base (0x17a20000) for muyu
+
+On SM8635 (cliffs / Xiaomi Pad 7 Pro), apps_rsc lives at 0x17a00000 with
+drv-2 at 0x17a20000 (live DT apps_rsc: rsc@17a00000, reg-names drv-0/1/2,
+tcs-offset 0xd00). Reading SM8750's 0x16520000 in piano_rpmh_ensure_init()
+during EARLY_BOOT hangs the bus before spllo().
+
+---
+ osfmk/arm64/piano_pm.c   | 2 +-
+ osfmk/arm64/piano_rpmh.h | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 0000000..1111111 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -204,7 +204,7 @@ static int64_t piano_psci_version = -1, piano_psci_suspend_features = -1, piano_
+  */
+ #define PIANO_RPMH_STATS        0x0C3F0000ULL
+ #define PIANO_RPMH_RECORDS      0x48
+-#define PIANO_APPS_RSC_DRV2     0x16520000ULL
++#define PIANO_APPS_RSC_DRV2     0x17A20000ULL
+ 
+ static volatile uint32_t *piano_rpmh_stats;
+ static const volatile uint32_t *piano_smem;
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 0000000..1111111 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -63,8 +63,8 @@ kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd
+ void piano_rpmh_adsp_handover(void);
+ #endif
+ 
+-/* sm8750.dtsi apps_rsc@16500000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+-#define PIANO_RPMH_DRV2_PA          0x16520000ULL
++/* sm8635 (cliffs / muyu) apps_rsc@17a00000 reg "drv-2", aop_cmd_db_mem@81c60000 */
++#define PIANO_RPMH_DRV2_PA          0x17A20000ULL
+ #define PIANO_RPMH_DRV2_SIZE        0x10000u
+ #define PIANO_RPMH_TCS_OFFSET       0xD00u /* sm8750.dtsi: qcom,tcs-offset = <0xd00> */
+ #define PIANO_CMD_DB_PA             0x81C60000ULL
+-- 
+2.43.0

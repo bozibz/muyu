@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 21:55:00 +0800
+Subject: [PATCH] config: take the rest of the options a Mac's kernel has
+
+Adapted from erhai commit bb625f3ca7d6757addf1d1fbf52e2f51b949ccaf (APSL-2.0)
+for muyu's post-227 config/MASTER.arm64.bcm2837:
+
+The arm64 BCM2837 configuration originated from MASTER.arm64.iPhoneOS and still
+omitted 7 standard MacOSX kernel options that desktop macOS software relies on:
+
+- config_appledouble: allows volumes without native extended attributes
+  (exFAT, FAT, some SMB servers) to store xattrs in "._" files instead of
+  failing setxattr() with ENOTSUP (fixes Finder copy error -1426 to USB media).
+- config_arm_pfz: builds osfmk/arm/commpage/commpage_asm.s and maps the comm
+  page text PFZ for OSAtomicFifoEnqueue()/OSAtomicFifoDequeue() on both 4K and
+  mixed16k kernels.
+- config_sched_auto_join: allows threads woken from a real-time audio workgroup
+  to join its work interval.
+- config_proc_udata_storage, config_delay_idle_sleep,
+  config_user_notification, config_voucher_deprecated: exposes the standard
+  macOS kernel interfaces instead of returning ENOTSUP.
+
+SPDX-License-Identifier: APSL-2.0
+---
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 2cea682..b798c28 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -23,7 +23,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE config_delay_idle_sleep config_proc_udata_storage ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+@@ -34,7 +34,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases config_appledouble ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+@@ -71,11 +71,11 @@
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PARAVIRT_BASE =  [ ]
+-#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE config_arm_pfz config_user_notification config_voucher_deprecated ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+-#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
++#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg config_sched_auto_join ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+ #  SCHED_DEV =      [ SCHED_BASE ]
+ #  SCHED_DEBUG =    [ SCHED_BASE ]

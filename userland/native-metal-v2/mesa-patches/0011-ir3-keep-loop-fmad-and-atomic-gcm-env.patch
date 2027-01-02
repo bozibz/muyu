@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Tue, 29 Dec 2026 17:00:39 +0800
+Subject: [PATCH] ir3: keep loop fmad on VALU (NM_IR3_KEEP_LOOP_FMAD) and
+ atomic GCM env
+
+Port critical IR3 compiler fixes from Snapdragon8Elite-Hackintosh Mesa
+85fda3b patch:
+- src/freedreno/ir3/ir3_compiler_nir.c: keep loop-carried nir_op_fmad
+  on the 128-wide VALU instead of scalar ALU by default (kill-switch:
+  NM_IR3_KEEP_LOOP_FMAD=0), avoiding scalar-ALU loop accumulator stalls.
+- src/freedreno/ir3/ir3_nir.c: make the static GCM env cache atomic for
+  thread-safe parallel shader compilation.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/ir3/ir3_compiler_nir.c |  9 +++++++++
+ src/freedreno/ir3/ir3_nir.c          | 11 +++++++----
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index b486eab..b7d55b1 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -583,8 +583,17 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    dst_sz = alu->def.num_components;
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
++   static int keep_loop_fmad = -1;
++   int klf = __atomic_load_n(&keep_loop_fmad, __ATOMIC_RELAXED);
++   if (klf == -1) {
++      const char *env_klf = getenv("NM_IR3_KEEP_LOOP_FMAD");
++      klf = (env_klf && env_klf[0] == '0') ? 0 : 1;
++      __atomic_store_n(&keep_loop_fmad, klf, __ATOMIC_RELAXED);
++   }
++
+    bool use_shared = !alu->def.divergent &&
+       ctx->compiler->info->props.has_scalar_alu &&
++      !(klf && ctx->loop_depth > 0 && alu->op == nir_op_fmad) &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+       alu->op != nir_op_udot_4x8_uadd_sat &&
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 8c57452..ecdce4a 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -320,11 +320,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+       static int gcm = -1;
+-      if (gcm == -1)
+-         gcm = debug_get_num_option("GCM", 0);
+-      if (gcm == 1)
++      int gcm_val = __atomic_load_n(&gcm, __ATOMIC_RELAXED);
++      if (gcm_val == -1) {
++         gcm_val = (int)debug_get_num_option("GCM", 0);
++         __atomic_store_n(&gcm, gcm_val, __ATOMIC_RELAXED);
++      }
++      if (gcm_val == 1)
+          progress |= OPT(s, nir_opt_gcm, true);
+-      else if (gcm == 2)
++      else if (gcm_val == 2)
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+-- 
+2.50.1 (Apple Git-155)
+

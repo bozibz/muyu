@@ -1,0 +1,565 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 23 Dec 2026 16:30:00 +0800
+Subject: [PATCH] arm64: harden SM8635 s2idle PON edge/priority, RTC feed, and SDAM2 boot readback
+
+Clean-room APSL-2.0 hardening for long-sleep wake reliability on SM8635
+(muyu, cliffs) verified directly against both muyu-stock-dtb.dtb and
+muyu-live-fdt.dtb (both contain spmi0_bus@c42d000, pdc@b220000,
+pon_hlos@1300, rtc@6100, and sdam@7100):
+
+- DTB-verified PON/RTC trigger edges (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - qcom,pmk8550@0/pon_hlos@1300 (PPID 0x013):
+    pwrkey interrupts = <0x00 0x13 0x07 0x03> (IRQ bit 7, EDGE_BOTH = 0x03),
+    resin  interrupts = <0x00 0x13 0x06 0x03> (IRQ bit 6, EDGE_BOTH = 0x03).
+    Program PON pwrkey as EDGE_BOTH instead of rising-only and RTC alarm as
+    EDGE_RISING (<0x00 0x62 0x01 0x01>).
+  - spmi0_bus@c42d000: reg "intr" 0xc4c0000, "chnls" 0xc500000,
+    interrupts-extended = <pdc 1 IRQ_TYPE_LEVEL_HIGH> -> GIC INTID 513.
+- Concurrent IRQ priority (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - Add pure helper piano_spmi_decide_action() and check pon_hit BEFORE
+    rtc_hit so a simultaneous power-key press is never swallowed by an RTC
+    WDT feed; disarm RTC cleanly before EOI when PON wakes. Exit via
+    PIANO_WAKE_TIMER if a foreign SPMI APID asserts alongside an RTC feed.
+  - Re-check PON_PIC_IRQ_STATUS right after an RTC feed re-arm in case the
+    power key asserted during the re-arm window.
+- Repeated RTC feed hardening (osfmk/arm64/piano_pdc.h, piano_s2idle_policy.h,
+  piano_pm.c):
+  - Retry piano_rtc_read_raw() up to 3 carry-verified attempts.
+  - Check every SPMI write in piano_qpnpint_unmask(), verify EN_SET readback,
+    and call piano_qpnpint_mask_clear() on readback failure so hardware never
+    stays armed while software considers the line unarmed. Only set
+    piano_pdc_pon_armed when edge config and unmask/readback succeed.
+  - Verify RTC alarm RW 4-byte readback, CTRL ALARM_EN readback, EN_SET
+    readback, and post-write now_after < target_s (wrap-safe) via
+    piano_rtc_alarm_verify(); disarm and fall back to PIANO_WAKE_TIMER on
+    any failure. Add piano_s2idle_rtc_final() clamping delta <= INT32_MAX - 1
+    (0x7ffffffeu) so the 0->1 bump never flips the signed modular delta.
+- Boot SDAM2 post-mortem & telemetry (osfmk/arm64/piano_pdc.h, piano_pm.c):
+  - Snapshot and log all 8 bytes of PMK8550 SDAM2 at PIANO_SLEEP_SDAM_OFFSET
+    once at boot (piano_sleep_init) before any suspend overwrites it.
+  - Expose rtc_feeds, rtc_fail, and prev SDAM2 fields in machdep.piano_sleep
+    without altering existing tokens parsed by standby-power-bench.sh.
+
+SPDX-License-Identifier: APSL-2.0
+---
+osfmk/arm64/piano_pdc.h           |  129 ++++++++++++++++++++++--
+ osfmk/arm64/piano_pm.c            |  202 ++++++++++++++++++++++++++------------
+ osfmk/arm64/piano_s2idle_policy.h |   19 +++
+ 3 files changed, 280 insertions(+), 70 deletions(-)
+---
+diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
+--- a/osfmk/arm64/piano_pdc.h
++++ b/osfmk/arm64/piano_pdc.h
+@@ -62,9 +62,9 @@
+ #define PIANO_TLMM_TARGET_MASK      (7u << 8)
+ #define PIANO_TLMM_TARGET_KPSS      (3u << 8)     /* pinctrl-sm8750.c intr_target_kpss_val = 3 */
+ 
+-/* PMK8550 SPMI peripherals & PIC (pmk8550.dtsi + drivers/spmi/spmi-pmic-arb.c v7) */
+-#define PIANO_SPMI_INTR_PA          0x0C4C0000ULL /* sm8750.dtsi spmi@c400000 "intr" */
+-#define PIANO_SPMI_CHNLS_PA         0x0C500000ULL /* sm8750.dtsi spmi@c400000 "chnls" */
++/* PMK8550 SPMI peripherals & PIC (muyu-stock-dtb.dtb / muyu-live-fdt.dtb spmi0_bus@c42d000 + spmi-pmic-arb v7) */
++#define PIANO_SPMI_INTR_PA          0x0C4C0000ULL /* spmi0_bus "intr" (0xc4c0000, size 0x10000) */
++#define PIANO_SPMI_CHNLS_PA         0x0C500000ULL /* spmi0_bus "chnls" (0xc500000, size 0x400000) */
+ #define PIANO_SPMI_CHNL_STRIDE      0x1000u       /* spmi-pmic-arb.c pmic_arb_offset_v7 */
+ #define PIANO_SPMI_PIC_ACC_ENABLE   0x100u        /* pmic_arb_acc_enable_v7 */
+ #define PIANO_SPMI_PIC_IRQ_STATUS   0x104u        /* pmic_arb_irq_status_v7 */
+@@ -80,18 +80,27 @@
+ #define PIANO_QPNPINT_EN_SET        0x15u
+ #define PIANO_QPNPINT_EN_CLR        0x16u
+ 
+-/* PMK8550 PON & RTC (pmk8550.dtsi + drivers/rtc/rtc-pm8xxx.c pmk8350_regs) */
+-#define PIANO_PPID_PON              0x013u        /* pmk8550_pon: pon@1300 */
+-#define PIANO_PON_PWRKEY_IRQ_BIT    (1u << 7)     /* pmk8550.dtsi pon_pwrkey interrupts <0x0 0x13 0x7> */
+-#define PIANO_PPID_RTC_READ         0x061u        /* pmk8550_rtc reg 0x6100 */
++/* DT IRQ trigger flags (IRQ_TYPE_EDGE_*) */
++#define PIANO_IRQ_TYPE_EDGE_RISING  0x1u
++#define PIANO_IRQ_TYPE_EDGE_FALLING 0x2u
++#define PIANO_IRQ_TYPE_EDGE_BOTH    0x3u
++
++/* PMK8550 PON & RTC (muyu-stock-dtb.dtb / muyu-live-fdt.dtb qcom,pmk8550@0) */
++#define PIANO_PPID_PON              0x013u        /* pon_hlos@1300 (SID 0, PID 0x13) */
++#define PIANO_PON_PWRKEY_IRQ_BIT    (1u << 7)     /* pwrkey interrupts = <0x00 0x13 0x07 0x03> */
++#define PIANO_PON_PWRKEY_IRQ_TYPE   PIANO_IRQ_TYPE_EDGE_BOTH /* DTB trigger cell 0x03: rising + falling */
++#define PIANO_PON_RESIN_IRQ_BIT     (1u << 6)     /* resin interrupts = <0x00 0x13 0x06 0x03> */
++#define PIANO_PON_RESIN_IRQ_TYPE    PIANO_IRQ_TYPE_EDGE_BOTH /* DTB trigger cell 0x03: rising + falling */
++#define PIANO_PPID_RTC_READ         0x061u        /* rtc@6100 reg[0] = 0x6100 ("rtc") */
+ #define PIANO_RTC_READ_OFF          0x48u         /* pmk8350_regs.read & 0xff */
+-#define PIANO_PPID_RTC_ALARM        0x062u        /* pmk8550_rtc reg 0x6200 */
++#define PIANO_PPID_RTC_ALARM        0x062u        /* rtc@6100 reg[1] = 0x6200 ("alarm") */
+ #define PIANO_RTC_ALARM_RW_OFF      0x40u         /* pmk8350_regs.alarm_rw & 0xff */
+ #define PIANO_RTC_ALARM_CTRL_OFF    0x46u         /* pmk8350_regs.alarm_ctrl & 0xff */
+ #define PIANO_RTC_ALARM_EN_BIT      (1u << 7)     /* pmk8350_regs.alarm_en */
+ #define PIANO_RTC_ALARM_CTRL2_OFF   0x48u         /* pmk8350_regs.alarm_ctrl2 & 0xff */
+ #define PIANO_RTC_ALARM_CLR_BIT     (1u << 0)     /* rtc-pm8xxx.c PM8xxx_RTC_ALARM_CLEAR */
+-#define PIANO_RTC_ALARM_IRQ_BIT     (1u << 1)     /* pmk8550.dtsi pmk8550_rtc interrupts <0x0 0x62 0x1> */
++#define PIANO_RTC_ALARM_IRQ_BIT     (1u << 1)     /* rtc@6100 interrupts = <0x00 0x62 0x01 0x01> */
++#define PIANO_RTC_ALARM_IRQ_TYPE    PIANO_IRQ_TYPE_EDGE_RISING /* DTB trigger cell 0x01: rising */
+ 
+ struct piano_pdc_range {
+ 	uint32_t pin_base;
+@@ -253,7 +262,109 @@
+ 				*foreign_seen = true;
+ 			}
+ 		}
++	}
++}
++
++/*
++ * Update QPNPINT (SET_TYPE, POL_HIGH, POL_LOW) for an edge-triggered IRQ bit.
++ * Matches SM8635 DTB trigger cells: 0x01 rising (RTC), 0x02 falling, 0x03 both (PON pwrkey).
++ */
++static inline void
++piano_qpnpint_apply_edge(uint8_t type_pol[3], uint8_t irq_bit, uint32_t irq_type)
++{
++	type_pol[0] |= irq_bit;
++	if ((irq_type & PIANO_IRQ_TYPE_EDGE_RISING) != 0u) {
++		type_pol[1] |= irq_bit;
++	} else {
++		type_pol[1] &= (uint8_t)~irq_bit;
+ 	}
++	if ((irq_type & PIANO_IRQ_TYPE_EDGE_FALLING) != 0u) {
++		type_pol[2] |= irq_bit;
++	} else {
++		type_pol[2] &= (uint8_t)~irq_bit;
++	}
+ }
+ 
++/*
++ * Verify readback of PMK8550 RTC alarm programming and ensure the target second has not
++ * already elapsed by the time EN_SET takes effect (wrap-safe 32-bit signed modular delta).
++ */
++static inline bool
++piano_rtc_alarm_verify(uint32_t target_s, const uint8_t rw_rb[4],
++    uint8_t ctrl_rb, uint8_t en_rb, uint8_t irq_bit, uint32_t now_after_s)
++{
++	if (target_s == 0u) {
++		return false;
++	}
++	if (piano_rtc_le32(rw_rb) != target_s) {
++		return false;
++	}
++	if ((ctrl_rb & PIANO_RTC_ALARM_EN_BIT) == 0u) {
++		return false;
++	}
++	if ((en_rb & irq_bit) == 0u) {
++		return false;
++	}
++	if ((int32_t)(target_s - now_after_s) <= 0) {
++		return false;
++	}
++	return true;
++}
++
++enum piano_spmi_irq_action {
++	PIANO_SPMI_ACT_FOREIGN  = 0,
++	PIANO_SPMI_ACT_PON_WAKE = 1,
++	PIANO_SPMI_ACT_RTC_WAKE = 2,
++	PIANO_SPMI_ACT_RTC_FEED = 3,
++};
++
++/*
++ * Decide SPMI IRQ handling with power-key priority over RTC feed/wake.
++ * On concurrent PON + RTC assertion, PON wakes immediately and RTC is disarmed so the
++ * level-triggered SPMI line drops cleanly before EOI.
++ * On concurrent RTC + foreign assertion, exit via RTC_WAKE instead of re-entering s2idle
++ * with an unowned level source still asserted.
++ */
++static inline enum piano_spmi_irq_action
++piano_spmi_decide_action(bool pon_hit, bool rtc_hit, bool foreign_seen,
++    bool want_feed, bool *clear_pon, bool *disarm_rtc)
++{
++	if (pon_hit) {
++		*clear_pon = true;
++		*disarm_rtc = rtc_hit;
++		return PIANO_SPMI_ACT_PON_WAKE;
++	}
++	if (rtc_hit) {
++		*clear_pon = false;
++		*disarm_rtc = true;
++		if (want_feed && !foreign_seen) {
++			return PIANO_SPMI_ACT_RTC_FEED;
++		}
++		return PIANO_SPMI_ACT_RTC_WAKE;
++	}
++	*clear_pon = false;
++	*disarm_rtc = false;
++	return PIANO_SPMI_ACT_FOREIGN;
++}
++
++/* Packed v1 SDAM2 sleep forensics layout (8 bytes at PIANO_SLEEP_SDAM_OFFSET). */
++struct piano_sdam2_forensics {
++	uint16_t elapsed_s;
++	uint16_t poll_count;
++	uint16_t wake_irq;
++	uint8_t  reason;
++	uint8_t  flags;
++};
++
++static inline void
++piano_sdam2_decode(const uint8_t buf[8], uint8_t reason_mask,
++    struct piano_sdam2_forensics *out)
++{
++	out->elapsed_s  = (uint16_t)buf[0] | (uint16_t)((uint16_t)buf[1] << 8);
++	out->poll_count = (uint16_t)buf[2] | (uint16_t)((uint16_t)buf[3] << 8);
++	out->wake_irq   = (uint16_t)buf[4] | (uint16_t)((uint16_t)buf[5] << 8);
++	out->reason     = (uint8_t)(buf[6] & reason_mask);
++	out->flags      = buf[7];
++}
++
+ #endif /* _ARM64_PIANO_PDC_H_ */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -94,14 +94,42 @@
+     "SDAM2 sleep slot must not collide with Stage 0 stage@70..71, RTC@72..75, or alarm-log@76..7b");
+ 
+ static bool piano_sdam2_ready;
++static bool piano_sdam2_boot_valid;
++static bool piano_sdam2_boot_logged;
++static struct piano_sdam2_forensics piano_sdam2_boot;
+ 
+ static bool
+ piano_sdam2_ensure_ready(void)
+ {
+ 	if (!piano_sdam2_ready) {
+-		uint8_t probe = 0u;
+-		piano_sdam2_ready = piano_sdam_read8(PIANO_SDAM2_PPID, (uint8_t)PIANO_SLEEP_SDAM_OFFSET, &probe) == 0;
++		uint8_t raw[8] = { 0u };
++		if (piano_sdam_read8(PIANO_SDAM2_PPID, (uint8_t)PIANO_SLEEP_SDAM_OFFSET, &raw[0]) != 0) {
++			return false;
++		}
++		piano_sdam2_ready = true;
++		/* Snapshot the previous sleep's 8-byte forensics before this boot overwrites SDAM2. */
++		bool ok = true;
++		for (unsigned i = 1u; i < sizeof(raw); i++) {
++			if (piano_sdam_read8(PIANO_SDAM2_PPID, (uint8_t)(PIANO_SLEEP_SDAM_OFFSET + i), &raw[i]) != 0) {
++				ok = false;
++				break;
++			}
++		}
++		if (ok) {
++			piano_sdam2_decode(raw, (uint8_t)~PIANO_RESET_MASK, &piano_sdam2_boot);
++			piano_sdam2_boot_valid = true;
++		}
+ 	}
++	if (piano_sdam2_boot_valid && !piano_sdam2_boot_logged) {
++		piano_sdam2_boot_logged = true;
++		printf("piano-sleep: last sdam2 %#x: elapsed=%us polls=%u irq=%u reason=%u(%s) flags=%#x%s\n",
++		    (unsigned)PIANO_SLEEP_SDAM_OFFSET,
++		    piano_sdam2_boot.elapsed_s, piano_sdam2_boot.poll_count,
++		    piano_sdam2_boot.wake_irq, piano_sdam2_boot.reason,
++		    piano_s2idle_reason_name((int)piano_sdam2_boot.reason),
++		    piano_sdam2_boot.flags,
++		    (piano_sdam2_boot.flags & 0x10u) != 0u ? "" : " (legacy/empty)");
++	}
+ 	return piano_sdam2_ready;
+ }
+ 
+@@ -2210,6 +2238,7 @@
+ static bool piano_pdc_hall_armed, piano_pdc_pon_armed, piano_pdc_rtc_armed;
+ static bool piano_pdc_hall_rising;
+ static uint32_t piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi;
++static uint32_t piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails;
+ 
+ static void
+ piano_pdc_spi_handler(void *ctx __unused)
+@@ -2378,26 +2407,27 @@
+ static bool
+ piano_rtc_read_raw(uint32_t *secs_out)
+ {
+-	if (piano_rtc_read_apid < 0) {
+-		return false;
+-	}
+-	uint8_t val[4] = { 0, 0, 0, 0 };
+-	uint8_t lsb2 = 0u;
+-	if (piano_spmi_read(piano_rtc_read_apid, PIANO_RTC_READ_OFF, val, 4u) != 0 ||
+-	    piano_spmi_read(piano_rtc_read_apid, PIANO_RTC_READ_OFF, &lsb2, 1u) != 0) {
++	if (piano_rtc_read_apid < 0 || secs_out == NULL) {
+ 		return false;
+ 	}
+-	if (piano_rtc_needs_retry(val, lsb2)) {
+-		if (piano_spmi_read(piano_rtc_read_apid, PIANO_RTC_READ_OFF, val, 4u) != 0) {
++	/* Validate every sample across up to 3 carry-retry attempts (1 Hz counter tears at most once). */
++	for (unsigned attempt = 0u; attempt < 3u; attempt++) {
++		uint8_t val[4] = { 0, 0, 0, 0 };
++		uint8_t lsb2 = 0u;
++		if (piano_spmi_read(piano_rtc_read_apid, PIANO_RTC_READ_OFF, val, 4u) != 0 ||
++		    piano_spmi_read(piano_rtc_read_apid, PIANO_RTC_READ_OFF, &lsb2, 1u) != 0) {
+ 			return false;
+ 		}
++		if (!piano_rtc_needs_retry(val, lsb2)) {
++			*secs_out = piano_rtc_le32(val);
++			return true;
++		}
+ 	}
+-	*secs_out = piano_rtc_le32(val);
+-	return true;
++	return false;
+ }
+ 
+ static int
+-piano_qpnpint_config_edge_rising(int apid, volatile uint32_t *chnl, uint8_t irq_bit)
++piano_qpnpint_config_edge(int apid, volatile uint32_t *chnl, uint8_t irq_bit, uint32_t irq_type)
+ {
+ 	if (apid < 0 || chnl == NULL) {
+ 		return -1;
+@@ -2406,28 +2436,35 @@
+ 	if (piano_spmi_read(apid, PIANO_QPNPINT_SET_TYPE, t, 3u) != 0) {
+ 		return -1;
+ 	}
+-	t[0] |= irq_bit;
+-	t[1] |= irq_bit;
+-	t[2] &= (uint8_t)~irq_bit;
++	piano_qpnpint_apply_edge(t, irq_bit, irq_type);
+ 	return piano_spmi_write(chnl, PIANO_QPNPINT_SET_TYPE, t, 3u);
+ }
+ 
+-static void
+-piano_qpnpint_unmask(int apid, volatile uint32_t *chnl, uint8_t irq_bit)
++static void piano_qpnpint_mask_clear(volatile uint32_t *chnl, uint8_t irq_bit);
++
++static int
++piano_qpnpint_unmask(int apid, volatile uint32_t *chnl, uint8_t irq_bit, uint8_t *en_rb_out)
+ {
+ 	if (apid < 0 || chnl == NULL) {
+-		return;
++		return -1;
+ 	}
+ 	chnl[PIANO_SPMI_PIC_ACC_ENABLE >> 2] = PIANO_SPMI_PIC_ACC_EN_BIT;
+ 	chnl[PIANO_SPMI_PIC_IRQ_CLEAR >> 2] = irq_bit;
+ 	__builtin_arm_dsb(DSB_SY);
+-	uint8_t en = 0u;
+-	if (piano_spmi_read(apid, PIANO_QPNPINT_EN_SET, &en, 1u) != 0 || (en & irq_bit) == 0u) {
+-		const uint8_t pair[2] = { irq_bit, irq_bit }; /* LATCHED_CLR then EN_SET */
+-		(void)piano_spmi_write(chnl, PIANO_QPNPINT_LATCHED_CLR, pair, 2u);
+-	} else {
+-		(void)piano_spmi_write(chnl, PIANO_QPNPINT_LATCHED_CLR, &irq_bit, 1u);
++	const uint8_t pair[2] = { irq_bit, irq_bit }; /* LATCHED_CLR (+0x14), EN_SET (+0x15) */
++	if (piano_spmi_write(chnl, PIANO_QPNPINT_LATCHED_CLR, pair, 2u) != 0) {
++		return -1;
+ 	}
++	uint8_t en_rb = 0u;
++	if (piano_spmi_read(apid, PIANO_QPNPINT_EN_SET, &en_rb, 1u) != 0 || (en_rb & irq_bit) == 0u) {
++		/* Never leave EN_SET / PIC enabled in HW when software considers the line unarmed. */
++		piano_qpnpint_mask_clear(chnl, irq_bit);
++		return -1;
++	}
++	if (en_rb_out != NULL) {
++		*en_rb_out = en_rb;
++	}
++	return 0;
+ }
+ 
+ static void
+@@ -2583,6 +2620,8 @@
+ static uint32_t piano_rtc_final_s;   /* RTC second of piano-sleep-max wake; 0 means none */
+ #define PIANO_RTC_FEED   (-1)        /* piano_handle_spmi_irq: feed alarm fired; stay suspended */
+ 
++static void piano_rtc_alarm_disarm(void);
++
+ /* Program the PMK8550 RTC alarm (PPID 0x062) for the next WDT feed or final wake, whichever is sooner. */
+ static bool
+ piano_rtc_alarm_next(uint32_t now_s)
+@@ -2598,20 +2637,29 @@
+ 		(uint8_t)((target_s >> 16) & 0xffu),
+ 		(uint8_t)((target_s >> 24) & 0xffu),
+ 	};
+-	uint8_t ctrl = 0u, ctrl2 = 0u;
++	uint8_t ctrl = 0u, ctrl2 = 0u, ctrl_rb = 0u, rw_rb[4] = { 0u }, en_rb = 0u;
++	uint32_t now_after = 0u;
+ 	if (piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0 ||
+ 	    piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) != 0 ||
+-	    piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_RW_OFF, target_le, 4u) != 0) {
+-		return false;
++	    piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_RW_OFF, target_le, 4u) != 0 ||
++	    piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_RW_OFF, rw_rb, 4u) != 0) {
++		goto fail;
+ 	}
+ 	ctrl2 &= (uint8_t)~PIANO_RTC_ALARM_CLR_BIT;
+ 	ctrl |= PIANO_RTC_ALARM_EN_BIT;
+-	(void)piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
+-	if (piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0) {
+-		return false;
+-	}
+-	piano_qpnpint_unmask(piano_rtc_alarm_apid, piano_rtc_alarm_chnl, PIANO_RTC_ALARM_IRQ_BIT);
++	if (piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) != 0 ||
++	    piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0 ||
++	    piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL_OFF, &ctrl_rb, 1u) != 0 ||
++	    piano_qpnpint_unmask(piano_rtc_alarm_apid, piano_rtc_alarm_chnl, PIANO_RTC_ALARM_IRQ_BIT, &en_rb) != 0 ||
++	    !piano_rtc_read_raw(&now_after) ||
++	    !piano_rtc_alarm_verify(target_s, rw_rb, ctrl_rb, en_rb, PIANO_RTC_ALARM_IRQ_BIT, now_after)) {
++		goto fail;
++	}
+ 	return true;
++fail:
++	piano_pdc_rtc_arm_fails++;
++	piano_rtc_alarm_disarm();
++	return false;
+ }
+ 
+ static void
+@@ -2642,8 +2690,9 @@
+ 	}
+ 	if (piano_pdc_spmi_attached) {
+ 		if ((b->src & PIANO_SRC_POWER) != 0u && piano_pon_chnl != NULL &&
+-		    piano_qpnpint_config_edge_rising(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT) == 0) {
+-			piano_qpnpint_unmask(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
++		    piano_qpnpint_config_edge(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT,
++		    PIANO_PON_PWRKEY_IRQ_TYPE) == 0 &&
++		    piano_qpnpint_unmask(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT, NULL) == 0) {
+ 			piano_pdc_pon_armed = true;
+ 		}
+ 		/*
+@@ -2655,14 +2704,9 @@
+ 		if ((piano_sleep_max_s != 0u || piano_wdt_on) && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
+ 			uint32_t now_s = 0u;
+ 			if (piano_rtc_read_raw(&now_s) &&
+-			    piano_qpnpint_config_edge_rising(piano_rtc_alarm_apid, piano_rtc_alarm_chnl,
+-			    PIANO_RTC_ALARM_IRQ_BIT) == 0) {
+-				if (piano_sleep_max_s != 0u) {
+-					const uint32_t end_s = now_s + piano_sleep_max_s;
+-					piano_rtc_final_s = (end_s != 0u) ? end_s : 1u;
+-				} else {
+-					piano_rtc_final_s = 0u;
+-				}
++			    piano_qpnpint_config_edge(piano_rtc_alarm_apid, piano_rtc_alarm_chnl,
++			    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_TYPE) == 0) {
++				piano_rtc_final_s = piano_s2idle_rtc_final(now_s, piano_sleep_max_s);
+ 				piano_pdc_rtc_armed = piano_rtc_alarm_next(now_s);
+ 			}
+ 		}
+@@ -3254,30 +3298,48 @@
+ 	    piano_pdc_rtc_armed ? piano_rtc_alarm_apid : -1, rtc_sts,
+ 	    piano_pdc_pon_armed ? piano_pon_apid : -1, pon_sts,
+ 	    &rtc_hit, &pon_hit, &foreign);
+-	if (rtc_hit) {
+-		piano_pdc_rtc_irqs++;
++	uint32_t now_s = 0u;
++	const bool want_feed = !pon_hit && rtc_hit && !foreign && piano_wdt_on &&
++	    piano_rtc_read_raw(&now_s) &&
++	    piano_s2idle_rtc_is_feed(now_s, piano_rtc_final_s, piano_wdt_on);
++	bool clear_pon = false, disarm_rtc = false;
++	const enum piano_spmi_irq_action act = piano_spmi_decide_action(
++	    pon_hit, rtc_hit, foreign, want_feed, &clear_pon, &disarm_rtc);
++	if (disarm_rtc) {
+ 		piano_rtc_alarm_disarm();
+-		uint32_t now_s = 0u;
+-		const bool feed = piano_wdt_on && piano_rtc_read_raw(&now_s) &&
+-		    piano_s2idle_rtc_is_feed(now_s, piano_rtc_final_s, piano_wdt_on) &&
+-		    piano_rtc_alarm_next(now_s);
+-		__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+-		__builtin_arm_isb(ISB_SY);
+-		return feed ? PIANO_RTC_FEED : PIANO_WAKE_TIMER;
+ 	}
+-	if (pon_hit) {
++	if (clear_pon) {
+ 		piano_pdc_pon_irqs++;
+ 		piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
+ 		__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+ 		__builtin_arm_isb(ISB_SY);
+ 		return PIANO_WAKE_POWER_KEY;
++	}
++	if (act == PIANO_SPMI_ACT_RTC_FEED || act == PIANO_SPMI_ACT_RTC_WAKE) {
++		piano_pdc_rtc_irqs++;
++		bool feed = (act == PIANO_SPMI_ACT_RTC_FEED) && piano_rtc_alarm_next(now_s);
++		if (feed && piano_pdc_pon_armed && piano_pon_chnl != NULL &&
++		    (piano_pon_chnl[PIANO_SPMI_PIC_IRQ_STATUS >> 2] & PIANO_PON_PWRKEY_IRQ_BIT) != 0u) {
++			/* Power key asserted during RTC feed re-arm: wake immediately instead of sleeping. */
++			piano_rtc_alarm_disarm();
++			piano_pdc_pon_irqs++;
++			piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
++			__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
++			__builtin_arm_isb(ISB_SY);
++			return PIANO_WAKE_POWER_KEY;
++		}
++		if (feed) {
++			piano_pdc_rtc_feeds++;
++		}
++		__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
++		__builtin_arm_isb(ISB_SY);
++		return feed ? PIANO_RTC_FEED : PIANO_WAKE_TIMER;
+ 	}
+ 	/* Foreign SPMI APID: never clear or misattribute; disable our line before EOI to prevent a level storm. */
+ 	piano_pdc_foreign_spmi++;
+ 	(void)armcpu_spi_set_enabled(PIANO_PDC_SPMI_INTID, false);
+ 	__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+ 	__builtin_arm_isb(ISB_SY);
+-	(void)foreign;
+ 	return PIANO_WAKE_IRQ;
+ }
+ 
+@@ -4162,12 +4224,28 @@
+ 		    piano_rpmh_flush_busy, piano_rpmh_flush_err, piano_rpmh_cache.adsp_handover_done ? 1 : 0));
+ 	}
+ 	if (n < len) {
+-		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-		    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u); sdam2 %#x (%s)",
+-		    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
+-		    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
+-		    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
+-		    (unsigned)PIANO_SLEEP_SDAM_OFFSET, piano_sdam2_ensure_ready() ? "ready" : "off"));
++		const bool sdam_ok = piano_sdam2_ensure_ready();
++		if (piano_sdam2_boot_valid) {
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++			    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u, rtc_feeds:%u rtc_fail:%u); "
++			    "sdam2 %#x (%s, prev e:%us p:%u q:%u r:%u f:%#x)",
++			    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
++			    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
++			    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
++			    piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails,
++			    (unsigned)PIANO_SLEEP_SDAM_OFFSET, sdam_ok ? "ready" : "off",
++			    piano_sdam2_boot.elapsed_s, piano_sdam2_boot.poll_count,
++			    piano_sdam2_boot.wake_irq, piano_sdam2_boot.reason, piano_sdam2_boot.flags));
++		} else {
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++			    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u, rtc_feeds:%u rtc_fail:%u); "
++			    "sdam2 %#x (%s, prev none)",
++			    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
++			    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
++			    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
++			    piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails,
++			    (unsigned)PIANO_SLEEP_SDAM_OFFSET, sdam_ok ? "ready" : "off"));
++		}
+ 	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+@@ -4234,6 +4312,8 @@
+ 	piano_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+ 	const uint32_t level = piano_sleep_level();
+ 	piano_pm_domains_setup((int)level);
++	/* Read and log the previous sleep's SDAM2 forensics before any new suspend overwrites it. */
++	(void)piano_sdam2_ensure_ready();
+ 	piano_wdt_call = thread_call_allocate_with_options(piano_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	piano_sleep_on = true;
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -478,7 +478,26 @@
+ 	}
+ 	return feed_target;
+ }
++
++#define PIANO_S2IDLE_RTC_MAX_DELTA_S 0x7ffffffeu /* INT32_MAX - 1 so 0->1 bump never flips signed delta */
+ 
++/*
++ * Compute the non-zero RTC second for piano-sleep-max, clamping max_s to
++ * INT32_MAX - 1 so signed modular comparisons stay monotonic even after 0->1.
++ */
++static inline uint32_t
++piano_s2idle_rtc_final(uint32_t now_s, uint32_t max_s)
++{
++	if (max_s == 0u) {
++		return 0u;
++	}
++	if (max_s > PIANO_S2IDLE_RTC_MAX_DELTA_S) {
++		max_s = PIANO_S2IDLE_RTC_MAX_DELTA_S;
++	}
++	const uint32_t end_s = now_s + max_s;
++	return (end_s != 0u) ? end_s : 1u;
++}
++
+ /* True if an RTC alarm firing at now_s is an intermediate WDT feed rather than the final wake. */
+ static inline bool
+ piano_s2idle_rtc_is_feed(uint32_t now_s, uint32_t final_s, bool feeding)

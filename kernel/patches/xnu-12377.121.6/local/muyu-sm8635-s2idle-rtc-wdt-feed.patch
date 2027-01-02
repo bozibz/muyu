@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 11:20:00 +0800
+Subject: [PATCH] arm64: feed s2idle Gunyah watchdog from PMK8550 RTC alarm
+
+During CX collapse a per-CPU vtimer PPI does not wake the SoC, so the
+32 s Gunyah watchdog (bark 30 s, bite 32 s) can reset the tablet before
+the first s2idle poll. On SM8635 (muyu-live-fdt.dtb):
+- pmk8550@0/rtc@6100 (qcom,pmk8350-rtc): reg = <0x6100 0x6200>
+  ("rtc" PPID 0x061, "alarm" PPID 0x062), IRQ = <0x0 0x62 0x1 0x1>.
+- spmi0_bus@c42d000: interrupts-extended = <pdc 1 IRQ_TYPE_LEVEL_HIGH>
+  -> SM8635 qcom,pdc-ranges <0 480 94> -> GIC INTID 513.
+- sdam@7100 (PPID 0x071): stock restart@48, wr_thermal-flag@58,
+  alarm-log@76..0x7b; default PIANO_SLEEP_SDAM_OFFSET 0x50..0x57 is
+  verified disjoint via _Static_asserts.
+
+Clean-room adaptation (mechanism only; zero GPL code copied):
+- Add wrap-safe piano_s2idle_rtc_target() and piano_s2idle_rtc_is_feed()
+  in osfmk/arm64/piano_s2idle_policy.h (feed clamped to <= 20 s).
+- Under the existing opt-in PDC gate (piano-sleep-pdc=1), arm the RTC
+  alarm for each 10 s Gunyah WDT feed while piano_wdt_on, or for
+  piano-sleep-max when sooner. On re-arm failure while piano_wdt_on,
+  fall back to PIANO_WAKE_TIMER rather than risking a watchdog bite.
+- Set SDAM2 forensics flags bit 5 (0x20) after the first idle returns.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/piano_pm.c            | 105 +++++++++++++++++++++++++++++---------
+ osfmk/arm64/piano_s2idle_policy.h |  43 ++++++++++++++++
+ 2 files changed, 125 insertions(+), 23 deletions(-)
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index d799e0c..76502ae 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -81,6 +81,17 @@ _Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+ #ifndef PIANO_SLEEP_SDAM_OFFSET
+ #define PIANO_SLEEP_SDAM_OFFSET 0x50u
+ #endif
++#define PIANO_SLEEP_SDAM_END (PIANO_SLEEP_SDAM_OFFSET + 8u)
++_Static_assert(PIANO_SLEEP_SDAM_OFFSET >= 0x40u && PIANO_SLEEP_SDAM_END <= 0x80u,
++    "SDAM2 sleep slot must stay within PMK8550 sdam@7100 user range [0x40, 0x80)");
++_Static_assert(PIANO_SLEEP_SDAM_END <= 0x48u || PIANO_SLEEP_SDAM_OFFSET >= 0x4cu,
++    "SDAM2 sleep slot must not collide with stock restart@48 or Stage 0 request 0x4a..0x4b");
++_Static_assert(PIANO_SLEEP_SDAM_END <= 0x58u || PIANO_SLEEP_SDAM_OFFSET >= 0x59u,
++    "SDAM2 sleep slot must not collide with live-FDT wr_thermal-flag@58");
++_Static_assert(PIANO_SLEEP_SDAM_END <= 0x62u || PIANO_SLEEP_SDAM_OFFSET >= 0x66u,
++    "SDAM2 sleep slot must not collide with host trace 0x62..0x65");
++_Static_assert(PIANO_SLEEP_SDAM_END <= 0x70u || PIANO_SLEEP_SDAM_OFFSET >= 0x7cu,
++    "SDAM2 sleep slot must not collide with Stage 0 stage@70..71, RTC@72..75, or alarm-log@76..7b");
+ 
+ static bool piano_sdam2_ready;
+ 
+@@ -2479,6 +2490,40 @@ piano_sleep_hw_setup(void)
+ 	    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0);
+ }
+ 
++static uint32_t piano_rtc_final_s;   /* RTC second of piano-sleep-max wake; 0 means none */
++#define PIANO_RTC_FEED   (-1)        /* piano_handle_spmi_irq: feed alarm fired; stay suspended */
++
++/* Program the PMK8550 RTC alarm (PPID 0x062) for the next WDT feed or final wake, whichever is sooner. */
++static bool
++piano_rtc_alarm_next(uint32_t now_s)
++{
++	const uint32_t target_s = piano_s2idle_rtc_target(now_s, piano_rtc_final_s,
++	    piano_wdt_on, PIANO_S2IDLE_RTC_FEED_S);
++	if (target_s == 0u) {
++		return false;
++	}
++	const uint8_t target_le[4] = {
++		(uint8_t)(target_s & 0xffu),
++		(uint8_t)((target_s >> 8) & 0xffu),
++		(uint8_t)((target_s >> 16) & 0xffu),
++		(uint8_t)((target_s >> 24) & 0xffu),
++	};
++	uint8_t ctrl = 0u, ctrl2 = 0u;
++	if (piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0 ||
++	    piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) != 0 ||
++	    piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_RW_OFF, target_le, 4u) != 0) {
++		return false;
++	}
++	ctrl2 &= (uint8_t)~PIANO_RTC_ALARM_CLR_BIT;
++	ctrl |= PIANO_RTC_ALARM_EN_BIT;
++	(void)piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
++	if (piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0) {
++		return false;
++	}
++	piano_qpnpint_unmask(piano_rtc_alarm_apid, piano_rtc_alarm_chnl, PIANO_RTC_ALARM_IRQ_BIT);
++	return true;
++}
++
+ static void
+ piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
+ {
+@@ -2511,31 +2556,24 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
+ 			piano_qpnpint_unmask(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
+ 			piano_pdc_pon_armed = true;
+ 		}
+-		if (piano_sleep_max_s != 0u && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
++		/*
++		 * On SM8635, the PMK8550 RTC alarm (PPID 0x062, routed via spmi0_bus PDC pin 1 -> GIC INTID 513)
++		 * survives CX collapse whereas a per-CPU vtimer PPI does not. Arm it for piano-sleep-max and,
++		 * while the 32 s Gunyah watchdog is enabled, for each 10 s feed before that.
++		 */
++		piano_rtc_final_s = 0u;
++		if ((piano_sleep_max_s != 0u || piano_wdt_on) && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
+ 			uint32_t now_s = 0u;
+ 			if (piano_rtc_read_raw(&now_s) &&
+ 			    piano_qpnpint_config_edge_rising(piano_rtc_alarm_apid, piano_rtc_alarm_chnl,
+ 			    PIANO_RTC_ALARM_IRQ_BIT) == 0) {
+-				uint32_t target_s = now_s + piano_sleep_max_s;
+-				const uint8_t target_le[4] = {
+-					(uint8_t)(target_s & 0xffu),
+-					(uint8_t)((target_s >> 8) & 0xffu),
+-					(uint8_t)((target_s >> 16) & 0xffu),
+-					(uint8_t)((target_s >> 24) & 0xffu),
+-				};
+-				uint8_t ctrl = 0u, ctrl2 = 0u;
+-				if (piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) == 0 &&
+-				    piano_spmi_read(piano_rtc_alarm_apid, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) == 0 &&
+-				    piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_RW_OFF, target_le, 4u) == 0) {
+-					ctrl2 &= (uint8_t)~PIANO_RTC_ALARM_CLR_BIT;
+-					ctrl |= PIANO_RTC_ALARM_EN_BIT;
+-					(void)piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
+-					if (piano_spmi_write(piano_rtc_alarm_chnl, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1u) == 0) {
+-						piano_qpnpint_unmask(piano_rtc_alarm_apid, piano_rtc_alarm_chnl,
+-						    PIANO_RTC_ALARM_IRQ_BIT);
+-						piano_pdc_rtc_armed = true;
+-					}
++				if (piano_sleep_max_s != 0u) {
++					const uint32_t end_s = now_s + piano_sleep_max_s;
++					piano_rtc_final_s = (end_s != 0u) ? end_s : 1u;
++				} else {
++					piano_rtc_final_s = 0u;
+ 				}
++				piano_pdc_rtc_armed = piano_rtc_alarm_next(now_s);
+ 			}
+ 		}
+ 		if (piano_pdc_pon_armed || piano_pdc_rtc_armed) {
+@@ -2958,9 +2996,13 @@ piano_handle_spmi_irq(void)
+ 	if (rtc_hit) {
+ 		piano_pdc_rtc_irqs++;
+ 		piano_rtc_alarm_disarm();
++		uint32_t now_s = 0u;
++		const bool feed = piano_wdt_on && piano_rtc_read_raw(&now_s) &&
++		    piano_s2idle_rtc_is_feed(now_s, piano_rtc_final_s, piano_wdt_on) &&
++		    piano_rtc_alarm_next(now_s);
+ 		__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+ 		__builtin_arm_isb(ISB_SY);
+-		return PIANO_WAKE_TIMER;
++		return feed ? PIANO_RTC_FEED : PIANO_WAKE_TIMER;
+ 	}
+ 	if (pon_hit) {
+ 		piano_pdc_pon_irqs++;
+@@ -3061,6 +3103,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	uint32_t rpmh0[3] = { 0u, 0u, 0u };
+ 	piano_rpmh_read_counts(rpmh0);
+ 	uint64_t pinged = start;
++	uint8_t came_back = 0u;
+ 	int reason = 0;
+ 	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = piano_sleep_last_ipcc = 0;
+ 	piano_sdam2_write_forensics(0u, 0u, 0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
+@@ -3079,7 +3122,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			piano_wdt_ping();
+ 			pinged = now;
+ 			piano_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)piano_sleep_last_polls,
+-			    0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
++			    0u, 0, piano_sdam2_collapse_flags(rpmh0, false) | came_back);
+ 		}
+ 		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+@@ -3094,6 +3137,13 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		uint64_t abs = mach_absolute_time();
+ 		int l = piano_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
+ 		int actual = piano_idle_do_ext(cdp, pc, l, param, piano_counter(), false, piano_sleep_pd != 0);
++		if (came_back == 0u) {
++			/* SDAM2 forensics flags bit 5: the first idle in this loop returned. */
++			came_back = PIANO_S2IDLE_SDAM_CAME_BACK;
++			piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq),
++			    (uint32_t)piano_sleep_last_polls, 0u, 0,
++			    piano_sdam2_collapse_flags(rpmh0, false) | came_back);
++		}
+ 		if (actual >= 0 && actual < PIANO_IDLE_LEVELS) {
+ 			os_atomic_inc(&piano_sleep_state_entries[actual], relaxed);
+ 		}
+@@ -3112,6 +3162,15 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			}
+ 		} else if (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed)) {
+ 			int wr = piano_handle_spmi_irq();
++			if (wr == PIANO_RTC_FEED) {
++				piano_sleep_last_polls++;
++				piano_wdt_ping();
++				pinged = piano_counter();
++				piano_sdam2_write_forensics((uint32_t)((pinged - start) / frq),
++				    (uint32_t)piano_sleep_last_polls, 0u, 0,
++				    piano_sdam2_collapse_flags(rpmh0, false) | came_back);
++				continue;
++			}
+ 			if (wr == PIANO_WAKE_IRQ) {
+ 				piano_sleep_last_irq = id;
+ 			}
+@@ -3127,7 +3186,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	}
+ 	const uint32_t exit_irq = (reason == PIANO_WAKE_IRQ) ? piano_sleep_last_irq : 0u;
+ 	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls,
+-	    exit_irq, reason, piano_sdam2_collapse_flags(rpmh0, true));
++	    exit_irq, reason, piano_sdam2_collapse_flags(rpmh0, true) | came_back);
+ 	return reason;
+ }
+ 
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index e997a77..95e3a1f 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -442,4 +442,47 @@ piano_s2idle_bcm_all_allowed(uint32_t bcm_all_gate)
+ 	return bcm_all_gate == 1u;
+ }
+ 
++/* ---- 6. PMIC RTC alarm feeding the 32 s Gunyah WDT during s2idle ---- */
++
++#define PIANO_S2IDLE_RTC_FEED_S      10u /* Gunyah WDT bark 30 s / bite 32 s */
++#define PIANO_S2IDLE_RTC_FEED_MAX_S  20u /* upper bound with >= 10 s bark margin */
++#define PIANO_S2IDLE_SDAM_CAME_BACK  0x20u /* SDAM2 forensics flags bit 5: first idle returned */
++
++/*
++ * Return the next PMK8550 RTC alarm second for s2idle:
++ * - While feeding the Gunyah WDT (feeding == true), pick the earlier of
++ *   now_s + clamped(feed_s) and final_s (0 means no piano-sleep-max deadline).
++ * - While not feeding, arm final_s directly (0 means nothing to arm).
++ * - Uses wrap-safe signed 32-bit modular delta; returns 0 if final_s is already due.
++ */
++static inline uint32_t
++piano_s2idle_rtc_target(uint32_t now_s, uint32_t final_s, bool feeding, uint32_t feed_s)
++{
++	const bool has_final = (final_s != 0u);
++	if (has_final && (int32_t)(final_s - now_s) <= 0) {
++		return 0u;
++	}
++	if (!feeding) {
++		return final_s;
++	}
++	if (feed_s == 0u) {
++		feed_s = PIANO_S2IDLE_RTC_FEED_S;
++	} else if (feed_s > PIANO_S2IDLE_RTC_FEED_MAX_S) {
++		feed_s = PIANO_S2IDLE_RTC_FEED_MAX_S;
++	}
++	const uint32_t raw_target = now_s + feed_s;
++	const uint32_t feed_target = (raw_target != 0u) ? raw_target : 1u;
++	if (has_final && (int32_t)(final_s - feed_target) <= 0) {
++		return final_s;
++	}
++	return feed_target;
++}
++
++/* True if an RTC alarm firing at now_s is an intermediate WDT feed rather than the final wake. */
++static inline bool
++piano_s2idle_rtc_is_feed(uint32_t now_s, uint32_t final_s, bool feeding)
++{
++	return feeding && (final_s == 0u || (int32_t)(final_s - now_s) > 0);
++}
++
+ #endif /* PIANO_S2IDLE_POLICY_H */

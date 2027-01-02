@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 00:33:55 +0800
+Subject: [PATCH] arm: skip panic-region writes on console-only boots
+
+Co-Authored-By: gpt-6.2-astra <noreply@openai.com>
+
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index be2252c..c819599 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -939,6 +939,12 @@ void
+ SavePanicInfo(
+ 	const char *message, __unused void *panic_data, uint64_t panic_options, const char* panic_initiator)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* This platform can boot with only a persistent console. */
++	if (!gPanicBase) {
++		return;
++	}
++#endif
+ 	/*
+ 	 * This should be initialized by the time we get here, but
+ 	 * if it is not, asserting about it will be of no use (it will
+@@ -1014,6 +1020,12 @@ paniclog_flush()
+ {
+ 	unsigned int panicbuf_length = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* This platform can boot with only a persistent console. */
++	if (!gPanicBase) {
++		return;
++	}
++#endif
+ 	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);
+ 	if (!debug_buf_ptr || !panicbuf_length) {
+ 		return;
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index c4ef89f..d5abd4e 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -746,8 +746,8 @@ PE_update_panicheader_nestedpanic()
+ 	 * if the panic header pointer is bogus (e.g. someone stomped on it) then bail.
+ 	 */
+ 	if (!panic_info) {
+-		/* if this happens in development then blow up bigly */
+-		assert(panic_info);
++		/* A missing header is unexpected only when a region was mapped. */
++		assert(!gPanicBase);
+ 		return;
+ 	}
+ 

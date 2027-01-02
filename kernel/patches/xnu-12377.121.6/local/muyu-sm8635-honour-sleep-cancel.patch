@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 11:22:00 +0800
+Subject: [PATCH] arm64: honour driver sleep cancel without a boot argument
+
+A driver that cannot participate in a system sleep cancels it through
+piano_s2idle_cancel() or IOPMrootDomain's "piano-sleep-cancel".
+Previously that request was refused unless piano-sleep-cancel=1 was
+passed on the command line, letting suspend continue into a driver
+that had vetoed it.
+
+Clean-room adaptation (mechanism only; zero GPL code copied):
+always honour driver sleep cancels whenever piano-sleep=1 manages
+system sleep, removing the piano-sleep-cancel boot-arg gate. Requests
+outside the sleep window or after freeze remain refused and logged.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ iokit/Kernel/IOPMrootDomain.cpp   |  4 ++--
+ osfmk/arm64/piano_pm.c            | 26 ++++++++++----------------
+ osfmk/arm64/piano_pm.h            |  4 ++--
+ osfmk/arm64/piano_s2idle_policy.h |  4 ++--
+ 4 files changed, 16 insertions(+), 22 deletions(-)
+---
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 16fa218..032c9df 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -536,7 +536,7 @@ extern "C" bool piano_sleep_enabled(void);
+ extern "C" int piano_s2idle_last_reason(void);
+ extern "C" const char *piano_s2idle_reason_name(int reason);
+ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
+-/* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
++/* k27 0064: a driver's cancel of the suspend in progress */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+ extern "C" void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ extern "C" void piano_s2idle_lid_opened(void);
+@@ -10054,7 +10054,7 @@ IOPMrootDomain::callPlatformFunction(
+ 	/*
+ 	 * piano (k27 0064): a driver's cancel of the suspend in progress, without linking the kernel's piano_s2idle_cancel:
+ 	 * param1 = its name, param2 = the reason (C strings). Success: this suspend will not happen; Unsupported: refused
+-	 * (piano-sleep-cancel=0, the sleep goes on); NotReady: no system sleep in progress; Busy: too late.
++	 * (no piano-sleep, the sleep goes on); NotReady: no system sleep in progress; Busy: too late.
+ 	 */
+ 	else if (functionName && functionName->isEqualTo("piano-sleep-cancel")) {
+ 		switch (piano_s2idle_cancel((const char *) param1, (const char *) param2)) {
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 76502ae..2e64524 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -3209,15 +3209,14 @@ piano_wait_power_release(bool *ipi)
+ 
+ /* ==== k27 0064 begin: a driver's cancel of the suspend in progress ==== */
+ /*
+- * piano-sleep-cancel=1: a driver that cannot take part in this sleep (its hardware would not go down, or not come back) asks
++ * A driver that cannot take part in this sleep (its hardware would not go down, or not come back) asks
+  * piano_s2idle_cancel(who, why), or IOPMrootDomain's callPlatformFunction("piano-sleep-cancel", who, why) without linking this
+  * kernel, during its kOff (setPowerState) or its PreSleep platform action. The suspend then does not happen: it returns before
+  * the park (or abandons the park, as for a CPU that does not park), the platform wake actions run, every driver is taken up
+  * again and the wake reason is "piano.cancelled". The window (piano_s2idle_policy.h) opens when the root domain starts taking
+- * the drivers down and shuts at the freeze; outside it, or without the argument, the request is refused, logged, and the sleep
+- * goes on as before. piano-sleep-cancel-test=N: the kernel itself asks, as a driver would, at PreSleep of suspend N.
++ * the drivers down and shuts at the freeze; outside it the request is refused, logged, and the sleep goes on as before.
++ * piano-sleep-cancel-test=N: the kernel itself asks, as a driver would, at PreSleep of suspend N.
+  */
+-static uint32_t piano_sleep_cancel_on;            /* piano-sleep-cancel=1 */
+ static uint32_t piano_sleep_cancel_test;          /* piano-sleep-cancel-test=N */
+ static struct piano_cancel piano_cancel;
+ static SIMPLE_LOCK_DECLARE(piano_cancel_lock, 0);
+@@ -3275,7 +3274,7 @@ piano_s2idle_cancel(const char *who, const char *why)
+ 		return PIANO_CANCEL_OFF;
+ 	}
+ 	boolean_t istate = piano_cancel_lock_take();
+-	const int r = piano_cancel_request(&piano_cancel, piano_sleep_cancel_on == 1, w, y);
++	const int r = piano_cancel_request(&piano_cancel, true, w, y);
+ 	const uint32_t attempt = piano_cancel.attempt, callers = piano_cancel.callers;
+ 	const uint64_t refused = piano_cancel.refused;
+ 	memcpy(first, piano_cancel.who, sizeof(first));
+@@ -3283,14 +3282,14 @@ piano_s2idle_cancel(const char *who, const char *why)
+ 	piano_cancel_lock_drop(istate);
+ 	if (r == PIANO_CANCEL_TAKEN) {
+ 		if (callers == 1) {
+-			printf("piano-sleep: suspend %u cancelled by %s: %s (piano-sleep-cancel=1): nothing is suspended, the system wakes\n",
++			printf("piano-sleep: suspend %u cancelled by %s: %s: nothing is suspended, the system wakes\n",
+ 			    attempt, first, first_why);
+ 		} else {
+ 			printf("piano-sleep: suspend %u: %s also asks to cancel (%s); already cancelled by %s\n", attempt, w, y, first);
+ 		}
+ 	} else if (piano_cancel_refusal_logged(refused)) {
+ 		printf("piano-sleep: %s asks to cancel the suspend (%s): %s (refusal %llu)\n", w, y, r == PIANO_CANCEL_OFF ?
+-		    "not honoured (piano-sleep-cancel=0): the sleep goes on" : r == PIANO_CANCEL_LATE ? "too late (the CPUs are frozen)" :
++		    "not honoured: the sleep goes on" : r == PIANO_CANCEL_LATE ? "too late (the CPUs are frozen)" :
+ 		    "no system sleep in progress", refused);
+ 	}
+ 	return r;
+@@ -3831,8 +3830,8 @@ piano_sleep_format(char *buf, size_t len)
+ 		}
+ 	}
+ 	if (n < len) {   /* k27 0064: the drivers' cancels; the island live or as read at boot */
+-		n += (size_t)snprintf(buf + n, len - n, "; driver cancels %s (%llu cancelled, %llu refused); ", piano_sleep_cancel_on == 1 ?
+-		    "on" : "off", piano_cancel.total, piano_cancel.refused);
++		n += (size_t)snprintf(buf + n, len - n, "; driver cancels %llu (%llu refused); ", piano_cancel.total,
++		    piano_cancel.refused);
+ 	}
+ 	if (n < len) {
+ 		n += piano_llcc_line(buf + n, len - n);
+@@ -3920,7 +3919,6 @@ piano_sleep_init(void)
+ 		piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+ 	}
+ 	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
+-	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
+ 	if (piano_sleep_poll_ms < 20) {
+ 		piano_sleep_poll_ms = 20;
+@@ -3957,13 +3955,9 @@ piano_sleep_init(void)
+ 	if (piano_llcc_live && piano_sleep_state >= 3 && level < 3) {
+ 		printf("piano-sleep: ss3 while suspended once the LLCC island reads reserved at a suspend's entry (piano-llcc-island-live=1)\n");
+ 	}
+-	if (piano_sleep_cancel_on == 1) {   /* k27 0064 */
+-		printf("piano-sleep: a driver may cancel the suspend in progress (piano-sleep-cancel=1): during its kOff or PreSleep, "
+-		    "IOPMrootDomain's \"piano-sleep-cancel\" or piano_s2idle_cancel()\n");
+-	}
+ 	if (piano_sleep_cancel_test != 0) {
+-		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller%s\n",
+-		    piano_sleep_cancel_test, piano_sleep_cancel_test, piano_sleep_cancel_on == 1 ? "" : " (refused: piano-sleep-cancel=0)");
++		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller\n",
++		    piano_sleep_cancel_test, piano_sleep_cancel_test);
+ 	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_sleep_init);
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index a7e813d..7f5560e 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -50,9 +50,9 @@ bool piano_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
+ /* IOPMrootDomain, once boot completed and after every wake: the park threads, piano-sleep-test's next request. */
+ void piano_sleep_system_up(void (*request_sleep)(void));
+ /*
+- * k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1; arm64/piano_s2idle_policy.h). During its kOff or
++ * k27 0064: a driver's cancel of the suspend in progress (arm64/piano_s2idle_policy.h). During its kOff or
+  * its PreSleep platform action; thread context. WHO / WHY (copied, at most 31 / 95 bytes) go to the console. Returns 0 when this
+- * suspend will not happen (asked now or before), 1 refused (piano-sleep-cancel=0 or no piano-sleep: the sleep goes on), 2 no
++ * suspend will not happen (asked now or before), 1 refused (no piano-sleep: the sleep goes on), 2 no
+  * system sleep in progress, 3 too late. Kexts that must not depend on this kernel ask IOPMrootDomain's callPlatformFunction(
+  * "piano-sleep-cancel", false, who, why, NULL, NULL) instead (kIOReturnSuccess, kIOReturnUnsupported, kIOReturnNotReady,
+  * kIOReturnBusy; an older kernel answers kIOReturnUnsupported).
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index edc4522..0ee610c 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -7,7 +7,7 @@
+  *    reserved" to the kernel. Live, the system state (ss3) is decided on a reading taken at that decision: the idle loop reads
+  *    the two words only when every other condition of ss3 already holds (the last CPU of all, its deadline, the latency holds),
+  *    and a suspend reads them at its entry for its level. A slice not reserved at the decision keeps ss3 out (cl5 instead).
+- * 2. A driver's cancel of the system sleep in progress (piano-sleep-cancel=1). The window opens when IOPMrootDomain starts to
++ * 2. A driver's cancel of the system sleep in progress. The window opens when IOPMrootDomain starts to
+  *    take the drivers down (willNotifyPowerChildren, the sleep state) and is opened again, keeping what was asked, when
+  *    IOCPUSleepKernel starts (before the platform sleep actions, the drivers' PreSleep); it shuts at the freeze, the last point
+  *    where another thread can run. A cancel inside the window makes 0062's suspend return at once (before the park), or abort
+@@ -121,7 +121,7 @@ piano_cancel_open(struct piano_cancel *c, uint32_t attempt, bool fresh, bool lid
+ 	c->why[0] = '\0';
+ }
+ 
+-/* A driver's request. ENABLED: piano-sleep-cancel=1. */
++/* A driver's request. ENABLED: system sleep is managed by piano-sleep. */
+ static inline int
+ piano_cancel_request(struct piano_cancel *c, bool enabled, const char *who, const char *why)
+ {

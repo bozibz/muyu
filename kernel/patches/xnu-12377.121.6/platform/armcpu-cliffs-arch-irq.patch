@@ -1,0 +1,84 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -16,6 +16,7 @@
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+ extern "C" void rtclock_intr (unsigned int);
++extern "C" void kprintf (const char *, ...) __printflike(1, 2);
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+ extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+ extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
+@@ -70,14 +71,17 @@
+ volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
+ }
+ // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
+-extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
++// Weak default definitions so static (-Wl,-static) XNU kernel link succeeds when optional board hooks are absent,
++// while any strong definition in the kernel overrides them.
++extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak)) = nullptr;
+ extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,
+-                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));
+-extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));
+-extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+-extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
+-extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+-extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
++                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak)) = nullptr;
++extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak)) = nullptr;
++extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak)) = 0;
++extern "C" volatile uint32_t native_external_display_active __attribute__((weak)) = 0;
++extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
++extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak));
++extern "C" bool sheng_sched_has_active_gpu_render (void) { return false; }
+ extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
+ extern "C" boolean_t ml_is_quiescing (void);
+ // osfmk/arm/model_dep.c: nonzero while a debugger rendezvous (DebuggerXCallEnter, every stackshot and panic) is open; set before
+@@ -498,6 +502,8 @@
+ volatile uint32_t armcpu_spi_unhandled_id = 0;
+ volatile uint64_t armcpu_spi_storm_count = 0;
+ volatile uint32_t armcpu_spi_storm_id = 0;
++volatile uint64_t armcpu_arch_unhandled = 0;   // SGIs/PPIs other than SGI 0 and timer PPI 27 (cliffs Gunyah hypervisor)
++volatile uint32_t armcpu_arch_unhandled_id = 0;
+ }
+ 
+ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+@@ -513,7 +519,9 @@
+   memcpy (&id, reg->getBytesNoCopy (), sizeof (id));
+   if (ml_get_cpu_number (id) != ml_get_boot_cpu_number ()) {
+     unsigned smp = 1;
+-    PE_parse_boot_argn ("smp", &smp, sizeof (smp));
++    if (!PE_parse_boot_argn ("smp", &smp, sizeof (smp))) {
++      PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
++    }
+     if (smp == 0 || ml_get_cpu_number (id) < 0 || ml_get_cpu_number (id) >= ARMCPU_SMP_SLOTS) {
+       return nullptr; // Secondary startup is enabled by default (override with smp=0).
+     }
+@@ -784,7 +792,9 @@
+   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
+   setCPUNumber (info.log_id);
+   unsigned smp = 1;
+-  PE_parse_boot_argn ("smp", &smp, sizeof (smp));
++  if (!PE_parse_boot_argn ("smp", &smp, sizeof (smp))) {
++    PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
++  }
+   gSmpWanted = smp != 0;
+   unsigned remote = 0;
+   PE_parse_boot_argn ("smp-gic", &remote, sizeof (remote));
+@@ -1379,7 +1389,14 @@
+           panic ("ArmCpu: unexpected architectural IRQ %llu", id);
+         }
+       } else {
+-        panic ("ArmCpu: unexpected architectural IRQ %llu", id);
++        // SM8635/cliffs: Gunyah raises hypervisor SGIs/PPIs (e.g. 13 or 7) that carry no work for XNU.
++        // Acknowledge them without panicking and log the first few occurrences.
++        armcpu_arch_unhandled = armcpu_arch_unhandled + 1;
++        armcpu_arch_unhandled_id = intid;
++        if (armcpu_arch_unhandled <= 8) {
++          kprintf ("ArmCpu: ignored architectural IRQ %u on cpu %u (%llu so far)\n", intid, logicalId,
++                   static_cast<unsigned long long> (armcpu_arch_unhandled));
++        }
+       }
+     }
+     armcpu_irq_phase = 6;

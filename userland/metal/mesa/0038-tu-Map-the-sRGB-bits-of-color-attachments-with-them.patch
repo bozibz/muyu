@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:02:49 +0800
+Subject: [PATCH] tu: Map the sRGB bits of color attachments with them
+
+RB_SRGB_CNTL and SP_SRGB_CNTL have a bit for each render target, and kept
+those of the attachments' own indices when
+vkCmdSetRenderingAttachmentLocations() moved them to other ones.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -947,7 +947,7 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
+ 
+    tu_crb crb = cs->crb(10 * MAX_RTS + 6);
+ 
+-   uint32_t written = 0;
++   uint32_t written = 0, srgb_cntl = 0;
+    for (uint32_t i = 0; i < subpass->color_count; ++i) {
+       uint32_t a = subpass->color_attachments[i].attachment;
+       unsigned remapped = cmd->vk.dynamic_graphics_state.cal.color_map[i];
+@@ -976,6 +976,9 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
+       if (remapped == 0)
+          mrt0_format = static_cast<enum a6xx_format>(iview->view.SP_PS_MRT_REG & 0xff);
+ 
++      if (subpass->srgb_cntl & (1u << i))
++         srgb_cntl |= 1u << remapped;
++
+       written |= 1u << remapped;
+    }
+ 
+@@ -1026,8 +1029,8 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
+       crb.add(SP_DITHER_CNTL(CHIP, .dword = dither_cntl));
+    }
+ 
+-   crb.add(A6XX_RB_SRGB_CNTL(.dword = subpass->srgb_cntl));
+-   crb.add(A6XX_SP_SRGB_CNTL(.dword = subpass->srgb_cntl));
++   crb.add(A6XX_RB_SRGB_CNTL(.dword = srgb_cntl));
++   crb.add(A6XX_SP_SRGB_CNTL(.dword = srgb_cntl));
+    unsigned layers = MAX2(fb->layers, util_logbase2(subpass->multiview_mask) + 1);
+    crb.add(GRAS_CL_ARRAY_SIZE(CHIP, layers - 1));
+ }

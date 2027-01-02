@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- After muyu-airportd-kick confirms adoption, verify or provision the daily Known Network
+     from /private/var/db/piano-wifi/profile and fall back to at most one CoreWLAN join. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.wifi-join</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/muyu-wifi-join</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/muyu-wifi-join.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/muyu-wifi-join.log</string>
+</dict>
+</plist>

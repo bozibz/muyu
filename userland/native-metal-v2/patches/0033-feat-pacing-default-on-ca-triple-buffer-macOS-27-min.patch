@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:38:28 +0800
+Subject: [PATCH 33/38] feat(pacing): default-on ca-triple-buffer & macOS 27
+ -minimumFrameTime ca-free-wakeup
+
+Port UniXNU/NativeMetal 5a3b1bf + 95d7462 and sqlsec/Snapdragon-Hackintosh
+d26a3e95 + febb8855:
+- Default-enable CA_FORCE_TRIPLE_BUFFERED_LATENCY unless ca-triple-buffer=0.
+- Keep WindowServer beginExternalUpdate:/finishExternalUpdate: hooks
+  always installed (decoupled from ca-free-wakeup).
+- Default-enable ca-free-wakeup unless ca-free-wakeup=0, reading per-display
+  -minimumFrameTime (handling 24 MHz host ticks and ns) to bypass macOS 27's
+  maximumRefreshRate == FLT_MAX stub while preserving 1000 us wakeLeadSec
+  and sysctl/vsync fallback.
+---
+ .../NativeAdrenoMetalV2.mm                    | 132 +++++++++++++++---
+ 1 file changed, 113 insertions(+), 19 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 94ff1f6..cd94d63 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3247,6 +3247,60 @@ static bool nm_v2_bootarg_set(const char *token) {
+ static std::atomic<uint64_t> gNmCaPanelSampleNs{0};
+ static std::atomic<uint32_t> gNmCaPanelHz{0};
+ 
++// Per-display ca-free-wakeup state + macOS 27 -minimumFrameTime refresh-rate decoding
++// (ported from sqlsec/Snapdragon-Hackintosh d26a3e95 + febb8855; bypasses macOS 27
++// maximumRefreshRate == FLT_MAX stub and handles both host ticks (24 MHz) and nanoseconds).
++static inline bool nm_v2_ca_valid_hz(double hz) {
++    return hz >= 30.0 && hz <= 240.0;
++}
++
++static inline double nm_v2_ca_refresh_from_min_frame_time(uint64_t frame, double ticksPerSecond) {
++    const double units[2] = { ticksPerSecond, 1e9 };
++    for (double unit : units) {
++        if (frame != 0ULL && unit > 0.0 && nm_v2_ca_valid_hz(unit / (double)frame)) {
++            return (double)frame / unit;
++        }
++    }
++    return 0.0;
++}
++
++static inline double nm_v2_ca_host_ticks_per_second(void) {
++    static const double sTicksPerSec = []() -> double {
++        mach_timebase_info_data_t base{};
++        if (mach_timebase_info(&base) == KERN_SUCCESS && base.numer != 0u) {
++            return 1e9 * (double)base.denom / (double)base.numer;
++        }
++        return 0.0;
++    }();
++    return sTicksPerSec;
++}
++
++struct NMV2CaDisplayWakeSlot {
++    std::atomic<uintptr_t> owner{0};
++    std::atomic<uint64_t> askedNs{0};
++    std::atomic<uint64_t> beganNs{0};
++    std::atomic<uint64_t> sampledNs{0};
++    std::atomic<double> refreshSec{0.0};
++    std::atomic<uint64_t> lastFrame{~0ULL};
++};
++
++static NMV2CaDisplayWakeSlot gNmCaWakeDisplays[16];
++
++static NMV2CaDisplayWakeSlot *nm_v2_ca_wake_slot_for(const void *obj) {
++    const uintptr_t key = reinterpret_cast<uintptr_t>(obj);
++    if (!key) return nullptr;
++    for (NMV2CaDisplayWakeSlot &slot : gNmCaWakeDisplays) {
++        uintptr_t owner = slot.owner.load(std::memory_order_acquire);
++        if (owner == key) return &slot;
++        if (owner == 0 &&
++            (slot.owner.compare_exchange_strong(owner, key, std::memory_order_acq_rel) ||
++             owner == key)) {
++            return &slot;
++        }
++    }
++    return nullptr;
++}
++
+ static uint32_t nm_v2_ca_panel_hz(uint64_t nowNs) {
+     uint64_t stamp = gNmCaPanelSampleNs.load(std::memory_order_relaxed);
+     if (nowNs - stamp >= 100000000ULL &&
+@@ -3313,8 +3367,8 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+ 
+-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
++    // 1. ca-triple-buffer (default on; opt-out with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
++    if (!nm_v2_bootarg_set("ca-triple-buffer=0")) {
+         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+         unsigned index = ~0u;
+@@ -3340,7 +3394,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+ 
+     // 2. Always hook CAWindowServerDisplay beginExternalUpdate / finishExternalUpdate so
+     // WindowServer RT commit offload (`_rtSubmitExecutor`) stays synchronized before frame handoff
+-    // regardless of whether `ca-free-wakeup=1` is passed in boot-args.
++    // regardless of whether `ca-free-wakeup=0` is passed in boot-args.
+     Class display = objc_getClass("CAWindowServerDisplay");
+     static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+@@ -3350,8 +3404,16 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+         method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+-            gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+-                                     std::memory_order_relaxed);
++            const uint64_t startNs = (askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs;
++            gNmCaUpdateBeganNs.store(startNs, std::memory_order_relaxed);
++            if (NMV2CaDisplayWakeSlot *slot = nm_v2_ca_wake_slot_for((__bridge const void *)selfObj)) {
++                const uint64_t dispAskedNs = slot->askedNs.load(std::memory_order_relaxed);
++                const uint64_t dispStartNs =
++                    (dispAskedNs && nowNs >= dispAskedNs && (nowNs - dispAskedNs) < 3000000ULL)
++                        ? dispAskedNs
++                        : nowNs;
++                slot->beganNs.store(dispStartNs, std::memory_order_relaxed);
++            }
+             nm_v2_ws_begin_external_update(nowNs);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+@@ -3397,8 +3459,10 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
+     }
+ 
+-    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
+-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
++    // 3. ca-free-wakeup (default on; opt-out with ca-free-wakeup=0) -> CAWindowServerDisplay
++    // nextWakeupTime early-wakeup phase hook using -minimumFrameTime (bypasses macOS 27
++    // maximumRefreshRate == FLT_MAX stub; falls back to live panel sysctl / vsync= boot-arg).
++    if (!nm_v2_bootarg_set("ca-free-wakeup=0")) {
+         char args[4096] = {};
+         size_t sz = sizeof(args) - 1;
+         unsigned hz = 120u;
+@@ -3414,9 +3478,14 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+                 if (val >= 30 && val <= 240) hz = (unsigned)val;
+             }
+         }
+-        const double refresh = 1.0 / (double)hz;
++        const double fallbackRefresh = 1.0 / (double)hz;
+         static SEL wakeSel = sel_registerName("nextWakeupTime");
++        static SEL minFrameSel = sel_registerName("minimumFrameTime");
++        static SEL displayIdSel = sel_registerName("displayId");
+         Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
++        Method minFrameM = display ? class_getInstanceMethod(display, minFrameSel) : nullptr;
++        const char *minFrameType = minFrameM ? method_getTypeEncoding(minFrameM) : nullptr;
++        const bool haveMinFrameTime = (minFrameType != nullptr && minFrameType[0] == 'Q');
+         if (!wake || !haveBegin || method_getTypeEncoding(wake)[0] != 'd') {
+             os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup skipped: CAWindowServerDisplay lacks %{public}s",
+                    !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
+@@ -3432,6 +3501,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+                 wakeLeadSec = (double)val * 1e-6;
+             }
+         }
++        const double ticksPerSec = nm_v2_ca_host_ticks_per_second();
+         gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+         static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
+@@ -3439,26 +3509,50 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+             gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
+             nm_v2_ca_refresh_live_toggles(nowNs);
++            NMV2CaDisplayWakeSlot *slot = nm_v2_ca_wake_slot_for((__bridge const void *)selfObj);
++            if (slot) {
++                slot->askedNs.store(nowNs, std::memory_order_relaxed);
++                if (haveMinFrameTime) {
++                    const uint64_t prevSampleNs = slot->sampledNs.load(std::memory_order_relaxed);
++                    if (nowNs - prevSampleNs >= 500000000ULL) {
++                        slot->sampledNs.store(nowNs, std::memory_order_relaxed);
++                        const uint64_t frame = reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(selfObj, minFrameSel);
++                        const double minRefresh = nm_v2_ca_refresh_from_min_frame_time(frame, ticksPerSec);
++                        if (slot->lastFrame.exchange(frame, std::memory_order_relaxed) != frame) {
++                            unsigned dispId = 0u;
++                            if ([selfObj respondsToSelector:displayIdSel]) {
++                                dispId = reinterpret_cast<unsigned (*)(id, SEL)>(objc_msgSend)(selfObj, displayIdSel);
++                            }
++                            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup display %u minFrameTime=%llu -> %.3f ms",
++                                   dispId, (unsigned long long)frame, minRefresh * 1e3);
++                        }
++                        slot->refreshSec.store(minRefresh, std::memory_order_relaxed);
++                    }
++                }
++            }
+             if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
+-            // Dynamically track live panel refresh rate (e.g. 144 Hz / 90 Hz / 60 Hz when boot-args
+-            // specifies vsync=120) instead of disabling ca-free-wakeup on non-120 Hz modes. During
+-            // ProMotion idle dips (< 60 Hz, e.g. 30/48/50 Hz), keep nominal `hz` so waking into a
+-            // high-refresh animation never paces at 30 Hz during the 100 ms sysctl cache window.
+-            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+-            const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
+-            const double effRefresh = 1.0 / (double)effHz;
+-            const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
++            double effRefresh = slot ? slot->refreshSec.load(std::memory_order_relaxed) : 0.0;
++            if (!(effRefresh > 0.0)) {
++                // Fallback when -minimumFrameTime is unavailable/zero: track live panel refresh rate
++                // via sysctl (clamped >= 60 Hz during ProMotion idle dips) or boot-arg vsync=.
++                const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
++                const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
++                effRefresh = 1.0 / (double)effHz;
++            }
++            const uint64_t beganNs = (slot && slot->beganNs.load(std::memory_order_relaxed) != 0ULL)
++                ? slot->beganNs.load(std::memory_order_relaxed)
++                : gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
+             if (grid <= 0.0 || !beganNs) return grid;
+             const double now = (double)nowNs * 1e-9;
+             const double start = (double)beganNs * 1e-9;
+-            if (now - start > 1.0) return grid;
++            if (now < start || now - start > 1.0) return grid;
+             const double due = start + effRefresh - wakeLeadSec;
+             const double ahead = start + 1.25 * effRefresh + 0.001;
+             if (now < due) return due < grid ? due : grid;
+             return now > ahead ? now : ahead;
+         }));
+-        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u, lead=%.2f ms)",
+-               refresh * 1e3, hz, wakeLeadSec * 1e3);
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (fallback=%.2f ms, hz=%u, minFrameTime=%{public}s, lead=%.2f ms)",
++               fallbackRefresh * 1e3, hz, haveMinFrameTime ? "yes" : "no", wakeLeadSec * 1e3);
+     }
+ }
+ #if TARGET_OS_OSX

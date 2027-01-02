@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:55:30 +0800
+Subject: [PATCH] Append early kernel console output to the ramoops console
+ zone
+
+Co-Authored-By: gpt-6.2-astra <noreply@openai.com>
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index f7f387e..01b5e3a 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -31,6 +31,7 @@ extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link
+ #include <debug.h>
+ 
+ #include <kern/assert.h>
++#include <console/serial_protos.h>
+ #include <kern/misc_protos.h>
+ #include <kern/monotonic.h>
+ #include <mach/vm_types.h>
+@@ -2354,6 +2355,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		cpu_l1_tte++;
+ 	}
+ 
++	/* The bootstrap VA allocator and its L3 tables now support ml_io_map. */
++	console_pstore_init();
++
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	/*
+ 	 * In this configuration, the bootstrap mappings (arm_vm_init) and
+diff --git a/osfmk/arm64/sptm/arm_init_sptm.c b/osfmk/arm64/sptm/arm_init_sptm.c
+index 2c8dc4c..23b6341 100644
+--- a/osfmk/arm64/sptm/arm_init_sptm.c
++++ b/osfmk/arm64/sptm/arm_init_sptm.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <console/serial_protos.h>
+ #include <arm64/lowglobals.h>
+ #include <kern/ecc.h>
+ #include <kern/timer_queue.h>
+@@ -1026,6 +1027,7 @@ arm_init(boot_args *args, sptm_bootstrap_args_xnu_t *sptm_boot_args)
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
+ 	arm_vm_init(xmaxmem, args);
++	console_pstore_init();
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 07fd9f0..9e6d556 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -44,6 +44,7 @@
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
+ #include <kern/thread.h>
++#include <kern/debug.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
+@@ -513,43 +514,49 @@ console_resume()
+ 	console_suspended = false;
+ }
+ 
+-/**
+- * Write a string of characters to the underlying video or serial console in a
+- * synchronized manner. By synchronizing access to a global console buffer, this
+- * prevents the serial output from appearing interleaved to the end user when
+- * multiple CPUs are outputting to the console at the same time.
+- *
+- * @note It's safe to call this function even before the console buffer has been
+- *       initialized. In that case, the data will be sent directly to the
+- *       underlying console with no buffering. This is the same for when the
+- *       console is suspended.
+- *
+- * @note disableConsoleOutput is to be used only by core console and init accessors
+- *       such as this function. Returns early if the serial output is disabled and
+- *       skips lock acquisition.
+- *
+- * @param str The string of characters to print.
+- * @param size The number of characters in `str` to print.
+- */
++/* Linux persistent_ram_buffer, shared with the firmware and boot loader. */
++#define PSTORE_SIG 0x43474244u
++#define PSTORE_EARLY_BYTES (32u * 1024u)
+ 
+-/*
+- * piano (k27 0055): pstore-console=<phys> [pstore-console-size=<bytes>, default 2 MiB; piano runs use 7 MiB, the whole cvp region] mirrors every console byte into a
+- * RAM mailbox that survives a reset (piano: cvp@9cb00000, read back from Ubuntu with /dev/mem): a 256-byte header
+- * ("DBGR" signature, then {start, size} 11 times) and the ring 11 times over (bitwise majority against DRAM bit decay). Ubuntu's own
+- * ramoops zone does not work on piano (the firmware rewrites it each boot). A native boot leaves its log without a UART. Output before the mapping exists is kept in a static buffer
+- * and copied in when console_pstore_init() runs (PE_init_platform, VM initialized). No boot arg: nothing changes.
+- */
+-#define PSTORE_SIG              0x52474244u     /* "DBGR": header and ring both stored PSTORE_COPIES (11) times */
+-#define PSTORE_COPIES           11u
+-#define PSTORE_HDR_BYTES        256u            /* sig, then PSTORE_COPIES {start, size} pairs at word 4 + 2k; data after */
+-#define PSTORE_EARLY_BYTES      (32u * 1024u)
+-static volatile uint32_t *console_pstore_hdr;   /* [0] sig, [1] start, [2] size, then data */
+-static volatile uint8_t *console_pstore_data;
++struct pstore_buffer {
++	uint32_t signature;
++	uint32_t start;
++	uint32_t size;
++	uint8_t data[];
++};
++
++static volatile struct pstore_buffer *console_pstore;
+ static uint32_t console_pstore_cap;
+-static uint64_t console_pstore_total;
+ static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
+ static uint32_t console_pstore_early_len;
+-static bool console_pstore_wanted = true;       /* cleared when the boot arg is absent */
++static bool console_pstore_wanted = true;
++static bool console_pstore_busy;
++
++static void
++console_pstore_append(const char *str, uint32_t len)
++{
++	volatile struct pstore_buffer *buf = console_pstore;
++	uint32_t cap = console_pstore_cap;
++	uint32_t pos = buf->start;
++	if (pos == cap) {
++		pos = 0;
++	}
++	if (len > cap) {
++		str += len - cap;
++		len = cap;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		buf->data[pos++] = (uint8_t)str[i];
++		if (pos == cap) {
++			pos = 0;
++		}
++	}
++	/* ml_io_map gives us an uncached mapping. Commit data before metadata. */
++	__builtin_arm_dsb(0xf);
++	buf->size = MIN(buf->size + len, cap);
++	buf->start = pos;
++	__builtin_arm_dsb(0xf);
++}
+ 
+ static void
+ console_pstore_put(const char *str, int size)
+@@ -557,64 +564,92 @@ console_pstore_put(const char *str, int size)
+ 	if (!console_pstore_wanted || size <= 0) {
+ 		return;
+ 	}
+-	if (console_pstore_hdr == NULL) {
++	if (console_pstore == NULL) {
++		/* Only the boot CPU runs until the mapping is installed. */
+ 		for (int i = 0; i < size && console_pstore_early_len < PSTORE_EARLY_BYTES; i++) {
+ 			console_pstore_early[console_pstore_early_len++] = (uint8_t)str[i];
+ 		}
+ 		return;
+ 	}
+-	uint64_t at = os_atomic_add_orig(&console_pstore_total, (uint64_t)size, relaxed);
+-	for (int i = 0; i < size; i++) {
+-		uint64_t o = (at + (uint64_t)i) % console_pstore_cap;
+-		/* PSTORE_COPIES copies: piano's DRAM loses ~4 % of the bits of the region across any reset (measured 2026-11-10,
+-		 * Ubuntu reboot and PSCI reset alike); the reader (UniXNU-piano tooling/native/xnu-log.py) takes the bitwise
+-		 * majority, ~2e-6 residual bit errors with 11 copies. */
+-		for (uint32_t k = 0; k < PSTORE_COPIES; k++) {
+-			console_pstore_data[o + (uint64_t)k * console_pstore_cap] = (uint8_t)str[i];
++	boolean_t irq = ml_set_interrupts_enabled(FALSE);
++	while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++		/* A debugger can have stopped the CPU holding the writer lock. */
++		if (debug_mode_active() || panic_active()) {
++			ml_set_interrupts_enabled(irq);
++			return;
+ 		}
+ 	}
+-	uint64_t total = at + (uint64_t)size;
+-	/* The header decays like the ring (2026-11-11: one flipped bit of the size cut the log's tail): PSTORE_COPIES copies. */
+-	for (uint32_t k = 0; k < PSTORE_COPIES; k++) {
+-		console_pstore_hdr[4 + 2 * k] = (uint32_t)(total % console_pstore_cap);
+-		console_pstore_hdr[5 + 2 * k] = (uint32_t)(total < console_pstore_cap ? total : console_pstore_cap);
++	console_pstore_append(str, (uint32_t)size);
++	os_atomic_store(&console_pstore_busy, false, release);
++	ml_set_interrupts_enabled(irq);
++}
++
++/* Rotate a partially filled ring back to append order if a previous
++ * writer left a split record that persistent_ram_save_old can decode. */
++static void
++pstore_reverse(volatile uint8_t *data, uint32_t len)
++{
++	for (uint32_t i = 0; i < len / 2; i++) {
++		uint8_t c = data[i];
++		data[i] = data[len - 1 - i];
++		data[len - 1 - i] = c;
+ 	}
+-	__builtin_arm_dsb(0xf);
+ }
+ 
+-void console_pstore_init(void);
+ void
+ console_pstore_init(void)
+ {
+-	uint64_t base = 0, bytes = 0x200000;
+-
++	uint64_t base = 0, bytes = 0x40000;
+ 	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base)) || base == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("pstore-console-size", &bytes, sizeof(bytes));
+-	if (bytes < 0x10000 || bytes > 0x1000000) {
++	if ((base & 3) || bytes < 0x10000 || bytes > 0x1000000 || base > UINT64_MAX - bytes) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+-	vm_offset_t va = ml_io_map((vm_offset_t)base, (vm_size_t)bytes);
++	vm_offset_t offset = base & PAGE_MASK;
++	vm_offset_t va = ml_io_map(base - offset, round_page(bytes + offset));
+ 	if (va == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+-	console_pstore_cap = ((uint32_t)bytes - PSTORE_HDR_BYTES) / PSTORE_COPIES;  /* data = PSTORE_COPIES copies of the ring after the header */
+-	console_pstore_data = (volatile uint8_t *)(va + PSTORE_HDR_BYTES);
+-	console_pstore_total = 0;
+-	for (uint32_t w = 1; w < PSTORE_HDR_BYTES / 4; w++) {
+-		((volatile uint32_t *)va)[w] = 0;
++	volatile struct pstore_buffer *buf = (volatile struct pstore_buffer *)(va + offset);
++	console_pstore_cap = (uint32_t)bytes - sizeof(*buf);
++	if (buf->signature != PSTORE_SIG || buf->size > console_pstore_cap || buf->start > buf->size) {
++		buf->size = 0;
++		buf->start = 0;
++		buf->signature = PSTORE_SIG;
++	} else if (buf->size < console_pstore_cap && buf->start != buf->size) {
++		uint32_t start = buf->start, size = buf->size;
++		pstore_reverse(buf->data, start);
++		pstore_reverse(buf->data + start, size - start);
++		pstore_reverse(buf->data, size);
++		buf->start = size;
+ 	}
+-	((volatile uint32_t *)va)[0] = PSTORE_SIG;
+-	__builtin_arm_dsb(0xf);
+-	console_pstore_hdr = (volatile uint32_t *)va;
+-	console_pstore_put((const char *)console_pstore_early, (int)console_pstore_early_len);
+-	printf("pstore-console: mirroring the console to 0x%llx (+0x%llx), %u early bytes\n", base, bytes, console_pstore_early_len);
++	console_pstore = buf;
++	console_pstore_append((const char *)console_pstore_early, console_pstore_early_len);
+ }
+ 
++/**
++ * Write a string of characters to the underlying video or serial console in a
++ * synchronized manner. By synchronizing access to a global console buffer, this
++ * prevents the serial output from appearing interleaved to the end user when
++ * multiple CPUs are outputting to the console at the same time.
++ *
++ * @note It's safe to call this function even before the console buffer has been
++ *       initialized. In that case, the data will be sent directly to the
++ *       underlying console with no buffering. This is the same for when the
++ *       console is suspended.
++ *
++ * @note disableConsoleOutput is to be used only by core console and init accessors
++ *       such as this function. Returns early if the serial output is disabled and
++ *       skips lock acquisition.
++ *
++ * @param str The string of characters to print.
++ * @param size The number of characters in `str` to print.
++ */
+ void
+ console_write(char *str, int size)
+ {
+@@ -705,12 +740,11 @@ console_write(char *str, int size)
+ void
+ console_write_unbuffered(char c)
+ {
++	console_pstore_put(&c, 1);
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+ 
+-	console_pstore_put(&c, 1);
+-
+ 	_cnputc(c, true);
+ }
+ 
+diff --git a/osfmk/console/serial_protos.h b/osfmk/console/serial_protos.h
+index b4b6b74..8cabfe4 100644
+--- a/osfmk/console/serial_protos.h
++++ b/osfmk/console/serial_protos.h
+@@ -87,6 +87,7 @@ extern bool disable_iolog_serial_output;
+ extern bool enable_dklog_serial_output;
+ 
+ void console_init(void);
++void console_pstore_init(void);
+ 
+ int _serial_getc(bool wait);
+ int _vcgetc(bool wait);
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 244a108..c4ef89f 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -485,9 +485,6 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 		pe_identify_machine(boot_args_ptr);
+ 	} else {
+ 		pe_arm_init_interrupts(args);
+-		/* k27 0055: the console mirror into a Linux ramoops zone (pstore-console=), once ml_io_map works */
+-		extern void console_pstore_init(void);
+-		console_pstore_init();
+ 		/* k27 0066: its one console line */
+ 		extern void PE_boot_args_report(void);
+ 		PE_boot_args_report();

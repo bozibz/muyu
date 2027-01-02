@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 16:30:00 +0000
+Subject: [PATCH] iokit: keep IOInterruptEventSource and AppleUSBRequestCompleter active on arm64e IOWorkLoop
+
+Rebased from UniXNU patches/xnu-12377/arm64e-workloop-active-eventsource.patch
+onto post-#93 (libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch)
+iokit/Kernel/IOWorkLoop.cpp.
+
+Patch #93 resolves a specific 14-instruction arm64e vfpthunk sequence inside
+OSMetaClassBase::_ptmf2ptf(). As defense-in-depth, explicitly mark
+IOInterruptEventSource and AppleUSBRequestCompleter active (when not kPassive)
+when ptrauth_member_function_pointer_type_discrimination is enabled so any
+non-matching thunk (e.g. prelinked Apple-clang kext or LLVM codegen variant)
+can never misclassify them as passive.
+
+---
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index 45d5426..cccc5cd 100644
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -706,6 +706,11 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 		result = false;
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
++	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
++	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
++		result = true;
++#endif
+ 	}
+ 	else if (controlG) {
+ 		void *  ptr1;

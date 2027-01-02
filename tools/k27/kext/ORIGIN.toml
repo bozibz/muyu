@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "tooling/k27/kext/ARMPlatformStandIn.json",
+    "tooling/k27/kext/NativeUfs.json",
+    "tooling/k27/kext/NativeRamBlock.json",
+    "tooling/k27/kext/NativeGopDisplay.json",
+    "tooling/k27/kext/PianoNullEthernet.json",
+]
+modifications = "Unmodified file contents. Local paths and license sidecars added."
+
+[files]
+"ARMPlatformStandIn.json" = "tooling/k27/kext/ARMPlatformStandIn.json"
+"NativeUfs.json" = "tooling/k27/kext/NativeUfs.json"
+"NativeRamBlock.json" = "tooling/k27/kext/NativeRamBlock.json"
+"NativeGopDisplay.json" = "tooling/k27/kext/NativeGopDisplay.json"
+"PianoNullEthernet.json" = "tooling/k27/kext/PianoNullEthernet.json"

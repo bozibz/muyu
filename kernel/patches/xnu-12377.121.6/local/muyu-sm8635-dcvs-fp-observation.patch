@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: observe Cliffs dcvs-fp resources before and after CPU park
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_sleep_trace.h b/osfmk/arm64/piano_sleep_trace.h
+--- a/osfmk/arm64/piano_sleep_trace.h
++++ b/osfmk/arm64/piano_sleep_trace.h
+@@ -335,4 +335,70 @@
+ 	    piano_dsp_stable(ram, size, map->event, row->q6, 8u) &&
+ 	    piano_smem_rd32(ram, map->event - 4u) == map->header;
+ }
++
++/* The Cliffs FDT identifies two dcvs-fp BCMs. Observe the actual command
++ * database and TCS 7 ownership before considering their SLEEP/WAKE sets. */
++struct piano_fp_state {
++	uint32_t addr[2], vcd[2], cached, boot, owned, status, enable, control, words;
++	bool resolved, idle;
++};
++
++static inline struct piano_fp_state
++piano_fp_observe(const struct piano_rpmh_cache *c, const struct piano_rpmh_boot_active_cap *boot,
++    uint32_t (*read32)(uint32_t))
++{
++	struct piano_fp_state r = { 0 };
++	if (!read32 || !c || !boot || !boot->captured || boot->count > PIANO_RPMH_BOOT_ACTIVE_MAX ||
++	    c->name_count > PIANO_RPMH_MAX_NAMES || c->bcm_count > PIANO_RPMH_MAX_BCMS ||
++	    c->count > PIANO_RPMH_MAX_CACHE || read32(0) != 0x30200u ||
++	    read32(PIANO_RSC_DRV_PRNT_CHLD_CFG) != 0x800c8104u) {
++		return r;
++	}
++	for (unsigned i = 0; i < c->name_count; ++i) {
++		const struct piano_rpmh_name *n = &c->names[i];
++		const uint8_t *id = (const uint8_t *)n->name;
++		if (!piano_rpmh_is_fastpath_reserved_bcm_name(id)) {
++			continue;
++		}
++		const unsigned idx = piano_rpmh_name_eq8(id, "MC4") ? 0 : 1;
++		const struct piano_rpmh_bcm_meta *meta = piano_rpmh_find_bcm_meta(c, n->addr);
++		if (r.addr[idx] || n->slv_id != PIANO_CMD_DB_SLV_BCM || (n->addr & 0xffff0003u) != 0x50000u ||
++		    !meta || !meta->fastpath_reserved || meta->keepalive) {
++			return r;
++		}
++		r.addr[idx] = n->addr;
++		r.vcd[idx] = meta->vcd;
++	}
++	if (!r.addr[0] || !r.addr[1] || r.addr[0] == r.addr[1]) {
++		return r;
++	}
++	r.resolved = true;
++	for (unsigned i = 0; i < c->count; ++i) {
++		if (c->entries[i].addr == r.addr[0] || c->entries[i].addr == r.addr[1]) {
++			++r.cached;
++		}
++	}
++	const unsigned t = PIANO_RPMH_FAST_PATH_TCS_BASE;
++	for (unsigned i = 0; i < boot->count; ++i) {
++		const struct piano_rpmh_boot_active_word *b = &boot->words[i];
++		if (b->tcs == t) {
++			++r.boot;
++		}
++		if (b->addr == r.addr[0] || b->addr == r.addr[1]) {
++			++r.owned;
++		}
++	}
++	r.status = read32(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_STATUS));
++	r.enable = read32(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++	r.control = read32(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CONTROL));
++	for (unsigned j = 0; j < PIANO_RPMH_MAX_NCPT; ++j) {
++		if (read32(piano_rpmh_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_ADDR))) {
++			r.words |= 1u << j;
++		}
++	}
++	r.idle = !r.cached && !r.boot && !r.owned && !r.enable && !r.control && !r.words &&
++	    r.status == 1u && read32(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE)) == 0u &&
++	    read32(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_STATUS)) == 1u;
++	return r;
++}
+ #endif
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -432,6 +432,7 @@
+ static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static bool piano_sleep_fp_trace;             /* muyu-dcvs-trace=1 */
+ static bool piano_sleep_dsp_trace;            /* muyu-adsp-trace=1, read-only SMEM */
+ static bool piano_sleep_mc0;                  /* muyu-rpmh-mc0-test=1, only suspend #2 */
+ static bool piano_sleep_aop7;                 /* muyu-aop-events=1, diagnostic only */
+@@ -499,6 +500,10 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-rpmh-trace", &v, sizeof(v))) {
+ 		piano_sleep_drv_trace = piano_sleep_vx && v == 1u;
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-dcvs-trace", &v, sizeof(v))) {
++		piano_sleep_fp_trace = piano_sleep_drv_trace && v == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-adsp-trace", &v, sizeof(v))) {
+@@ -1167,6 +1172,7 @@
+ };
+ static struct piano_trace_edge piano_trace[2];
+ static struct piano_channel_trace piano_drv_trace;
++static struct piano_fp_state piano_fp[2];
+ static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
+ static uint32_t piano_trace_frequency;
+ 
+@@ -1535,6 +1541,20 @@
+ }
+ 
+ static void
++piano_fp_emit(size_t *used)
++{
++	char text[224];
++	for (unsigned i = 0; i < 2; ++i) {
++		const struct piano_fp_state *s = &piano_fp[i];
++		(void)snprintf(text, sizeof(text),
++		    "dcvs %s resolved=%u mc4=%#x/%u sh5=%#x/%u cache=%u boot=%u owned=%u tcs7=%#x/%#x/%#x words=%#x idle=%u",
++		    i ? "wake" : "entry", (unsigned)s->resolved, s->addr[0], s->vcd[0], s->addr[1], s->vcd[1],
++		    s->cached, s->boot, s->owned, s->status, s->enable, s->control, s->words, (unsigned)s->idle);
++		piano_votes_append(used, text);
++	}
++}
++
++static void
+ piano_channel_emit(size_t *used)
+ {
+ 	const struct piano_channel_trace *s = &piano_drv_trace;
+@@ -1625,6 +1645,9 @@
+ 	piano_trace_emit(&used);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_emit(&used);
++		if (piano_sleep_fp_trace) {
++			piano_fp_emit(&used);
++		}
+ 		if (piano_sleep_dsp_trace) {
+ 			piano_dsp_emit(&used);
+ 		}
+@@ -5043,6 +5066,9 @@
+ 	const bool disp_idle = __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE) != 0u;
+ 	const bool video_idle = __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE) != 0u;
+ 	const bool release_mmcx = piano_s2idle_mmcx_release_allowed(piano_sleep_mmcx_release, disp_idle, video_idle);
++	if (piano_sleep_fp_trace) {
++		piano_fp[0] = piano_fp_observe(&piano_rpmh_cache, &piano_boot_active, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
++	}
+ 	piano_rpmh_flush_irqs_off(release_mmcx,
+ 	    piano_sleep_mc0 && n == 2u && piano_sleep_max_s == 60u && piano_sleep_state == 5u);
+ 	if (piano_mc0.staged) {
+@@ -5092,6 +5118,9 @@
+ 		}
+ 	}
+ 	piano_trace_sample(true);
++	if (piano_sleep_fp_trace) {
++		piano_fp[1] = piano_fp_observe(&piano_rpmh_cache, &piano_boot_active, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
++	}
+ 	if (piano_mc0.staged) {
+ 		piano_mc0.restored = piano_mc0_restore();
+ 		/* Force the standard plan to be regenerated on the next suspend. */

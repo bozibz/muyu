@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: separate direct PSCI returns from s2idle reset resumes
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2130,6 +2130,7 @@
+ static uint32_t piano_sleep_pd;
+ static _Atomic uint64_t piano_sleep_state_entries[PIANO_IDLE_LEVELS];
+ static _Atomic uint64_t piano_sleep_pd_resumes;
++static _Atomic uint64_t piano_sleep_pd_direct[PIANO_IDLE_LEVELS];
+ static _Atomic uint64_t piano_sleep_pd_denied;
+ static _Atomic uint64_t piano_sleep_pd_errors;
+ static _Atomic uint64_t piano_sleep_pd_state_denied[PIANO_IDLE_LEVELS];
+@@ -2400,6 +2401,11 @@
+ 					/* Resumed via piano_cpuidle_reset_resume(): already accounted and unmasked. */
+ 					return level;
+ 				}
++				/* A successful in-place return contributes to state entries
++				 * below, but never takes the warm-reset resume path. */
++				if (r == 0) {
++					os_atomic_inc(&piano_sleep_pd_direct[level], relaxed);
++				}
+ 				__atomic_store_n(&pc->s2idle_pd_resume, 0u, __ATOMIC_RELEASE);
+ 			} else {
+ 				r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+@@ -5485,6 +5491,15 @@
+ 		    (unsigned long long)os_atomic_load(&piano_sleep_pd_errors, relaxed),
+ 		    (unsigned long long)os_atomic_load(&piano_sleep_pd_denied, relaxed)));
+ 	}
++	if (n < len && piano_sleep_pd) {
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; pd_direct=%llu/%llu/%llu/%llu/%llu",
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_direct[1], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_direct[2], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_direct[3], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_direct[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_direct[5], relaxed)));
++	}
+ 	if (n < len) {
+ 		if (piano_sleep_pd_probe == 0u) {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; s2idle_probe=off"));

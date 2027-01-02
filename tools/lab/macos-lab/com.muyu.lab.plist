@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- LaunchDaemon definition for muyu-lab device agent. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.muyu.lab</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/muyu-lab/muyu-lab</string>
+        <string>daemon</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MUYU_LAB_STATE_DIR</key>
+        <string>/private/var/db/muyu-lab</string>
+        <key>MUYU_LAB_LOG_DIR</key>
+        <string>/private/var/log/muyu-lab</string>
+        <key>MUYU_LAB_INTERVAL_S</key>
+        <string>30</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/muyu-lab/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/muyu-lab/daemon.err.log</string>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

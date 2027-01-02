@@ -1,0 +1,94 @@
+Component license and origin index
+
+Existing file headers, license texts and attribution notices remain applicable.
+Consult each listed directory's LICENSE for the full text and exceptions.
+
+BSD-2-Clause-Patent
+  drivers/board/muyu/audio/reach
+  drivers/board/muyu/backlight
+  drivers/board/muyu/input
+  drivers/common/crypto
+  drivers/common/policy
+  drivers/common/ramblock
+  drivers/soc/bluetooth
+  drivers/soc/display/NativeGopDisplay
+  drivers/soc/usb/host/PianoDwc3
+  drivers/soc/usb/host/PianoUsbHost
+  drivers/soc/usb/host/PianoXhciHost
+  drivers/soc/video/PianoVideo/vt
+  drivers/soc/wifi/PianoWifi
+  drivers/soc/wifi/PianoAirLink, abi/26C5035r-mac17j.json, tooling/awdl-abi.py, include/PianoWifiRadio.h
+  drivers/board/muyu/sensors
+  userland/wifi-services/piano-wifi-supplicant
+  userland/native-metal-v2 (build glue; patches licensed per .license sidecars)
+  drivers/soc/gpu/gpu_abi.h, GpuFrame.h
+  drivers/common/include/SurfacePixels.h
+  pins/mesa.lock.toml, metal-compiler.lock.toml
+  userland/metal (shader_abi.h, build-macos.py, backend, compiler, driver, mesa/series)
+
+BSD-2-Clause-Patent with MIT exceptions identified by the component LICENSE
+  drivers/soc/adsp
+  drivers/soc/usb/host/spmi
+  drivers/soc/video/PianoVideo
+
+BSD 2-Clause License
+  drivers/soc/ufs
+
+Sources recorded by component ORIGIN.toml files (BSD-2-Clause-Patent)
+  https://github.com/UniXNU/SoftwareAES
+    drivers/common/crypto
+  https://github.com/lenzhang/UniXNU-xiaomipad8pro
+    drivers/common/include, drivers/common/network, drivers/common/platform
+    drivers/soc/usb/host/PianoDwc3 and its tests
+    tools/k27, tools/k27/adt, tools/k27/kext, tools/k273
+    tools/k27/patches/k27-kc, tools/k27/patches/k273-kc
+
+MIT
+  drivers/soc/gpu/drivers/Adreno740
+  drivers/soc/gpu/core (ported from yzddmr6/onepluspad-2pro-macos Sm8750Gpu/core @ c5dee36fa8637bc6b558168fc0609f5ae8750547; upstream Shad0w23333/Adreno830)
+  drivers/soc/gpu/kits/ArmSmmu4K (incl. ArmSmmu4KPaged.{h,c}; upstream UniXNU/ArmSmmu4K via erhai c5dee36fa8637bc6b558168fc0609f5ae8750547)
+  drivers/soc/gpu/kits/AdrenoPM4
+  drivers/soc/gpu/package (MIT files, incl. MuyuGpuSuspend.h, MuyuGpuGovernor.h from A830Governor.h, MuyuGpuTurnipBridge.{h,cpp})
+  drivers/soc/gpu/macos/tests (MIT files, incl. muyu_turnip_*_host.cpp and stubs_turnip/)
+  userland/metal/mesa (0001..0031*.patch for Mesa 410402205e4a54f6b596f30afbfa48903b2a574b)
+  drivers/common/include/PianoGpuQualificationDisplay.h
+  drivers/soc/display/NativeGopDisplay/GopRelatch.h
+  drivers/soc/usb/host/PianoUsbHost/HubResume.h
+  drivers/soc/usb/host/PianoUsbHost/tests/hub_resume_host.cpp
+
+GPL-2.0-only / GPL-2.0-or-later
+  drivers/board/muyu/audio/capture/Wcd9395.cpp (GPL-2.0-only, decoupled from MuyuAudioBackend; built-in dual-mic analog capture currently returns unavailable pending clean-room replacement)
+  image/apfs_vm.py
+  image/packed_ramdisk.py (see image/packed_ramdisk.py.license)
+  image/patches/apfsprogs-root-owner.patch
+  image/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch
+  image/patches/linux-apfs-rw-archive-flags.patch
+  image/patches/linux-apfs-rw-user-data-block-counters.patch
+  Note on Python packaging boundary: the following BSD-2-Clause-Patent build scripts
+  currently import image/apfs_vm.py and/or image/packed_ramdisk.py in-process:
+  image/apfs_macos.py, image/build_volumes.py, image/trust_gate.py,
+  tools/pack-air-cache-overlay.py, tools/project_overlay.py, tools/stage-metal-seed.py.
+  These scripts are host-side build/packaging helpers only and are never linked into XNU or kexts.
+
+OFL-1.1 (embedded font glyph data)
+  firmware/boot-manager/generated/PickerAssets.h
+
+Bundled pure-Python wheel (BSD-2-Clause / MIT; check wheel METADATA)
+  tools/build-support/openstep_parser-2.0.3-py3-none-any.whl
+
+BSD-3-Clause
+  drivers/board/muyu/audio/AudioGpr.h, AmpBus.h, MuyuAudio.h
+  drivers/board/muyu/audio/backend/MuyuPlayback.inc
+  drivers/board/muyu/audio/reach/MuyuReachBoard.h
+  drivers/board/muyu/audio/PlaybackAmps.h
+  userland/audio-mic-ns/third_party/rnnoise (RNNoise v0.1.1 @ 6cbfd53eb348a8d394e0757b4025c6ded34eb2b6; see COPYING and UPSTREAM)
+
+APSL-1.1
+  drivers/common/network/include (see per-file .license notices)
+
+Apache-2.0, MIT, and BSD-2-Clause-Patent components
+  drivers/board/muyu/touch (see per-file SPDX headers)
+
+External build-time inputs (pinned in pins/, not vendored in-tree)
+  Mesa 410402205e4a54f6b596f30afbfa48903b2a574b (MIT, pins/mesa.lock.toml)
+  LLVM 21.1.8 (Apache-2.0 WITH LLVM-exception, pins/metal-compiler.lock.toml)

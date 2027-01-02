@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Tue, 29 Dec 2026 17:04:26 +0800
+Subject: [PATCH] feat(objc): port S8E persistent AIR shader cache (../C before
+ ../T)
+
+Port persistent sandboxed AIR shader cache directory discovery from
+Snapdragon8Elite-Hackintosh metal-v2:
+- Add nm_v2_derive_darwin_cache_from_tmpdir() so Seatbelt sandboxes
+  blocking Mach IPC to com.apple.bsd.dirhelper (where confstr returns 0)
+  discover TMPDIR's sibling ../C (Darwin user cache dir whitelisted for
+  com.apple.metal) BEFORE falling back to ephemeral ../T/.
+- Add nm_v2_candidate_bundle_ids_from_exec_path() to walk enclosing
+  *.app/Contents/Info.plist parents so nested GPU helper processes find
+  both helper and outer host CFBundleIdentifier cache subtrees.
+- Add functions0.data / libraries0.data flat-pack probe fast-path in
+  nm_v2_probe_writable_dir(), HOME/Library/Caches fallback, and uid-scoped
+  /tmp fallback before /var/tmp.
+- Include TMPDIR/../C and /tmp/<subName>-<uid> in nm_v2_legacy_cache_dirs().
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+---
+ .../NativeAdrenoMetalV2.mm                    | 136 +++++++++++++++---
+ 1 file changed, 118 insertions(+), 18 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0556d1f..776f92f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -779,6 +779,65 @@ static BOOL nm_v2_log_cache_enabled(void) {
+     return sEnabled;
+ }
+ 
++static inline BOOL nm_v2_is_safe_bundle_id_component(NSString *bid) {
++    return bid.length > 0u &&
++           ![bid containsString:@"/"] &&
++           ![bid isEqualToString:@"."] &&
++           ![bid isEqualToString:@".."];
++}
++
++// Walk enclosing `*.app/Contents/Info.plist` parents of `execPath` so helper GPU processes
++// (e.g. `.../App.app/Contents/Frameworks/App Helper (GPU).app/Contents/MacOS/...`) discover
++// both the inner helper CFBundleIdentifier and the outer host application CFBundleIdentifier
++// granted by Seatbelt `allow-metal-shader-cache`.
++static NSArray<NSString *> *nm_v2_candidate_bundle_ids_from_exec_path(const char *execPath,
++                                                                      NSString *primaryBundleId) {
++    NSMutableArray<NSString *> *ids = [NSMutableArray array];
++    auto addUnique = [&](NSString *cand) {
++        if (nm_v2_is_safe_bundle_id_component(cand) && ![ids containsObject:cand]) {
++            [ids addObject:cand];
++        }
++    };
++    addUnique(primaryBundleId);
++    if (!execPath || execPath[0] == '\0') return ids;
++    NSString *cur = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:execPath
++                                                                                length:strlen(execPath)];
++    for (unsigned depth = 0; depth < 16u && cur.length > 1u; ++depth) {
++        if ([cur.pathExtension isEqualToString:@"app"]) {
++            NSString *plistPath = [[cur stringByAppendingPathComponent:@"Contents"]
++                                   stringByAppendingPathComponent:@"Info.plist"];
++            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
++            id rawId = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleIdentifier"] : nil;
++            if ([rawId isKindOfClass:[NSString class]]) {
++                addUnique((NSString *)rawId);
++            }
++        }
++        NSString *parent = [cur stringByDeletingLastPathComponent];
++        if (!parent || [parent isEqualToString:cur]) break;
++        cur = parent;
++    }
++    return ids;
++}
++
++// When Seatbelt `gpu.sb` blocks Mach IPC to `com.apple.bsd.dirhelper`, `confstr(_CS_DARWIN_USER_CACHE_DIR)`
++// returns 0 even though `TMPDIR` (`/var/folders/xx/.../T/`) is inherited in the environment and its sibling
++// `../C` IS the process's Darwin user cache directory whitelisted for `com.apple.metal`.
++static NSString *nm_v2_derive_darwin_cache_from_tmpdir(NSFileManager *fm, const char *tmpDirEnv) {
++    if (!fm || !tmpDirEnv || tmpDirEnv[0] == '\0') return nil;
++    NSString *tmpStr = [fm stringWithFileSystemRepresentation:tmpDirEnv length:strlen(tmpDirEnv)];
++    if (tmpStr.length == 0u) return nil;
++    while (tmpStr.length > 1u && [tmpStr hasSuffix:@"/"]) {
++        tmpStr = [tmpStr substringToIndex:(tmpStr.length - 1u)];
++    }
++    if (![tmpStr.lastPathComponent isEqualToString:@"T"]) return nil;
++    NSString *cDir = [[tmpStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"C"];
++    BOOL isDir = NO;
++    if ([fm fileExistsAtPath:cDir isDirectory:&isDir] && isDir) {
++        return cDir;
++    }
++    return nil;
++}
++
+ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
+     if (!dir || dir.length == 0) return NO;
+     const char *utf8 = dir.fileSystemRepresentation;
+@@ -802,6 +861,25 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+         return NO;
+     }
+ 
++    if (metalFilePrefix && metalFilePrefix[0] != '\0') {
++        // Fast path for existing single-file Flat-Pack (`functions0.data` / `libraries0.data`):
++        // opening an existing whitelisted `.data` file O_RDWR requires zero directory create/unlink!
++        char data0Path[1024] = {0};
++        const int dn = snprintf(data0Path, sizeof(data0Path), "%s/%s0.data", utf8, metalFilePrefix);
++        if (dn > 0 && (size_t)dn < sizeof(data0Path)) {
++            const int efd = open(data0Path, O_RDWR | O_CLOEXEC);
++            if (efd >= 0) {
++                close(efd);
++                return YES;
++            }
++            const int cfd = open(data0Path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
++            if (cfd >= 0) {
++                close(cfd);
++                return YES;
++            }
++        }
++    }
++
+     // Verify real file creation + unlink instead of relying solely on access(W_OK|X_OK):
+     // macOS Seatbelt sandboxes (e.g. Chromium gpu.sb allow-metal-shader-cache) restrict
+     // filenames inside com.apple.metal/<subdir>/ to ^(libraries|functions)[0-9]*\.data(\.tmp)?$.
+@@ -830,20 +908,25 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+     if (!subName || subName.length == 0) return nil;
+     NSFileManager *fm = [NSFileManager defaultManager];
+ 
++    NSMutableArray<NSString *> *darwinRoots = [NSMutableArray array];
+     char darwinCacheBuf[1024] = {0};
+     const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
+-    NSString *darwinCache = nil;
+     if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\0') {
+-        darwinCache = [fm stringWithFileSystemRepresentation:darwinCacheBuf
+-                                                      length:strlen(darwinCacheBuf)];
++        NSString *dc = [fm stringWithFileSystemRepresentation:darwinCacheBuf
++                                                       length:strlen(darwinCacheBuf)];
++        if (dc.length > 0u) [darwinRoots addObject:dc];
+     }
+-
+-    NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+-    if (bundleId.length > 0 &&
+-        ([bundleId containsString:@"/"] || [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
+-        bundleId = nil;
++    NSString *tmpSiblingC = nm_v2_derive_darwin_cache_from_tmpdir(fm, getenv("TMPDIR"));
++    if (tmpSiblingC.length > 0u && ![darwinRoots containsObject:tmpSiblingC]) {
++        [darwinRoots addObject:tmpSiblingC];
+     }
+ 
++    char execBuf[2048] = {0};
++    uint32_t execLen = sizeof(execBuf);
++    const char *execPtr = (_NSGetExecutablePath(execBuf, &execLen) == 0) ? execBuf : nullptr;
++    NSArray<NSString *> *bundleIds =
++        nm_v2_candidate_bundle_ids_from_exec_path(execPtr, [NSBundle mainBundle].bundleIdentifier);
++
+     auto tryDir = ^BOOL(NSString *dir, const char *probePrefix, BOOL isMetalNaming) {
+         if (!dir || dir.length == 0) return NO;
+         if (nm_v2_probe_writable_dir(fm, dir, probePrefix)) {
+@@ -858,8 +941,8 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+         return NO;
+     };
+ 
+-    // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
+-    if (darwinCache.length > 0) {
++    // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> + gpu.sb com.apple.metal subtrees.
++    for (NSString *darwinCache in darwinRoots) {
+         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+         if (tryDir(topDir, nullptr, NO)) return topDir;
+ 
+@@ -867,8 +950,8 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+         //    <DARWIN_USER_CACHE_DIR>/<bundleId>/com.apple.metal/<subName>/{libraries,functions}<N>.data(.tmp)
+         //    Explicitly granted by Chromium gpu.sb (allow-metal-shader-cache) and macOS app sandboxes.
+         if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+-            if (bundleId.length > 0) {
+-                NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
++            for (NSString *bid in bundleIds) {
++                NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bid]
+                                           stringByAppendingPathComponent:@"com.apple.metal"]
+                                          stringByAppendingPathComponent:subName];
+                 if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+@@ -879,17 +962,24 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+         }
+     }
+ 
+-    // 3. ~/Library/Caches fallback (also reboot-persistent for unsandboxed apps).
++    // 3. ~/Library/Caches fallback (both direct <subName> and sandboxed <bundleId>/com.apple.metal/<subName>).
+     NSString *userCaches =
+         NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
++    if (userCaches.length == 0u) {
++        const char *homeEnv = getenv("HOME");
++        if (homeEnv && homeEnv[0] == '/') {
++            userCaches = [[fm stringWithFileSystemRepresentation:homeEnv length:strlen(homeEnv)]
++                          stringByAppendingPathComponent:@"Library/Caches"];
++        }
++    }
+     if (userCaches.length > 0) {
+         NSString *dir = [userCaches stringByAppendingPathComponent:subName];
+         if (tryDir(dir, nullptr, NO)) return dir;
+ 
+         // 3b. Containerized App Sandbox fallback under ~/Library/Containers/<bundleId>/Data/Library/Caches.
+         if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+-            if (bundleId.length > 0) {
+-                NSString *bundleMetal = [[[userCaches stringByAppendingPathComponent:bundleId]
++            for (NSString *bid in bundleIds) {
++                NSString *bundleMetal = [[[userCaches stringByAppendingPathComponent:bid]
+                                           stringByAppendingPathComponent:@"com.apple.metal"]
+                                          stringByAppendingPathComponent:subName];
+                 if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+@@ -900,7 +990,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+         }
+     }
+ 
+-    // 4. NSTemporaryDirectory() (and TemporaryItems for transient Clang module caches) + /var/tmp.
++    // 4. NSTemporaryDirectory() (and TemporaryItems for transient Clang module caches), /tmp, + /var/tmp.
+     NSString *tmp = NSTemporaryDirectory();
+     if (tmp.length > 0) {
+         NSString *dir = [tmp stringByAppendingPathComponent:subName];
+@@ -911,6 +1001,10 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+             if (tryDir(tiDir, nullptr, NO)) return tiDir;
+         }
+     }
++    // Last-resort uid-scoped /tmp cache before /var/tmp so sandboxed GPU clients denied
++    // DARWIN_USER_CACHE_DIR, ~/Library/Caches, and NSTemporaryDirectory still persist compiled AIR.
++    NSString *tmpRoot = [NSString stringWithFormat:@"/tmp/%@-%u", subName, (unsigned)getuid()];
++    if (tryDir(tmpRoot, nullptr, NO)) return tmpRoot;
+     NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+     if (tryDir(varTmp, nullptr, NO)) return varTmp;
+ 
+@@ -923,6 +1017,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+ 
+ static NSArray<NSString *> *nm_v2_legacy_cache_dirs(NSString *subName, NSString *activeDir) {
+     if (!subName || subName.length == 0) return @[];
++    NSFileManager *fm = [NSFileManager defaultManager];
+     NSMutableArray<NSString *> *out = [[NSMutableArray alloc] init];
+     auto addIfReadable = ^(NSString *cand) {
+         if (!cand || cand.length == 0) return;
+@@ -939,17 +1034,22 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+     char darwinCacheBuf[1024] = {0};
+     const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
+     if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\0') {
+-        NSString *dc = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:darwinCacheBuf
+-                                                                                   length:strlen(darwinCacheBuf)];
++        NSString *dc = [fm stringWithFileSystemRepresentation:darwinCacheBuf
++                                                       length:strlen(darwinCacheBuf)];
+         if (dc.length > 0) {
+             addIfReadable([dc stringByAppendingPathComponent:subName]);
+         }
+     }
++    NSString *tmpSiblingC = nm_v2_derive_darwin_cache_from_tmpdir(fm, getenv("TMPDIR"));
++    if (tmpSiblingC.length > 0u) {
++        addIfReadable([tmpSiblingC stringByAppendingPathComponent:subName]);
++    }
+     NSString *userCaches =
+         NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+     if (userCaches.length > 0) {
+         addIfReadable([userCaches stringByAppendingPathComponent:subName]);
+     }
++    addIfReadable([NSString stringWithFormat:@"/tmp/%@-%u", subName, (unsigned)getuid()]);
+     addIfReadable([NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()]);
+     return [out copy];
+ }
+-- 
+2.50.1 (Apple Git-155)
+

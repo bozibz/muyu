@@ -1,0 +1,28 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors",
+  "name": "MuyuKeyboard",
+  "bundle": "com.unixnu.driver.MuyuKeyboard",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuKeyboard/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "MuyuKeyboard": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuKeyboard",
+      "IOClass": "MuyuKeyboard",
+      "IOProviderClass": "IOResources",
+      "IOProbeScore": 200,
+      "IOMatchCategory": "MuyuKeyboard",
+      "IOResourceMatch": "IOBSD"
+    }
+  }
+}

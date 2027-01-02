@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Ported from UniXNU/scripts/power-bridge/org.unixnu.power-bridge.plist (UniXNU@733ec93). -->
+<!-- STATUS: OFFLINE PORT — NOT yet wired into image/ or trustcache; NOT verified on hardware. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.power-bridge</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/muyu/bin/muyu-power-bridge</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/muyu-power-bridge.log</string>
+</dict>
+</plist>

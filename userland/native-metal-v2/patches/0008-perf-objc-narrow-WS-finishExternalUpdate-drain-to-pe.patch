@@ -1,0 +1,824 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Sun, 20 Dec 2026 15:05:00 +0800
+Subject: [PATCH 08/21] perf(objc): narrow WS finishExternalUpdate drain to
+ per-epoch _submitSeq watermark
+
+Tracks per-queue _wsExtUpdateEpoch, _wsExtUpdateTargetSeq, and
+_wsExtUpdateNeedsFullDrain under _queueCond so finishExternalUpdate only
+drains queues that participated in the current begin..finish epoch up to
+their frame targetSeq watermark instead of chasing unrelated queues or
+later CBs. Falls back to full drain when a CB stalls in _enqueuedOrder
+(submitSeq == 0), on nested/unpaired/expired (>150 ms) windows, or when
+cached NM_V2_WS_FULL_DRAIN=1 is set. Guards the wait loop with
+(_finishedSubmitSeq < targetSeq && (_submitExecuting || _readyToSubmit.count > 0))
+and adds deterministic host-mock ObjC++ unit tests.
+---
+ .../NativeAdrenoMetalV2.mm                    | 319 +++++++++++++++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 318 +++++++++++++++++
+ 2 files changed, 622 insertions(+), 15 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 26cd35f..6a97a49 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3045,8 +3045,16 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+     const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+     return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
+ }
++static std::atomic<uint64_t> gNmWsExtUpdateEpoch{0ULL};
++static std::atomic<uint64_t> gNmWsActiveExtEpoch{0ULL};
++static std::atomic<uint32_t> gNmWsExtUpdateDepth{0u};
++#ifdef NM_V2_HOST_TEST
++static std::atomic<int> gNmWsFullDrainOverride{-1};
++#endif
+ static void nm_v2_ws_register_queue(id queue);
+-static void nm_v2_ws_drain_pending_submits(void);
++static void nm_v2_ws_begin_external_update(uint64_t nowNs);
++static void nm_v2_ws_finish_external_update(void);
++static bool nm_v2_ws_sample_ext_update(uint64_t nowNs, uint64_t *outEpoch);
+ 
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+@@ -3090,8 +3098,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+                                      std::memory_order_relaxed);
+-            gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+-            gNmWsInExternalUpdate.store(true, std::memory_order_release);
++            nm_v2_ws_begin_external_update(nowNs);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+             }
+@@ -3107,8 +3114,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
+             const bool wsTel = __builtin_expect(nm_v2_ws_telemetry_enabled(), 0);
+             const uint64_t t0 = (prof || wsTel) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+-            nm_v2_ws_drain_pending_submits();
+-            gNmWsInExternalUpdate.store(false, std::memory_order_release);
++            nm_v2_ws_finish_external_update();
+             if (prof || wsTel) {
+                 const uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+                 if (prof) {
+@@ -12868,6 +12874,9 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+     BOOL _submitWorkerDispatched;                        // YES while a _drainSubmitWorker block is queued/running on _submitQueue
+     uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
+     uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
++    uint64_t _wsExtUpdateEpoch;                          // Epoch of pending WS external-update watermark (under _queueCond)
++    uint64_t _wsExtUpdateTargetSeq;                      // Highest _submitSeq committed during _wsExtUpdateEpoch (under _queueCond)
++    BOOL _wsExtUpdateNeedsFullDrain;                     // YES if a CB stalled behind an uncommitted predecessor (seq==0)
+     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+@@ -12908,10 +12917,13 @@ - (dispatch_queue_t)completionQueue;
+ - (void)setSubmissionQueue:(dispatch_queue_t)queue;
+ - (dispatch_queue_t)commitQueue;
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
++- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline wsExtUpdateEpoch:(uint64_t)wsExtUpdateEpoch;
++- (void)_markWsExtUpdateLockedForCB:(NMV2CommandBuffer *)cb epoch:(uint64_t)epoch;
+ - (BOOL)_isOnSubmitQueue;
+ - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+ - (void)_drainSubmitWorker;
+ - (void)_waitForPendingSubmissions;
++- (void)_waitForPendingSubmissionsUpTo:(uint64_t)targetSeq;
+ @end
+ 
+ @interface NMV2PendingEventOp : NSObject {
+@@ -24869,6 +24881,9 @@ - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPr
+ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
++    [self _commitBuffer:cb preferInline:preferInline wsExtUpdateEpoch:0ULL];
++}
++- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline wsExtUpdateEpoch:(uint64_t)wsExtUpdateEpoch {
+     if (!cb) return;
+     [cb _emitPendingGpuRotPresents];
+     [cb _runCommitTimeUboCopies];
+@@ -24999,6 +25014,9 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+             movedAnyToReady = YES;
+         }
+     }
++    if (wsExtUpdateEpoch != 0ULL) {
++        [self _markWsExtUpdateLockedForCB:cb epoch:wsExtUpdateEpoch];
++    }
+ 
+     // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
+     // 48-level XNU priority inversion between pri-79 WindowServer and background submit workers!):
+@@ -25308,6 +25326,26 @@ - (void)_drainSubmitWorker {
+     }
+     return cb;
+ }
++// Caller holds `_queueCond`, after moving the continuous committed prefix from
++// `_enqueuedOrder` into `_readyToSubmit`.
++- (void)_markWsExtUpdateLockedForCB:(NMV2CommandBuffer *)cb epoch:(uint64_t)epoch {
++    if (!cb || epoch == 0ULL) return;
++    if (_wsExtUpdateEpoch != epoch) {
++        const BOOL staleEpoch = (_wsExtUpdateEpoch != 0ULL);
++        _wsExtUpdateEpoch = epoch;
++        _wsExtUpdateTargetSeq = 0ULL;
++        _wsExtUpdateNeedsFullDrain = staleEpoch;
++    }
++    if (cb->_queuedForSubmit && cb->_submitSeq > 0ULL) {
++        if (cb->_submitSeq > _wsExtUpdateTargetSeq) {
++            _wsExtUpdateTargetSeq = cb->_submitSeq;
++        }
++    } else {
++        // CB is stalled behind an uncommitted predecessor in `_enqueuedOrder` (submitSeq == 0):
++        // conservatively fall back to full drain so finishExternalUpdate cannot miss it.
++        _wsExtUpdateNeedsFullDrain = YES;
++    }
++}
+ - (void)_waitForPendingSubmissions {
+     if ([self _isOnSubmitQueue]) return;
+     [_queueCond lock];
+@@ -25318,6 +25356,32 @@ - (void)_waitForPendingSubmissions {
+     }
+     [_queueCond unlock];
+ }
++- (void)_waitForPendingSubmissionsUpTo:(uint64_t)targetSeq {
++    if ([self _isOnSubmitQueue] || targetSeq == 0ULL) return;
++    [_queueCond lock];
++    // Termination / deadlock-freedom & no-missed-fence proof:
++    // - `_isOnSubmitQueue` returns early above to prevent self-deadlock on the submit thread.
++    // - `_submitSeq` is assigned strictly monotonically under `_queueCond` when moving a CB into
++    //   `_readyToSubmit` (`targetSeq <= _issuedSubmitSeq`).
++    // - Single-token `_submitExecuting` covers all three execution paths
++    //   (`_takeOverReadyOnSubmitQueueUpTo:`, inline caller path, and `_drainSubmitWorker`),
++    //   including coalesced followers and rollback-to-head on late shadow-root overlap or merge
++    //   failure; `_finishedSubmitSeq` advances monotonically under `_queueCond` only after
++    //   `_executeCommitOnSubmitQueue*` returns (error/timeout paths have no early returns) and
++    //   broadcasts to `_queueCondWaiters`.
++    // - Thus while `_finishedSubmitSeq < targetSeq`, at least one CB with seq <= targetSeq is
++    //   still executing (`_submitExecuting`) or queued (`_readyToSubmit.count > 0`), so no early
++    //   exit / missed fence can occur in valid execution; guarding with
++    //   `(_submitExecuting || _readyToSubmit.count > 0)` prevents an infinite hang if a future
++    //   defect ever dropped a ready CB without advancing `_finishedSubmitSeq`.
++    while (_finishedSubmitSeq < targetSeq &&
++           (_submitExecuting || _readyToSubmit.count > 0)) {
++        _queueCondWaiters += 1u;
++        [_queueCond wait];
++        _queueCondWaiters -= 1u;
++    }
++    [_queueCond unlock];
++}
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ @end
+@@ -25325,8 +25389,20 @@ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
+ static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
+ 
+-static void nm_v2_ws_register_queue(id queue) {
+-    if (!queue || !nm_v2_is_window_server_proc()) return;
++static bool nm_v2_ws_full_drain_enabled(void) {
++#ifdef NM_V2_HOST_TEST
++    const int ov = gNmWsFullDrainOverride.load(std::memory_order_acquire);
++    if (ov >= 0) return ov != 0;
++#endif
++    static const bool sFullDrain = []() -> bool {
++        const char *e = getenv("NM_V2_WS_FULL_DRAIN");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sFullDrain;
++}
++
++static void nm_v2_ws_register_queue_unchecked(id queue) {
++    if (!queue) return;
+     os_unfair_lock_lock(&gNmWsQueuesLock);
+     if (!gNmWsQueues) {
+         gNmWsQueues = [NSHashTable weakObjectsHashTable];
+@@ -25335,18 +25411,109 @@ static void nm_v2_ws_register_queue(id queue) {
+     os_unfair_lock_unlock(&gNmWsQueuesLock);
+ }
+ 
+-static void nm_v2_ws_drain_pending_submits(void) {
++static void nm_v2_ws_register_queue(id queue) {
++    if (!queue || !nm_v2_is_window_server_proc()) return;
++    nm_v2_ws_register_queue_unchecked(queue);
++}
++
++static bool nm_v2_ws_sample_ext_update(uint64_t nowNs, uint64_t *outEpoch) {
++    const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++    const bool inWindow = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
++    if (!inWindow) {
++        // Exceeded 150 ms window (or clock skew): poison active epoch to force full drain.
++        gNmWsActiveExtEpoch.store(0ULL, std::memory_order_release);
++        if (outEpoch) *outEpoch = 0ULL;
++        return false;
++    }
++    if (outEpoch) *outEpoch = gNmWsActiveExtEpoch.load(std::memory_order_acquire);
++    return true;
++}
++
++static void nm_v2_ws_drain_pending_submits_for_epoch(uint64_t epoch) {
+     NSArray<NMV2CommandQueue *> *queues = nil;
++    // Lock hierarchy: `gNmWsQueuesLock` is strictly a leaf lock; snapshot strong refs before
++    // acquiring any queue's `_queueCond`.
+     os_unfair_lock_lock(&gNmWsQueuesLock);
+     if (gNmWsQueues && gNmWsQueues.count > 0) {
+         queues = [gNmWsQueues allObjects];
+     }
+     os_unfair_lock_unlock(&gNmWsQueuesLock);
++    if (!queues || queues.count == 0) return;
++
++    const bool forceFullDrain = (epoch == 0ULL) || nm_v2_ws_full_drain_enabled();
++    if (forceFullDrain) {
++        for (NMV2CommandQueue *q in queues) {
++            [q->_queueCond lock];
++            q->_wsExtUpdateEpoch = 0ULL;
++            q->_wsExtUpdateTargetSeq = 0ULL;
++            q->_wsExtUpdateNeedsFullDrain = NO;
++            [q->_queueCond unlock];
++            [q _waitForPendingSubmissions];
++        }
++        return;
++    }
+     for (NMV2CommandQueue *q in queues) {
+-        [q _waitForPendingSubmissions];
++        uint64_t targetSeq = 0ULL;
++        BOOL needFull = NO;
++        BOOL alreadyDone = NO;
++        [q->_queueCond lock];
++        if (q->_wsExtUpdateEpoch == epoch) {
++            targetSeq = q->_wsExtUpdateTargetSeq;
++            needFull = q->_wsExtUpdateNeedsFullDrain;
++            alreadyDone = (!needFull && targetSeq > 0ULL && q->_finishedSubmitSeq >= targetSeq);
++            q->_wsExtUpdateEpoch = 0ULL;
++            q->_wsExtUpdateTargetSeq = 0ULL;
++            q->_wsExtUpdateNeedsFullDrain = NO;
++        } else if (q->_wsExtUpdateEpoch != 0ULL) {
++            // Unexpected stale epoch on queue: conservatively force full drain and clear.
++            needFull = YES;
++            q->_wsExtUpdateEpoch = 0ULL;
++            q->_wsExtUpdateTargetSeq = 0ULL;
++            q->_wsExtUpdateNeedsFullDrain = NO;
++        }
++        [q->_queueCond unlock];
++        if (needFull) {
++            [q _waitForPendingSubmissions];
++        } else if (targetSeq > 0ULL && !alreadyDone) {
++            [q _waitForPendingSubmissionsUpTo:targetSeq];
++        }
+     }
+ }
+ 
++static void nm_v2_ws_begin_external_update(uint64_t nowNs) {
++    uint32_t prev = gNmWsExtUpdateDepth.load(std::memory_order_relaxed);
++    while (prev < UINT32_MAX &&
++           !gNmWsExtUpdateDepth.compare_exchange_weak(
++               prev, prev + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
++    gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
++    if (prev == 0u) {
++        const uint64_t epoch = gNmWsExtUpdateEpoch.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
++        gNmWsActiveExtEpoch.store(epoch, std::memory_order_release);
++    } else {
++        // Nested or previously unpaired beginExternalUpdate: force full drain on exit.
++        gNmWsActiveExtEpoch.store(0ULL, std::memory_order_release);
++    }
++    gNmWsInExternalUpdate.store(true, std::memory_order_release);
++}
++
++static void nm_v2_ws_finish_external_update(void) {
++    const uint64_t activeEpoch = gNmWsActiveExtEpoch.exchange(0ULL, std::memory_order_acq_rel);
++    uint32_t prev = gNmWsExtUpdateDepth.load(std::memory_order_acquire);
++    bool exitedTopLevel = true;
++    while (prev > 0u) {
++        const uint32_t next = prev - 1u;
++        if (gNmWsExtUpdateDepth.compare_exchange_weak(
++                prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++            exitedTopLevel = (next == 0u);
++            break;
++        }
++    }
++    if (exitedTopLevel) {
++        gNmWsInExternalUpdate.store(false, std::memory_order_release);
++    }
++    nm_v2_ws_drain_pending_submits_for_epoch(exitedTopLevel ? activeEpoch : 0ULL);
++}
++
+ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+                                                   NSArray<id<MTLAllocation>> *allocs) {
+     if (!batch || !allocs || allocs.count == 0) return;
+@@ -28907,12 +29074,12 @@ - (void)commit {
+         }();
+         const BOOL isWs = nm_v2_is_window_server_proc();
+         BOOL wsInExtUpdate = NO;
++        uint64_t wsExtEpoch = 0ULL;
+         if (isWs && pthread_main_np() != 0 &&
+             gNmWsFinishHooked.load(std::memory_order_acquire) &&
+             gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+-            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
++            wsInExtUpdate = nm_v2_ws_sample_ext_update(nowNs, &wsExtEpoch);
+         }
+         const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
+                                !hasPresentAtCommit && !hasCapWrite &&
+@@ -28931,7 +29098,7 @@ - (void)commit {
+             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+         }
+-        [_queue _commitBuffer:self preferInline:preferInline];
++        [_queue _commitBuffer:self preferInline:preferInline wsExtUpdateEpoch:wsExtEpoch];
+         if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
+                              (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
+             [self waitUntilScheduled];
+@@ -28990,8 +29157,8 @@ - (BOOL)commitAndWaitUntilSubmitted {
+         gNmWsFinishHooked.load(std::memory_order_acquire) &&
+         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+         const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+-        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
++        uint64_t wsExtEpoch = 0ULL;
++        if (nm_v2_ws_sample_ext_update(nowNs, &wsExtEpoch)) {
+             BOOL canAsync = NO;
+             NMV2_LOCK(self) {
+                 canAsync = (!_hasDirectCaptureWrite &&
+@@ -29006,7 +29173,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+                 if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                     gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+                 }
+-                [_queue _commitBuffer:self preferInline:NO];
++                [_queue _commitBuffer:self preferInline:NO wsExtUpdateEpoch:wsExtEpoch];
+                 nm_v2_cpuprof_on_commit();
+                 return ([self status] != MTLCommandBufferStatusError);
+             }
+@@ -49307,6 +49474,128 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (outHex && digest) *outHex = nm_v2_msl_digest_hex(digest);
+     return nm_v2_msl_extract_cached_mtlb(blob, digest, metalNaming);
+ }
++
++extern "C" void nm_v2_host_test_ws_reset_ext_state(int fullDrainOverride) {
++    os_unfair_lock_lock(&gNmWsQueuesLock);
++    [gNmWsQueues removeAllObjects];
++    os_unfair_lock_unlock(&gNmWsQueuesLock);
++    gNmWsExtUpdateDepth.store(0u, std::memory_order_release);
++    gNmWsActiveExtEpoch.store(0ULL, std::memory_order_release);
++    gNmWsExternalUpdateStartNs.store(0ULL, std::memory_order_release);
++    gNmWsInExternalUpdate.store(false, std::memory_order_release);
++    gNmWsFullDrainOverride.store(fullDrainOverride, std::memory_order_release);
++}
++
++extern "C" void nm_v2_host_test_ws_register_queue(id<MTLCommandQueue> queue) {
++    nm_v2_ws_register_queue_unchecked(queue);
++}
++
++extern "C" BOOL nm_v2_host_test_ws_full_drain_enabled(void) {
++    return nm_v2_ws_full_drain_enabled() ? YES : NO;
++}
++
++extern "C" void nm_v2_host_test_ws_begin_ext_update(uint64_t nowNs) {
++    nm_v2_ws_begin_external_update(nowNs);
++}
++
++extern "C" void nm_v2_host_test_ws_finish_ext_update(void) {
++    nm_v2_ws_finish_external_update();
++}
++
++extern "C" void nm_v2_host_test_ws_commit_cb(id<MTLCommandBuffer> cb,
++                                            BOOL preferInline,
++                                            uint64_t nowNs,
++                                            BOOL *outInWindow,
++                                            uint64_t *outEpoch) {
++    if (![(id)cb isKindOfClass:[NMV2CommandBuffer class]]) return;
++    NMV2CommandBuffer *ncb = (NMV2CommandBuffer *)cb;
++    uint64_t epoch = 0ULL;
++    bool inWindow = false;
++    if (gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++        inWindow = nm_v2_ws_sample_ext_update(nowNs, &epoch);
++    }
++    if (outInWindow) *outInWindow = inWindow ? YES : NO;
++    if (outEpoch) *outEpoch = epoch;
++    if (ncb->_queue) {
++        [ncb->_queue _commitBuffer:ncb preferInline:preferInline wsExtUpdateEpoch:epoch];
++    }
++}
++
++extern "C" void nm_v2_host_test_ws_queue_state(id<MTLCommandQueue> queue,
++                                               uint64_t *outEpoch,
++                                               uint64_t *outTargetSeq,
++                                               BOOL *outNeedFull,
++                                               uint64_t *outIssuedSeq,
++                                               uint64_t *outFinishedSeq,
++                                               uint32_t *outReadyCount,
++                                               uint32_t *outWaiters,
++                                               BOOL *outSubmitExecuting) {
++    if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
++    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
++    [q->_queueCond lock];
++    if (outEpoch) *outEpoch = q->_wsExtUpdateEpoch;
++    if (outTargetSeq) *outTargetSeq = q->_wsExtUpdateTargetSeq;
++    if (outNeedFull) *outNeedFull = q->_wsExtUpdateNeedsFullDrain;
++    if (outIssuedSeq) *outIssuedSeq = q->_issuedSubmitSeq;
++    if (outFinishedSeq) *outFinishedSeq = q->_finishedSubmitSeq;
++    if (outReadyCount) *outReadyCount = (uint32_t)q->_readyToSubmit.count;
++    if (outWaiters) *outWaiters = q->_queueCondWaiters;
++    if (outSubmitExecuting) *outSubmitExecuting = q->_submitExecuting;
++    [q->_queueCond unlock];
++}
++
++extern "C" void nm_v2_host_test_ws_queue_hold_submit(id<MTLCommandQueue> queue, BOOL hold) {
++    if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
++    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
++    [q->_queueCond lock];
++    q->_submitExecuting = hold;
++    if (q->_queueCondWaiters > 0u) [q->_queueCond broadcast];
++    [q->_queueCond unlock];
++}
++
++extern "C" void nm_v2_host_test_ws_queue_complete_one_synthetic(id<MTLCommandQueue> queue,
++                                                                uint64_t advanceFinishedSeq,
++                                                                BOOL keepExecuting) {
++    if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
++    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
++    [q->_queueCond lock];
++    uint64_t seq = advanceFinishedSeq;
++    if (q->_readyToSubmit.count > 0) {
++        NMV2CommandBuffer *item = q->_readyToSubmit[0];
++        [q->_readyToSubmit removeObjectAtIndex:0];
++        [q->_inFlightCommitted removeObject:item];
++        if (q->_pendingSubmitCount > 0u) q->_pendingSubmitCount -= 1u;
++        if (item->_waitFlagAtCommit && q->_pendingEventWaitSubmitCount > 0u) {
++            q->_pendingEventWaitSubmitCount -= 1u;
++        }
++        if (seq == 0ULL) seq = item->_submitSeq;
++    }
++    if (seq > q->_finishedSubmitSeq) {
++        q->_finishedSubmitSeq = seq;
++    }
++    q->_submitExecuting = keepExecuting;
++    if (q->_queueCondWaiters > 0u) [q->_queueCond broadcast];
++    [q->_queueCond unlock];
++}
++
++extern "C" void nm_v2_host_test_ws_queue_set_synthetic_seqs(id<MTLCommandQueue> queue,
++                                                            uint64_t issuedSeq,
++                                                            uint64_t finishedSeq,
++                                                            BOOL executing) {
++    if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
++    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
++    [q->_queueCond lock];
++    q->_issuedSubmitSeq = issuedSeq;
++    q->_finishedSubmitSeq = finishedSeq;
++    q->_submitExecuting = executing;
++    if (q->_queueCondWaiters > 0u) [q->_queueCond broadcast];
++    [q->_queueCond unlock];
++}
++
++extern "C" void nm_v2_host_test_ws_wait_up_to(id<MTLCommandQueue> queue, uint64_t targetSeq) {
++    if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
++    [(NMV2CommandQueue *)queue _waitForPendingSubmissionsUpTo:targetSeq];
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index e210bf1..f5f020f 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -44,6 +44,7 @@
+ #include <ctime>
+ #include <algorithm>
+ #include <atomic>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -147,6 +148,34 @@
+                                                           const uint8_t digest[CC_SHA256_DIGEST_LENGTH],
+                                                           BOOL metalNaming,
+                                                           NSString *__autoreleasing *outHex);
++extern "C" void nm_v2_host_test_ws_reset_ext_state(int fullDrainOverride);
++extern "C" void nm_v2_host_test_ws_register_queue(id<MTLCommandQueue> queue);
++extern "C" BOOL nm_v2_host_test_ws_full_drain_enabled(void);
++extern "C" void nm_v2_host_test_ws_begin_ext_update(uint64_t nowNs);
++extern "C" void nm_v2_host_test_ws_finish_ext_update(void);
++extern "C" void nm_v2_host_test_ws_commit_cb(id<MTLCommandBuffer> cb,
++                                            BOOL preferInline,
++                                            uint64_t nowNs,
++                                            BOOL *outInWindow,
++                                            uint64_t *outEpoch);
++extern "C" void nm_v2_host_test_ws_queue_state(id<MTLCommandQueue> queue,
++                                               uint64_t *outEpoch,
++                                               uint64_t *outTargetSeq,
++                                               BOOL *outNeedFull,
++                                               uint64_t *outIssuedSeq,
++                                               uint64_t *outFinishedSeq,
++                                               uint32_t *outReadyCount,
++                                               uint32_t *outWaiters,
++                                               BOOL *outSubmitExecuting);
++extern "C" void nm_v2_host_test_ws_queue_hold_submit(id<MTLCommandQueue> queue, BOOL hold);
++extern "C" void nm_v2_host_test_ws_queue_complete_one_synthetic(id<MTLCommandQueue> queue,
++                                                                uint64_t advanceFinishedSeq,
++                                                                BOOL keepExecuting);
++extern "C" void nm_v2_host_test_ws_queue_set_synthetic_seqs(id<MTLCommandQueue> queue,
++                                                            uint64_t issuedSeq,
++                                                            uint64_t finishedSeq,
++                                                            BOOL executing);
++extern "C" void nm_v2_host_test_ws_wait_up_to(id<MTLCommandQueue> queue, uint64_t targetSeq);
+ 
+ static bool nmv2_test_selected(const char *name) {
+     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
+@@ -6044,6 +6073,294 @@ static void test_sandbox_metal_cache_and_legacy_fallback(void) {
+     printf("PASS: sandbox shader cache probe + NMML envelope + legacy read-only fallback\n");
+ }
+ 
++static bool ws_wait_for_queue_waiters(id<MTLCommandQueue> q, uint32_t wantWaiters, int timeoutMs) {
++    for (int i = 0; i < timeoutMs * 2; ++i) {
++        uint32_t waiters = 0u;
++        nm_v2_host_test_ws_queue_state(q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &waiters, nullptr);
++        if (waiters >= wantWaiters) return true;
++        usleep(500);
++    }
++    return false;
++}
++
++static bool ws_wait_for_flag(const std::shared_ptr<std::atomic<bool>> &flag, int timeoutMs) {
++    for (int i = 0; i < timeoutMs * 2; ++i) {
++        if (flag->load(std::memory_order_acquire)) return true;
++        usleep(500);
++    }
++    return false;
++}
++
++static void test_ws_drain_submitseq_watermark(id<MTLDevice> dev) {
++    constexpr uint64_t kT0 = 10000000ULL;
++
++    // 1. Verify NM_V2_WS_FULL_DRAIN env var is read once and cached (no hot-path getenv jitter).
++    nm_v2_host_test_ws_reset_ext_state(-1);
++    setenv("NM_V2_WS_FULL_DRAIN", "1", 1);
++    assert(nm_v2_host_test_ws_full_drain_enabled() == YES);
++    unsetenv("NM_V2_WS_FULL_DRAIN");
++    assert(nm_v2_host_test_ws_full_drain_enabled() == YES);
++
++    // Switch to watermark mode via host-test override.
++    nm_v2_host_test_ws_reset_ext_state(0);
++
++    // 2. Watermark truncation: waits for frame CB (seq=1), ignores later unrelated CB (seq=2).
++    {
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(q);
++        nm_v2_host_test_ws_queue_hold_submit(q, YES);
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        id<MTLCommandBuffer> cb1 = [q commandBuffer];
++        BOOL inWin = NO;
++        uint64_t ep = 0ULL;
++        nm_v2_host_test_ws_commit_cb(cb1, NO, kT0 + 1000ULL, &inWin, &ep);
++        assert(inWin == YES && ep > 0ULL);
++
++        // Unrelated CB arriving after frame watermark (no epoch tag).
++        id<MTLCommandBuffer> cb2 = [q commandBuffer];
++        [cb2 commit];
++
++        uint64_t qEpoch = 0ULL, targetSeq = 0ULL, issued = 0ULL, finished = 0ULL;
++        uint32_t readyCount = 0u;
++        BOOL needFull = NO;
++        nm_v2_host_test_ws_queue_state(q, &qEpoch, &targetSeq, &needFull, &issued, &finished, &readyCount, nullptr, nullptr);
++        assert(qEpoch == ep && targetSeq == 1ULL && needFull == NO);
++        assert(issued == 2ULL && finished == 0ULL && readyCount == 2u);
++
++        auto drainDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            drainDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(q, 1u, 1000));
++        usleep(5000);
++        assert(!drainDone->load(std::memory_order_acquire));
++
++        // Finish cb1 (seq=1) while keeping cb2 (seq=2) queued and submitExecuting=YES.
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, YES);
++        assert(ws_wait_for_flag(drainDone, 1000));
++
++        nm_v2_host_test_ws_queue_state(q, &qEpoch, &targetSeq, &needFull, &issued, &finished, &readyCount, nullptr, nullptr);
++        assert(qEpoch == 0ULL && targetSeq == 0ULL && needFull == NO);
++        assert(finished == 1ULL && readyCount == 1u);
++
++        // Cleanup synthetic cb2.
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, NO);
++    }
++
++    // 3. Unrelated queue with held submitter never blocks finishExternalUpdate.
++    {
++        nm_v2_host_test_ws_reset_ext_state(0);
++        id<MTLCommandQueue> qActive = [dev newCommandQueue];
++        id<MTLCommandQueue> qOther = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(qActive);
++        nm_v2_host_test_ws_register_queue(qOther);
++
++        nm_v2_host_test_ws_queue_hold_submit(qOther, YES);
++        id<MTLCommandBuffer> cbOther = [qOther commandBuffer];
++        [cbOther commit];
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        id<MTLCommandBuffer> cbActive = [qActive commandBuffer];
++        BOOL inWin = NO;
++        uint64_t ep = 0ULL;
++        nm_v2_host_test_ws_commit_cb(cbActive, NO, kT0 + 1000ULL, &inWin, &ep);
++        assert(inWin == YES && ep > 0ULL);
++
++        nm_v2_host_test_ws_finish_ext_update();
++        uint64_t issued = 0ULL, finished = 0ULL;
++        nm_v2_host_test_ws_queue_state(qActive, nullptr, nullptr, nullptr, &issued, &finished, nullptr, nullptr, nullptr);
++        assert(issued >= 1ULL && finished == issued);
++
++        uint32_t otherReady = 0u;
++        BOOL otherExec = NO;
++        nm_v2_host_test_ws_queue_state(qOther, nullptr, nullptr, nullptr, nullptr, nullptr, &otherReady, nullptr, &otherExec);
++        assert(otherReady == 1u && otherExec == YES);
++
++        nm_v2_host_test_ws_queue_complete_one_synthetic(qOther, 0ULL, NO);
++    }
++
++    // 4. needsFullDrain fallback when a CB stalls behind an uncommitted predecessor in _enqueuedOrder.
++    {
++        nm_v2_host_test_ws_reset_ext_state(0);
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(q);
++        nm_v2_host_test_ws_queue_hold_submit(q, YES);
++
++        id<MTLCommandBuffer> cbPred = [q commandBuffer];
++        [cbPred enqueue];
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        id<MTLCommandBuffer> cbStalled = [q commandBuffer];
++        BOOL inWin = NO;
++        uint64_t ep = 0ULL;
++        nm_v2_host_test_ws_commit_cb(cbStalled, NO, kT0 + 1000ULL, &inWin, &ep);
++        assert(inWin == YES && ep > 0ULL);
++
++        uint64_t qEpoch = 0ULL, targetSeq = 0ULL;
++        BOOL needFull = NO;
++        nm_v2_host_test_ws_queue_state(q, &qEpoch, &targetSeq, &needFull, nullptr, nullptr, nullptr, nullptr, nullptr);
++        assert(qEpoch == ep && targetSeq == 0ULL && needFull == YES);
++
++        // Even if predecessor + another tagged CB commit in the same epoch, needsFullDrain stays YES.
++        [cbPred commit];
++        id<MTLCommandBuffer> cbFrameTail = [q commandBuffer];
++        nm_v2_host_test_ws_commit_cb(cbFrameTail, NO, kT0 + 2000ULL, &inWin, &ep);
++        id<MTLCommandBuffer> cbLate = [q commandBuffer];
++        [cbLate commit];
++
++        uint64_t issued = 0ULL;
++        uint32_t readyCount = 0u;
++        nm_v2_host_test_ws_queue_state(q, &qEpoch, &targetSeq, &needFull, &issued, nullptr, &readyCount, nullptr, nullptr);
++        assert(needFull == YES && targetSeq == 3ULL && issued == 4ULL && readyCount == 4u);
++
++        auto drainDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            drainDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(q, 1u, 1000));
++
++        // Finishing seq 1..3 (past targetSeq=3) must NOT release full drain while cbLate (seq=4) remains.
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, YES);
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, YES);
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, YES);
++        usleep(5000);
++        assert(!drainDone->load(std::memory_order_acquire));
++
++        // Draining cbLate releases full drain.
++        nm_v2_host_test_ws_queue_complete_one_synthetic(q, 0ULL, NO);
++        assert(ws_wait_for_flag(drainDone, 1000));
++    }
++
++    // 5. NM_V2_WS_FULL_DRAIN=1 forces full drain across non-participating queues.
++    {
++        nm_v2_host_test_ws_reset_ext_state(1);
++        id<MTLCommandQueue> qOther = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(qOther);
++        nm_v2_host_test_ws_queue_hold_submit(qOther, YES);
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        auto drainDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            drainDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(qOther, 1u, 1000));
++        usleep(5000);
++        assert(!drainDone->load(std::memory_order_acquire));
++
++        nm_v2_host_test_ws_queue_hold_submit(qOther, NO);
++        assert(ws_wait_for_flag(drainDone, 1000));
++    }
++
++    // 6. Anti-hang termination condition when queue is idle with finishedSubmitSeq < targetSeq.
++    {
++        nm_v2_host_test_ws_reset_ext_state(0);
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        nm_v2_host_test_ws_queue_set_synthetic_seqs(q, 10ULL, 5ULL, NO);
++        nm_v2_host_test_ws_wait_up_to(q, 10ULL);
++        nm_v2_host_test_ws_wait_up_to(q, 0ULL);
++
++        // With _submitExecuting=YES, it waits until cleared even if finishedSubmitSeq stays < targetSeq.
++        nm_v2_host_test_ws_queue_set_synthetic_seqs(q, 10ULL, 5ULL, YES);
++        auto waitDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_wait_up_to(q, 10ULL);
++            waitDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(q, 1u, 1000));
++        usleep(5000);
++        assert(!waitDone->load(std::memory_order_acquire));
++
++        nm_v2_host_test_ws_queue_hold_submit(q, NO);
++        assert(ws_wait_for_flag(waitDone, 1000));
++    }
++
++    // 7. Nested begin..finish and >=150 ms frame timeout poison active epoch to force full drain.
++    {
++        nm_v2_host_test_ws_reset_ext_state(0);
++        id<MTLCommandQueue> qOther = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(qOther);
++        nm_v2_host_test_ws_queue_hold_submit(qOther, YES);
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        nm_v2_host_test_ws_begin_ext_update(kT0 + 1000ULL);
++        auto innerDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            innerDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(qOther, 1u, 1000));
++        nm_v2_host_test_ws_queue_hold_submit(qOther, NO);
++        assert(ws_wait_for_flag(innerDone, 1000));
++
++        nm_v2_host_test_ws_queue_hold_submit(qOther, YES);
++        auto outerDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            outerDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(qOther, 1u, 1000));
++        nm_v2_host_test_ws_queue_hold_submit(qOther, NO);
++        assert(ws_wait_for_flag(outerDone, 1000));
++
++        // Frame exceeding 150 ms poisons active epoch -> full drain on finish.
++        nm_v2_host_test_ws_queue_hold_submit(qOther, YES);
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        id<MTLCommandBuffer> cbExpired = [qOther commandBuffer];
++        BOOL inWin = YES;
++        uint64_t ep = 99ULL;
++        nm_v2_host_test_ws_commit_cb(cbExpired, NO, kT0 + 200000000ULL, &inWin, &ep);
++        assert(inWin == NO && ep == 0ULL);
++
++        auto expDone = std::make_shared<std::atomic<bool>>(false);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++            nm_v2_host_test_ws_finish_ext_update();
++            expDone->store(true, std::memory_order_release);
++        });
++        assert(ws_wait_for_queue_waiters(qOther, 1u, 1000));
++        nm_v2_host_test_ws_queue_complete_one_synthetic(qOther, 0ULL, NO);
++        assert(ws_wait_for_flag(expDone, 1000));
++    }
++
++    // 8. Error propagation: failed CB still advances _finishedSubmitSeq and reports error cleanly.
++    {
++        nm_v2_host_test_ws_reset_ext_state(0);
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        nm_v2_host_test_ws_register_queue(q);
++        id<MTLTexture> a = make_private_rgba8_64(dev);
++        id<MTLTexture> b = make_private_rgba8_64(dev);
++        id<MTLSharedEvent> ev = [dev newSharedEvent];
++
++        nm_v2_host_test_ws_begin_ext_update(kT0);
++        id<MTLCommandBuffer> cbErr = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cbErr blitCommandEncoder];
++        [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
++                 sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
++          destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [bl endEncoding];
++        [cbErr encodeSignalEvent:ev value:11];
++        BOOL inWin = NO;
++        uint64_t ep = 0ULL;
++        nm_v2_host_test_ws_commit_cb(cbErr, NO, kT0 + 1000ULL, &inWin, &ep);
++        assert(inWin == YES && ep > 0ULL);
++
++        nm_v2_host_test_ws_finish_ext_update();
++        [cbErr waitUntilCompleted];
++        assert(cbErr.status == MTLCommandBufferStatusError);
++        assert(ev.signaledValue == 11);
++
++        uint64_t issued = 0ULL, finished = 0ULL;
++        nm_v2_host_test_ws_queue_state(q, nullptr, nullptr, nullptr, &issued, &finished, nullptr, nullptr, nullptr);
++        assert(issued == 1ULL && finished == 1ULL);
++    }
++
++    nm_v2_host_test_ws_reset_ext_state(-1);
++    printf("PASS: WS drain submitSeq watermark, unrelated queue skip, full-drain fallback, anti-hang, nesting & error propagation\n");
++}
++
+ int main() {
+     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+@@ -6113,6 +6430,7 @@ int main() {
+         NMV2_RUN_TEST(test_small_buf_slab_idle_trim, dev);
+         NMV2_RUN_TEST(test_cross_process_gpu_reclaim_notify);
+         NMV2_RUN_TEST(test_sandbox_metal_cache_and_legacy_fallback);
++        NMV2_RUN_TEST(test_ws_drain_submitseq_watermark, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

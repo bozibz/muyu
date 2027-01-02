@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:30:59 +0800
+Subject: [PATCH] ir3: Do not bring back 64-bit phis
+
+nir_opt_if() moves a pack_64_2x32_split of loop phis into the blocks before
+and at the end of the loop, which leaves a phi of the packed value. By then
+nir_lower_64bit_phis() has run, and the backend takes such a phi for one of
+32 bits. An address that a loop advances lost its upper half that way.
+---
+ src/freedreno/ir3/ir3_context.c | 2 +-
+ src/freedreno/ir3/ir3_nir.c     | 4 +++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+index 449368e..25a0a93 100644
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -152,7 +152,7 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+        * empty (e.g., when lowering predicates) so make sure ifs are in that
+        * canonical form again.
+        */
+-      NIR_PASS(_, ctx->s, nir_opt_if, 0);
++      NIR_PASS(_, ctx->s, nir_opt_if, nir_opt_if_avoid_64bit_phis);
+    }
+ 
+    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 6cc08f0..91d6df2 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -404,7 +404,9 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+          OPT(s, nir_opt_copy_prop);
+          OPT(s, nir_opt_dce);
+       }
+-      progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      progress |= OPT(s, nir_opt_if,
++                      nir_opt_if_optimize_phi_true_false |
++                         nir_opt_if_avoid_64bit_phis);
+       progress |= OPT(s, nir_opt_loop_unroll);
+       progress |= OPT(s, nir_opt_phi_to_bool);
+       progress |= OPT(s, nir_opt_remove_phis);

@@ -1,0 +1,721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:00:22 +0800
+Subject: [PATCH] tu: Update acceleration structures in place
+
+An update was a build from the start. Now a BLAS keeps its tree. One
+dispatch with an invocation per node writes the leaves from where the
+primitives are now, and the last child of a node to be done goes on with
+the node, up to the root. The unused upper half of child_count has how many
+are done.
+
+Since the tree stays, it is worth a good one: PLOC, unless a fast build is
+preferred. The number of nodes stays, too, so what was compacted can be
+updated. An update finds it by the compacted size, which the header now has
+for each BLAS that may be updated.
+
+A TLAS is still built anew. An update from one structure into another has
+to be a copy and an update of that for now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/bvh/encode.comp          | 134 +--------------
+ src/freedreno/vulkan/bvh/encode_internal.h    | 158 ++++++++++++++++++
+ src/freedreno/vulkan/bvh/meson.build          |   6 +
+ src/freedreno/vulkan/bvh/tu_bvh_defines.h     |   8 +
+ src/freedreno/vulkan/bvh/update.comp          | 128 ++++++++++++++
+ .../vulkan/tu_acceleration_structure.cc       | 100 ++++++++++-
+ 6 files changed, 402 insertions(+), 132 deletions(-)
+ create mode 100644 src/freedreno/vulkan/bvh/encode_internal.h
+ create mode 100644 src/freedreno/vulkan/bvh/update.comp
+
+diff --git a/src/freedreno/vulkan/bvh/encode.comp b/src/freedreno/vulkan/bvh/encode.comp
+--- a/src/freedreno/vulkan/bvh/encode.comp
++++ b/src/freedreno/vulkan/bvh/encode.comp
+@@ -28,6 +28,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+ #include "tu_bvh_defines.h"
+ #define VK_USED_BUILD_FLAGS (VK_BUILD_FLAG_HAS_QUADS)
+ #include "vk_bvh_helpers.h"
++#include "encode_internal.h"
+ 
+ layout(push_constant) uniform CONSTS {
+    encode_args args;
+@@ -197,133 +198,10 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
+    DEREF(dst).type_flags = type_flags;
+ }
+ 
+-/* Truncate to bfloat16 while rounding down. bfloat16 is used to store the bases.
+- */
+-
+-u16vec3 to_bfloat_round_down(vec3 coord)
+-{
+-   u32vec3 icoord = floatBitsToUint(coord);
+-   return u16vec3(mix(icoord >> 16, (icoord + 0xffff) >> 16, notEqual(icoord & u32vec3(0x80000000), u32vec3(0))));
+-}
+-
+-/* Approximate subtraction while rounding up. Return a result greater than or
+- * equal to the infinitely-precise result. This just uses the native
+- * subtraction and then shifts one ULP towards infinity. Because the result is
+- * further rounded, it should usually be good enough while being faster than
+- * emulated floating-point math.
+- *
+- * We assume here that the result is always nonnegative, because it's only used
+- * to subtract away the base.
+- */
+-
+-vec3 subtract_round_up_approx(vec3 a, vec3 b)
+-{
+-   vec3 f = a - b;
+-   u32vec3 i = floatBitsToUint(f);
+-
+-   i++;
+-
+-   /* Handle infinity/zero special cases */
+-   i = mix(i, floatBitsToUint(f), isinf(f));
+-   i = mix(i, floatBitsToUint(f), equal(f, vec3(0)));
+-
+-   return uintBitsToFloat(i);
+-}
+-
+-vec3 subtract_round_down_approx(vec3 a, vec3 b)
+-{
+-   vec3 f = a - b;
+-   u32vec3 i = floatBitsToUint(f);
+-
+-   i--;
+-
+-   /* Handle infinity/zero special cases */
+-   i = mix(i, floatBitsToUint(f), isinf(f));
+-   i = mix(i, floatBitsToUint(f), equal(f, vec3(0)));
+-
+-   return uintBitsToFloat(i);
+-}
+-
+-u32vec3 extract_mantissa(vec3 f)
++vk_aabb
++child_aabb(uint32_t child)
+ {
+-   return mix((floatBitsToUint(f) & 0x7fffff) | 0x800000, u32vec3(0), equal(f, vec3(0)));
+-}
+-
+-void
+-encode_internal_node(uint32_t children[8], uint32_t children_offset, uint child_count,
+-                     vec3 min_offset, vec3 max_offset, uint32_t bvh_offset)
+-{
+-   REF(tu_internal_node) dst_node = REF(tu_internal_node)(OFFSET(args.output_bvh, SIZEOF(tu_internal_node) * bvh_offset));
+-
+-   DEREF(dst_node).id = children_offset;
+-
+-   u16vec3 base_bfloat = to_bfloat_round_down(min_offset);
+-   vec3 base_float = uintBitsToFloat(u32vec3(base_bfloat) << 16);
+-   DEREF(dst_node).bases[0] = base_bfloat.x;
+-   DEREF(dst_node).bases[1] = base_bfloat.y;
+-   DEREF(dst_node).bases[2] = base_bfloat.z;
+-
+-   vec3 children_max = subtract_round_up_approx(max_offset, base_float);
+-
+-   /* The largest child offset will be encoded in 8 bits, including the
+-    * explicit leading 1. We need to downcast to this precision while rounding
+-    * up to catch cases where the exponent is increased by rounding up, then
+-    * extract the exponent. Because children_max is always nonnegative, we can 
+-    * do the downcast with "(floatBitsToUint(children_max) + 0xffff) >> 16",
+-    * and then we further shift to get the rounded exponent.
+-    */
+-   u16vec3 exponents = u16vec3((floatBitsToUint(children_max) + 0xffff) >> 23);
+-   u8vec3 exponents_u8 = u8vec3(exponents);
+-   DEREF(dst_node).exponents[0] = exponents_u8.x;
+-   DEREF(dst_node).exponents[1] = exponents_u8.y;
+-   DEREF(dst_node).exponents[2] = exponents_u8.z;
+-
+-   for (uint32_t i = 0; i < child_count; i++) {
+-      uint32_t offset = ir_id_to_offset(children[i]);
+-
+-      vk_aabb child_aabb =
+-         DEREF(REF(vk_ir_node)OFFSET(args.intermediate_bvh, offset)).aabb;
+-
+-      /* Note: because we subtract from the minimum, we should never have a
+-       * negative value here.
+-       */
+-      vec3 child_min = subtract_round_down_approx(child_aabb.min, base_float);
+-      vec3 child_max = subtract_round_up_approx(child_aabb.max, base_float);
+-      
+-      u16vec3 child_min_exponents = u16vec3(floatBitsToUint(child_min) >> 23);
+-      u16vec3 child_max_exponents = u16vec3(floatBitsToUint(child_max) >> 23);
+-
+-      u16vec3 child_min_shift = u16vec3(16) + exponents - child_min_exponents;
+-      /* Divide the mantissa by 2**child_min_shift, rounding down */
+-      u8vec3 child_min_mantissas =
+-         mix(u8vec3(extract_mantissa(child_min) >> child_min_shift), u8vec3(0),
+-		       greaterThanEqual(child_min_shift, u16vec3(32)));
+-      u16vec3 child_max_shift = u16vec3(16) + exponents - child_max_exponents;
+-      /* Divide the mantissa by 2**child_max_shift, rounding up */
+-      u8vec3 child_max_mantissas =
+-         mix(u8vec3((extract_mantissa(child_max) + ((u32vec3(1u) << u32vec3(child_max_shift)) - 1)) >> child_max_shift),
+-             u8vec3(notEqual(extract_mantissa(child_max), u32vec3(0))),
+-             greaterThanEqual(child_max_shift, u16vec3(32)));
+-
+-      DEREF(dst_node).mantissas[i][0][0] = child_min_mantissas.x;
+-      DEREF(dst_node).mantissas[i][0][1] = child_min_mantissas.y;
+-      DEREF(dst_node).mantissas[i][0][2] = child_min_mantissas.z;
+-      DEREF(dst_node).mantissas[i][1][0] = child_max_mantissas.x;
+-      DEREF(dst_node).mantissas[i][1][1] = child_max_mantissas.y;
+-      DEREF(dst_node).mantissas[i][1][2] = child_max_mantissas.z;
+-   }
+-
+-   for (uint32_t i = child_count; i < 8; i++) {
+-      DEREF(dst_node).mantissas[i][0][0] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][0][1] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][0][2] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][1][0] = uint8_t(0);
+-      DEREF(dst_node).mantissas[i][1][1] = uint8_t(0);
+-      DEREF(dst_node).mantissas[i][1][2] = uint8_t(0);
+-   }
+-
+-   DEREF(dst_node).child_count = uint8_t(child_count);
+-   DEREF(dst_node).type_flags = uint16_t(args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? (TU_NODE_TYPE_TLAS >> 16) : 0);
++   return DEREF(REF(vk_ir_node)OFFSET(args.intermediate_bvh, ir_id_to_offset(child))).aabb;
+ }
+ 
+ void
+@@ -468,7 +346,9 @@ main()
+                     gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+ 
+       if (found_child_count > 1 || found_child_count == 0)
+-         encode_internal_node(children, children_offset, found_child_count, min_offset, max_offset, bvh_offset);
++         encode_internal_node(args.output_bvh, children, children_offset, found_child_count,
++                              vk_aabb(min_offset, max_offset), bvh_offset,
++                              args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR);
+ 
+       break;
+    }
+diff --git a/src/freedreno/vulkan/bvh/encode_internal.h b/src/freedreno/vulkan/bvh/encode_internal.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/bvh/encode_internal.h
+@@ -0,0 +1,158 @@
++/*
++ * Copyright © 2022 Friedrich Vock
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++#ifndef TU_BVH_ENCODE_INTERNAL_H
++#define TU_BVH_ENCODE_INTERNAL_H
++
++/* Truncate to bfloat16 while rounding down. bfloat16 is used to store the bases.
++ */
++
++u16vec3 to_bfloat_round_down(vec3 coord)
++{
++   u32vec3 icoord = floatBitsToUint(coord);
++   return u16vec3(mix(icoord >> 16, (icoord + 0xffff) >> 16, notEqual(icoord & u32vec3(0x80000000), u32vec3(0))));
++}
++
++/* Approximate subtraction while rounding up. Return a result greater than or
++ * equal to the infinitely-precise result. This just uses the native
++ * subtraction and then shifts one ULP towards infinity. Because the result is
++ * further rounded, it should usually be good enough while being faster than
++ * emulated floating-point math.
++ *
++ * We assume here that the result is always nonnegative, because it's only used
++ * to subtract away the base.
++ */
++
++vec3 subtract_round_up_approx(vec3 a, vec3 b)
++{
++   vec3 f = a - b;
++   u32vec3 i = floatBitsToUint(f);
++
++   i++;
++
++   /* Handle infinity/zero special cases */
++   i = mix(i, floatBitsToUint(f), isinf(f));
++   i = mix(i, floatBitsToUint(f), equal(f, vec3(0)));
++
++   return uintBitsToFloat(i);
++}
++
++vec3 subtract_round_down_approx(vec3 a, vec3 b)
++{
++   vec3 f = a - b;
++   u32vec3 i = floatBitsToUint(f);
++
++   i--;
++
++   /* Handle infinity/zero special cases */
++   i = mix(i, floatBitsToUint(f), isinf(f));
++   i = mix(i, floatBitsToUint(f), equal(f, vec3(0)));
++
++   return uintBitsToFloat(i);
++}
++
++u32vec3 extract_mantissa(vec3 f)
++{
++   return mix((floatBitsToUint(f) & 0x7fffff) | 0x800000, u32vec3(0), equal(f, vec3(0)));
++}
++
++/* The bounds of what CHILDREN has, which whoever includes this defines. They
++ * are asked for one at a time, to not have eight in registers.
++ */
++vk_aabb child_aabb(uint32_t child);
++
++void
++encode_internal_node(VOID_REF bvh, uint32_t children[8], uint32_t children_offset, uint child_count,
++                     vk_aabb bounds, uint32_t bvh_offset, bool tlas)
++{
++   REF(tu_internal_node) dst_node = REF(tu_internal_node)(OFFSET(bvh, SIZEOF(tu_internal_node) * bvh_offset));
++
++   DEREF(dst_node).id = children_offset;
++
++   u16vec3 base_bfloat = to_bfloat_round_down(bounds.min);
++   vec3 base_float = uintBitsToFloat(u32vec3(base_bfloat) << 16);
++   DEREF(dst_node).bases[0] = base_bfloat.x;
++   DEREF(dst_node).bases[1] = base_bfloat.y;
++   DEREF(dst_node).bases[2] = base_bfloat.z;
++
++   vec3 children_max = subtract_round_up_approx(bounds.max, base_float);
++
++   /* The largest child offset will be encoded in 8 bits, including the
++    * explicit leading 1. We need to downcast to this precision while rounding
++    * up to catch cases where the exponent is increased by rounding up, then
++    * extract the exponent. Because children_max is always nonnegative, we can 
++    * do the downcast with "(floatBitsToUint(children_max) + 0xffff) >> 16",
++    * and then we further shift to get the rounded exponent.
++    */
++   u16vec3 exponents = u16vec3((floatBitsToUint(children_max) + 0xffff) >> 23);
++   u8vec3 exponents_u8 = u8vec3(exponents);
++   DEREF(dst_node).exponents[0] = exponents_u8.x;
++   DEREF(dst_node).exponents[1] = exponents_u8.y;
++   DEREF(dst_node).exponents[2] = exponents_u8.z;
++
++   for (uint32_t i = 0; i < child_count; i++) {
++      vk_aabb aabb = child_aabb(children[i]);
++
++      /* Note: because we subtract from the minimum, we should never have a
++       * negative value here.
++       */
++      vec3 child_min = subtract_round_down_approx(aabb.min, base_float);
++      vec3 child_max = subtract_round_up_approx(aabb.max, base_float);
++      
++      u16vec3 child_min_exponents = u16vec3(floatBitsToUint(child_min) >> 23);
++      u16vec3 child_max_exponents = u16vec3(floatBitsToUint(child_max) >> 23);
++
++      u16vec3 child_min_shift = u16vec3(16) + exponents - child_min_exponents;
++      /* Divide the mantissa by 2**child_min_shift, rounding down */
++      u8vec3 child_min_mantissas =
++         mix(u8vec3(extract_mantissa(child_min) >> child_min_shift), u8vec3(0),
++		       greaterThanEqual(child_min_shift, u16vec3(32)));
++      u16vec3 child_max_shift = u16vec3(16) + exponents - child_max_exponents;
++      /* Divide the mantissa by 2**child_max_shift, rounding up */
++      u8vec3 child_max_mantissas =
++         mix(u8vec3((extract_mantissa(child_max) + ((u32vec3(1u) << u32vec3(child_max_shift)) - 1)) >> child_max_shift),
++             u8vec3(notEqual(extract_mantissa(child_max), u32vec3(0))),
++             greaterThanEqual(child_max_shift, u16vec3(32)));
++
++      DEREF(dst_node).mantissas[i][0][0] = child_min_mantissas.x;
++      DEREF(dst_node).mantissas[i][0][1] = child_min_mantissas.y;
++      DEREF(dst_node).mantissas[i][0][2] = child_min_mantissas.z;
++      DEREF(dst_node).mantissas[i][1][0] = child_max_mantissas.x;
++      DEREF(dst_node).mantissas[i][1][1] = child_max_mantissas.y;
++      DEREF(dst_node).mantissas[i][1][2] = child_max_mantissas.z;
++   }
++
++   for (uint32_t i = child_count; i < 8; i++) {
++      DEREF(dst_node).mantissas[i][0][0] = uint8_t(0xff);
++      DEREF(dst_node).mantissas[i][0][1] = uint8_t(0xff);
++      DEREF(dst_node).mantissas[i][0][2] = uint8_t(0xff);
++      DEREF(dst_node).mantissas[i][1][0] = uint8_t(0);
++      DEREF(dst_node).mantissas[i][1][1] = uint8_t(0);
++      DEREF(dst_node).mantissas[i][1][2] = uint8_t(0);
++   }
++
++   DEREF(dst_node).child_count = uint8_t(child_count);
++   DEREF(dst_node).type_flags = uint16_t(tlas ? (TU_NODE_TYPE_TLAS >> 16) : 0);
++}
++
++#endif
+diff --git a/src/freedreno/vulkan/bvh/meson.build b/src/freedreno/vulkan/bvh/meson.build
+--- a/src/freedreno/vulkan/bvh/meson.build
++++ b/src/freedreno/vulkan/bvh/meson.build
+@@ -25,6 +25,11 @@ bvh_shaders = [
+     'encode',
+     [],
+   ],
++  [
++    'update.comp',
++    'update',
++    [],
++  ],
+   [
+     'header.comp',
+     'header',
+@@ -40,6 +45,7 @@ bvh_shaders = [
+ tu_bvh_include_dir = dir_source_root + '/src/freedreno/vulkan/bvh'
+ 
+ tu_bvh_includes = files(
++  'encode_internal.h',
+   'tu_bvh_defines.h',
+ )
+ 
+diff --git a/src/freedreno/vulkan/bvh/tu_bvh_defines.h b/src/freedreno/vulkan/bvh/tu_bvh_defines.h
+--- a/src/freedreno/vulkan/bvh/tu_bvh_defines.h
++++ b/src/freedreno/vulkan/bvh/tu_bvh_defines.h
+@@ -154,6 +154,14 @@ struct encode_args {
+    uint32_t geometry_type;
+ };
+ 
++struct update_args {
++   VOID_REF header;
++   /* A vk_aabb for each node. */
++   VOID_REF bounds;
++   /* A vk_bvh_geometry_data for each geometry. */
++   VOID_REF geometries;
++};
++
+ struct header_args {
+    REF(vk_ir_header) src;
+    REF(tu_accel_struct_header) dst;
+diff --git a/src/freedreno/vulkan/bvh/update.comp b/src/freedreno/vulkan/bvh/update.comp
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/bvh/update.comp
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: MIT */
++
++/* Moves the nodes of a BLAS to where its primitives are now. The tree stays as
++ * it is: one invocation for each leaf writes the leaf, and the last of those
++ * that come from the children of a node goes on with that node.
++ */
++
++#version 460
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++#include "tu_bvh_defines.h"
++#define VK_USED_BUILD_FLAGS (0)
++#include "vk_bvh_helpers.h"
++#include "encode_internal.h"
++
++#define SpvCapabilitySignedZeroInfNanPreserve 4466
++#define SpvExecutionModeSignedZeroInfNanPreserve 4461
++spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
++                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
++                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
++
++layout(push_constant) uniform CONSTS {
++   update_args args;
++};
++
++/* The upper half of tu_internal_node::child_count, which is zero when nobody
++ * updates the node, has how many of the children are done.
++ */
++#define NODE_COUNTS_WORD 15
++#define CHILD_COUNT_SHIFT 8
++#define CHILDREN_DONE_SHIFT 12
++
++vk_aabb
++child_aabb(uint32_t child)
++{
++   return DEREF(INDEX(vk_aabb, args.bounds, child));
++}
++
++vk_aabb
++update_leaf(REF(tu_leaf_node) leaf)
++{
++   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, args.geometries, DEREF(leaf).geometry_id));
++   uint32_t id = DEREF(leaf).id;
++   vec3 corners[3];
++
++   if (geom.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
++      VOID_REF src = OFFSET(geom.data, id * geom.stride);
++      for (uint32_t i = 0; i < 2; i++)
++         for (uint32_t comp = 0; comp < 3; comp++)
++            corners[i][comp] = DEREF(INDEX(float, src, i * 3 + comp));
++      corners[2] = corners[1];
++   } else {
++      triangle_indices indices = load_indices(geom.indices, geom.index_format, id);
++      triangle_vertices vertices = load_vertices(geom.data, indices, geom.vertex_format, geom.stride);
++
++      mat4 transform = mat4(1.0);
++      if (geom.transform != NULL) {
++         for (uint32_t col = 0; col < 4; col++)
++            for (uint32_t row = 0; row < 3; row++)
++               transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4));
++      }
++      for (uint32_t i = 0; i < 3; i++)
++         corners[i] = (transform * vertices.vertex[i]).xyz;
++   }
++
++   /* The leaves of a build do the same with an inactive primitive. */
++   if (any(isnan(corners[0])) || any(isnan(corners[1])) || any(isnan(corners[2])))
++      corners[0] = corners[1] = corners[2] = vec3(0.0);
++
++   for (uint32_t i = 0; i < 3; i++)
++      for (uint32_t comp = 0; comp < 3; comp++)
++         DEREF(leaf).coords[i][comp] = corners[i][comp];
++
++   return vk_aabb(min(min(corners[0], corners[1]), corners[2]), max(max(corners[0], corners[1]), corners[2]));
++}
++
++void
++main()
++{
++   REF(tu_accel_struct_header) header = REF(tu_accel_struct_header)(args.header);
++   uint32_t node = gl_GlobalInvocationID.x;
++   uint64_t bvh = DEREF(header).bvh_ptr;
++   uint64_t end = args.header + DEREF(header).compacted_size;
++
++   if (node >= uint32_t(end - bvh) / SIZEOF(tu_leaf_node))
++      return;
++
++   REF(tu_leaf_node) leaf = REF(tu_leaf_node)(OFFSET(bvh, node * SIZEOF(tu_leaf_node)));
++   if ((DEREF(leaf).type_flags & TU_NODE_TYPE_LEAF) == 0)
++      return;
++
++   vk_aabb bounds = update_leaf(leaf);
++
++   for (;;) {
++      uint32_t parent = DEREF(REF(uint32_t)(bvh - node * 4 - 4));
++      if (parent == VK_BVH_INVALID_NODE) {
++         DEREF(header).aabb = bounds;
++         return;
++      }
++
++      DEREF(INDEX(vk_aabb, args.bounds, node)) = bounds;
++
++      REF(tu_internal_node) parent_node = REF(tu_internal_node)(OFFSET(bvh, parent * SIZEOF(tu_internal_node)));
++      uint32_t counts = atomicAdd(DEREF(INDEX(uint32_t, parent_node, NODE_COUNTS_WORD)), 1u << CHILDREN_DONE_SHIFT,
++                                  gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++      uint32_t child_count = (counts >> CHILD_COUNT_SHIFT) & 0xf;
++      if (((counts >> CHILDREN_DONE_SHIFT) & 0xf) != child_count - 1)
++         return;
++
++      uint32_t first = DEREF(parent_node).id;
++      uint32_t children[8];
++      bounds = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
++      for (uint32_t i = 0; i < 8; i++) {
++         children[i] = first + i;
++         if (i < child_count) {
++            vk_aabb child = child_aabb(children[i]);
++            bounds.min = min(bounds.min, child.min);
++            bounds.max = max(bounds.max, child.max);
++         }
++      }
++
++      /* This writes the counts, too. */
++      encode_internal_node(bvh, children, first, child_count, bounds, parent, false);
++      node = parent;
++   }
++}
+diff --git a/src/freedreno/vulkan/tu_acceleration_structure.cc b/src/freedreno/vulkan/tu_acceleration_structure.cc
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -36,6 +36,10 @@ static const uint32_t encode_spv[] = {
+ #include "bvh/encode.spv.h"
+ };
+ 
++static const uint32_t update_spv[] = {
++#include "bvh/update.spv.h"
++};
++
+ static const uint32_t header_spv[] = {
+ #include "bvh/header.spv.h"
+ };
+@@ -154,10 +158,23 @@ get_bvh_size(VkDevice device,
+    return layout.size;
+ }
+ 
++/* An update has the bounds of each node there. */
++static VkDeviceSize
++tu_get_update_scratch_size(VkDevice device,
++                           const struct vk_acceleration_structure_build_state *state)
++{
++   return (VkDeviceSize) (state->internal_node_count + state->leaf_node_count) * sizeof(vk_aabb);
++}
++
+ static void
+ tu_get_build_config(VkDevice device,
+                     struct vk_acceleration_structure_build_state *state)
+ {
++   /* An update keeps the tree, which is worth a good one, then. */
++   if (state->config.updateable && state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH &&
++       state->leaf_node_count > 4 &&
++       !(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
++      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_PLOC;
+ }
+ 
+ static void
+@@ -167,6 +184,8 @@ tu_init_scratch(VkCommandBuffer commandBuffer,
+ {
+    for (uint32_t i = 0; i < build_count; ++i) {
+       const struct vk_acceleration_structure_build_state *state = &states[i];
++      if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
++         continue;
+ 
+       struct vk_ir_header header = VK_IR_HEADER_INIT;
+       tu_write_buffer_cp(commandBuffer, state->build_info->scratchData.deviceAddress + state->scratch.header_offset,
+@@ -185,6 +204,59 @@ tu_init_scratch(VkCommandBuffer commandBuffer,
+                                 1, &barrier, 0, NULL, 0, NULL);
+ }
+ 
++static void
++tu_update(struct tu_cmd_buffer *cmdbuf,
++          struct vk_acceleration_structure_build_state *states,
++          uint32_t build_count)
++{
++   VkCommandBuffer commandBuffer = tu_cmd_buffer_to_handle(cmdbuf);
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++
++   VkResult result =
++      get_pipeline_spv(cmdbuf->device, "update", update_spv, sizeof(update_spv), sizeof(update_args), &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmdbuf->vk, result);
++      return;
++   }
++
++   tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++
++   for (uint32_t i = 0; i < build_count; i++) {
++      const struct vk_acceleration_structure_build_state *state = &states[i];
++      if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
++         continue;
++
++      const VkAccelerationStructureBuildGeometryInfoKHR *build_info = state->build_info;
++      VK_FROM_HANDLE(vk_acceleration_structure, dst, build_info->dstAccelerationStructure);
++      assert(build_info->srcAccelerationStructure == build_info->dstAccelerationStructure);
++
++      struct tu_cs_memory geometries;
++      result = tu_cs_alloc(&cmdbuf->sub_cs, DIV_ROUND_UP(build_info->geometryCount * sizeof(struct vk_bvh_geometry_data), 64),
++                           16, &geometries);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmdbuf->vk, result);
++         return;
++      }
++      for (uint32_t j = 0; j < build_info->geometryCount; j++) {
++         reinterpret_cast<struct vk_bvh_geometry_data *>(geometries.map)[j] =
++            vk_fill_geometry_data(build_info->type, 0, j,
++                                  build_info->pGeometries ? &build_info->pGeometries[j] : build_info->ppGeometries[j],
++                                  &state->build_range_infos[j]);
++      }
++
++      const struct update_args args = {
++         .header = vk_acceleration_structure_get_va(dst),
++         .bounds = build_info->scratchData.deviceAddress,
++         .geometries = geometries.iova,
++      };
++      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
++
++      /* How many of these there are is up to the GPU. */
++      tu_dispatch_unaligned(commandBuffer, state->internal_node_count + state->leaf_node_count, 1, 1);
++   }
++}
++
+ static void
+ tu_encode(VkCommandBuffer commandBuffer,
+           struct vk_device *vk_device,
+@@ -199,6 +271,14 @@ tu_encode(VkCommandBuffer commandBuffer,
+    VkPipeline pipeline;
+    VkPipelineLayout layout;
+ 
++   uint32_t update_count = 0;
++   for (uint32_t i = 0; i < build_count; i++)
++      update_count += states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
++   if (update_count)
++      tu_update(cmdbuf, states, build_count);
++   if (update_count == build_count)
++      return;
++
+    /* Insert barrier so that build data gets reflected properly for encode pass */
+    vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
+ 
+@@ -210,12 +290,17 @@ tu_encode(VkCommandBuffer commandBuffer,
+ 
+    tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+-   bool has_compaction = false;
++   /* An update also has to know how many nodes there are. */
++   const VkBuildAccelerationStructureFlagsKHR needs_size =
++      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
++   bool has_size = false;
+    for (uint32_t i = 0; i < build_count; i++) {
+       const struct vk_acceleration_structure_build_state *state = &states[i];
++      if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
++         continue;
+ 
+-      if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR)
+-         has_compaction = true;
++      if (state->build_info->flags & needs_size)
++         has_size = true;
+ 
+       VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+       VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
+@@ -240,7 +325,7 @@ tu_encode(VkCommandBuffer commandBuffer,
+                                      intermediate_header_addr + offsetof(struct vk_ir_header, ir_internal_node_count));
+    }
+ 
+-   if (has_compaction) {
++   if (has_size) {
+       result =
+          get_pipeline_spv(device, "header", header_spv, sizeof(header_spv), sizeof(header_args), &pipeline, &layout);
+       if (result != VK_SUCCESS) {
+@@ -262,6 +347,8 @@ tu_encode(VkCommandBuffer commandBuffer,
+ 
+    for (uint32_t i = 0; i < build_count; i++) {
+       const struct vk_acceleration_structure_build_state *state = &states[i];
++      if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
++         continue;
+ 
+       VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+       VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
+@@ -276,7 +363,7 @@ tu_encode(VkCommandBuffer commandBuffer,
+ 
+       uint32_t instance_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? state->leaf_node_count : 0;
+ 
+-      if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR) {
++      if (state->build_info->flags & needs_size) {
+          base = offsetof(struct tu_accel_struct_header, instance_count);
+ 
+          struct header_args args = {
+@@ -323,6 +410,7 @@ tu_encode(VkCommandBuffer commandBuffer,
+ const struct vk_acceleration_structure_build_ops tu_as_build_ops = {
+    .get_build_config = tu_get_build_config,
+    .get_as_size = get_bvh_size,
++   .get_update_scratch_size = tu_get_update_scratch_size,
+    .init_scratch = tu_init_scratch,
+    .encode = tu_encode,
+ };
+@@ -368,6 +456,7 @@ tu_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t inf
+                        (device->physical_device->expose_double_threadsize ? 2 : 1),
+       .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb),
+       .emit_markers = false,
++      .has_update = true,
+    };
+ 
+    vk_cmd_build_acceleration_structures(commandBuffer,
+@@ -518,6 +607,7 @@ tu_GetAccelerationStructureBuildSizesKHR(VkDevice _device, VkAccelerationStructu
+    struct vk_acceleration_structure_build_args args = {
+       .subgroup_size = device->physical_device->info->threadsize_base *
+                        (device->physical_device->expose_double_threadsize ? 2 : 1),
++      .has_update = true,
+    };
+ 
+    vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts,

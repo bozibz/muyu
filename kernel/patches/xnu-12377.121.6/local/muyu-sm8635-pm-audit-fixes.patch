@@ -1,0 +1,602 @@
+From muyu@local Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 18 Dec 2026 22:56:01 +0800
+Subject: [PATCH] arm64: align muyu idle and sleep contracts with SM8635
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/arm64/piano_pm_blockers.h b/osfmk/arm64/piano_pm_blockers.h
+--- a/osfmk/arm64/piano_pm_blockers.h
++++ b/osfmk/arm64/piano_pm_blockers.h
+@@ -6,9 +6,7 @@
+  *   1. SMEM@0x81d00000 (0x200000 bytes, Linux arch/arm64/boot/dts/qcom/sm8750.dtsi and
+  *      drivers/soc/qcom/smem.c + drivers/soc/qcom/qcom_stats.c): read-only partition lookup and
+  *      subsystem sleep_stats decoding with live-sleep duration adjustment.
+- *   2. LLCC ISLAND1 (SCID 12, Linux drivers/soc/qcom/llcc-qcom.c sm8750_data /
+- *      _qcom_llcc_cfg_program_v6 and sm8750.dtsi system-cache-controller@24800000): pre-ADSP
+- *      programming preconditions and OR/AND readback verification.
++ *   2. SM8635 LLCC v50 ISLAND1 (SCID 12), matching MuyuGpuLlcc.h.
+  */
+ #ifndef PIANO_PM_BLOCKERS_H
+ #define PIANO_PM_BLOCKERS_H
+@@ -282,97 +280,28 @@
+ 
+ /* ---- 2. LLCC ISLAND1 (SCID 12) pre-ADSP reservation plan (Linux llcc-qcom.c) ---- */
+ 
+-#define PIANO_LLCC_BCAST_OR_PA     0x26800000ULL /* sm8750.dtsi llcc_broadcast_base */
+-#define PIANO_LLCC_BCAST_AND_PA    0x26C00000ULL /* sm8750.dtsi llcc_broadcast_and_base */
+-#define PIANO_LLCC_BANK0_PA        0x24800000ULL /* sm8750.dtsi llcc0_base */
+-#define PIANO_LLCC_V6_HW_INFO_OFF  0x64000u      /* llcc_v6_reg_offset[LLCC_COMMON_HW_INFO] */
+-#define PIANO_LLCC_V6_STATUS0_OFF  0x6400Cu      /* llcc_v6_reg_offset[LLCC_COMMON_STATUS0] */
+-#define PIANO_LLCC_ISLAND1_SCID    12u           /* sm8750_data LLCC_ISLAND1 */
++#define PIANO_LLCC_BROADCAST       0x25800000ULL
++#define PIANO_LLCC_BANK0_COMMON    0x25034000ULL
++#define PIANO_LLCC_TRP_ATTR        0x21000u
++#define PIANO_LLCC_ISLAND1_SCID    12u
+ #define PIANO_LLCC_ISLAND1_STAT    (PIANO_LLCC_ISLAND1_SCID * 0x1000u + 4u)
+-#define PIANO_LLCC_V6_MIN_VER      0x06000000u   /* LLCC_VERSION_6_0_0_0 */
+-#define PIANO_LLCC_ISLAND1_RES     0x7FFFFFFFu   /* sm8750_data .res_ways (commit fe4e21aecb0b) */
++/* Word indices in the TRP page: ATTR0/1 at 0x21000 + 8*n, ATTR2 at 0x21100 + 4*n. */
++#define PIANO_LLCC_RES_IDX         (8u * PIANO_LLCC_ISLAND1_SCID / 4u)
++#define PIANO_LLCC_CFG_IDX         (PIANO_LLCC_RES_IDX + 1u)
++#define PIANO_LLCC_BONUS_IDX       ((0x100u + 4u * PIANO_LLCC_ISLAND1_SCID) / 4u)
++#define PIANO_LLCC_ISLAND1_RES     0x1fffu
+ #define PIANO_LLCC_ISLAND1_BONUS   0u
+-#define PIANO_LLCC_ISLAND1_CAP_KIB 7936u         /* sm8750_data .max_cap */
+-#define PIANO_LLCC_ISLAND1_ATTR2   ((1u << 8) | (7u << 12)) /* fixed_size=1, priority=7 */
+-
+-enum piano_llcc_plan_status {
+-	PIANO_LLCC_PLAN_ALREADY_RESERVED = 0,
+-	PIANO_LLCC_PLAN_PROGRAM          = 1,
+-	PIANO_LLCC_PLAN_BAD_HW           = 2,
+-	PIANO_LLCC_PLAN_ACTIVE           = 3,
+-	PIANO_LLCC_PLAN_BAD_BANKS        = 4,
+-};
+-
+-struct piano_llcc_plan {
+-	enum piano_llcc_plan_status status;
+-	uint32_t banks;
+-	uint32_t attr0_want;
+-	uint32_t attr1_want;
+-	uint32_t attr2_want;
+-	uint32_t attr3_want;
+-	bool     write_attr2;
+-	bool     write_attr3;
+-};
++#define PIANO_LLCC_ISLAND1_CAP_KIB 3328u
+ 
+ static inline uint32_t
+-piano_llcc_island1_attr3(uint32_t banks)
+-{
+-	/* llcc-qcom.c: MAX_CAP_TO_BYTES(max_cap) / num_banks >> CACHE_LINE_SIZE_SHIFT (6). */
+-	return banks != 0u ? (uint32_t)(((uint64_t)PIANO_LLCC_ISLAND1_CAP_KIB * 1024ULL / banks) >> 6) : 0u;
+-}
+-
+-static inline struct piano_llcc_plan
+-piano_llcc_plan_island1(uint32_t hw_info, uint32_t status0, uint32_t trp_status,
+-    uint32_t or_attr0, uint32_t or_attr1, uint32_t or_attr2, uint32_t or_attr3)
+-{
+-	struct piano_llcc_plan plan = {
+-		.status = PIANO_LLCC_PLAN_BAD_HW,
+-		.banks = (status0 >> 28) & 0xfu,
+-		.attr0_want = PIANO_LLCC_ISLAND1_RES,
+-		.attr1_want = PIANO_LLCC_ISLAND1_BONUS,
+-		.attr2_want = PIANO_LLCC_ISLAND1_ATTR2,
+-		.attr3_want = or_attr3,
+-		.write_attr2 = or_attr2 == 0u,
+-		.write_attr3 = or_attr3 == 0u,
+-	};
+-	if (hw_info == 0xffffffffu || hw_info < PIANO_LLCC_V6_MIN_VER ||
+-	    (or_attr0 == 0xffffffffu && or_attr1 == 0xffffffffu)) {
+-		plan.status = PIANO_LLCC_PLAN_BAD_HW;
+-		return plan;
+-	}
+-	if (or_attr0 == PIANO_LLCC_ISLAND1_RES && or_attr1 == PIANO_LLCC_ISLAND1_BONUS) {
+-		plan.status = PIANO_LLCC_PLAN_ALREADY_RESERVED;
+-		return plan;
+-	}
+-	if ((trp_status & 1u) != 0u) {
+-		plan.status = PIANO_LLCC_PLAN_ACTIVE;
+-		return plan;
+-	}
+-	if (plan.write_attr3) {
+-		if (plan.banks == 0u || plan.banks > 15u) {
+-			plan.status = PIANO_LLCC_PLAN_BAD_BANKS;
+-			return plan;
+-		}
+-		plan.attr3_want = piano_llcc_island1_attr3(plan.banks);
+-	}
+-	plan.status = PIANO_LLCC_PLAN_PROGRAM;
+-	return plan;
+-}
+-
+-static inline bool
+-piano_llcc_verify_island1(const struct piano_llcc_plan *plan, uint32_t or_attr0,
+-    uint32_t or_attr1, uint32_t or_attr2, uint32_t or_attr3)
+-{
+-	if (or_attr0 != plan->attr0_want || or_attr1 != plan->attr1_want) {
+-		return false;
+-	}
+-	if (plan->write_attr2 && or_attr2 != plan->attr2_want) {
+-		return false;
+-	}
+-	if (plan->write_attr3 && or_attr3 != plan->attr3_want) {
+-		return false;
+-	}
+-	return true;
++piano_llcc_island1_attr1(uint32_t banks)
++{
++	/* Only the four-bank cliffs configuration is validated. Fixed size, priority 7. */
++	if (banks != 4u) {
++		return 0;
++	}
++	uint32_t lines = (PIANO_LLCC_ISLAND1_CAP_KIB * 1024u / banks) >> 6;
++	return (lines << 16) | (7u << 4) | (1u << 3);
+ }
+ 
+ #endif /* PIANO_PM_BLOCKERS_H */
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -8,7 +8,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#define PIANO_PM_LEVELS         4   /* 0 WFI, 1 ret (CPU), 2 cl5 (cluster), 3 ss3 (CPU subsystem) */
++#define PIANO_PM_LEVELS         6   /* 0 WFI, 1 pc, 2 rail-pc, 3 l3-off, 4 cx-ret, 5 llcc-off */
+ 
+ struct piano_pm_state {
+ 	const char *name;
+@@ -17,18 +17,33 @@
+ };
+ 
+-/* SM8635 (muyu) states from live DT: cores 0-2 (E) and cores 3-7 (P/X).
++/* SM8635 (muyu) states from stock DT: cores 0-2 (E), cores 3-6 (P), core 7 (Prime X4).
++ * Use conservative rail-pc latency budgets (pc exit plus the extra entry cost)
++ * pending measurement. The raw DT exits 750/1050 us undercut pc 900/1100 us.
+  * pc (0x40000003) and rail-pc (0x40000004) are per-CPU power-down states (StateType bit 30 set);
+- * l3-off (0x41000044) is an all-CPU domain idle state (CX remains on). */
++ * l3-off (0x41000044), cx-ret (0x41001344), and llcc-off (0x4100b344) are all-CPU domain states. */
+ static const struct piano_pm_state piano_pm_states_e[PIANO_PM_LEVELS] = {
+-	{ "wfi",     0,          0,   0,    0 },
+-	{ "pc",      0x40000003, 250, 900,  3200 },
+-	{ "rail-pc", 0x40000004, 550, 750,  6700 },
+-	{ "l3-off",  0x41000044, 750, 2350, 9144 },
++	{ "wfi",      0,          0,    0,    0 },
++	{ "pc",       0x40000003, 250,  900,  3200 },
++	{ "rail-pc",  0x40000004, 550,  1200, 6700 },
++	{ "l3-off",   0x41000044, 750,  2350, 9144 },
++	{ "cx-ret",   0x41001344, 1561, 2801, 8550 },
++	{ "llcc-off", 0x4100b344, 2800, 4400, 10150 },
+ };
+ static const struct piano_pm_state piano_pm_states_p[PIANO_PM_LEVELS] = {
+-	{ "wfi",     0,          0,   0,    0 },
+-	{ "pc",      0x40000003, 400, 1100, 4011 },
+-	{ "rail-pc", 0x40000004, 550, 1050, 7951 },
+-	{ "l3-off",  0x41000044, 750, 2350, 9144 },
++	{ "wfi",      0,          0,    0,    0 },
++	{ "pc",       0x40000003, 400,  1100, 4011 },
++	{ "rail-pc",  0x40000004, 550,  1250, 7951 },
++	{ "l3-off",   0x41000044, 750,  2350, 9144 },
++	{ "cx-ret",   0x41001344, 1561, 2801, 8550 },
++	{ "llcc-off", 0x4100b344, 2800, 4400, 10150 },
++};
++/* CPU7 (Cortex-X4 Prime) stock DT latencies: gold-plus-c3 / gold-plus-cluster3-c4. */
++static const struct piano_pm_state piano_pm_states_prime[PIANO_PM_LEVELS] = {
++	{ "wfi",      0,          0,    0,    0 },
++	{ "pc",       0x40000003, 450,  1200, 6230 },
++	{ "rail-pc",  0x40000004, 500,  1350, 7480 },
++	{ "l3-off",   0x41000044, 750,  2350, 9144 },
++	{ "cx-ret",   0x41001344, 1561, 2801, 8550 },
++	{ "llcc-off", 0x4100b344, 2800, 4400, 10150 },
+ };
+ 
+@@ -73,10 +91,19 @@
+ 		return 1;
+ 	}
+ 	*param = p->table[2].param;
+-	if (p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
++	if (!p->ss3_ok || p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
+ 	    p->table[3].exit_us > p->latency_us || !piano_pm_fits(p->now, p->all_until, p->residency[3])) {
+ 		return 2;
+ 	}
+ 	*param = p->table[3].param;
+-	return 3;
++	int chosen = 3;
++	for (int l = 4; l <= p->max && l < PIANO_PM_LEVELS; l++) {
++		if (!p->ss3_ok || p->disabled[l] || p->table[l].exit_us > p->latency_us ||
++		    !piano_pm_fits(p->now, p->all_until, p->residency[l])) {
++			break;
++		}
++		*param = p->table[l].param;
++		chosen = l;
++	}
++	return chosen;
+ }
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -2,8 +2,8 @@
+  * piano (k27 0064): the decisions 0064 adds to osfmk/arm64/piano_pm.c that touch no hardware, as plain inline C so that they are
+  * host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_s2idle_policy.c). No kernel headers.
+  *
+- * 1. The LLCC ISLAND1 slice at each decision (piano-llcc-island-live=1). 0061 read its two words (TRP_ATTR0 0x26841300, ATTR1
+- *    0x26841308, through the broadcast base) once at boot, before any kext, so a slice PianoA830 programs later stayed "NOT
++ * 1. The LLCC ISLAND1 slice at each decision (piano-llcc-island-live=1). 0061 read its two words (SM8635 TRP_ATTR0 0x25821060, ATTR2
++ *    0x25821130, through the broadcast base) once at boot, before any kext, so a slice PianoA830 programs later stayed "NOT
+  *    reserved" to the kernel. Live, the system state (ss3) is decided on a reading taken at that decision: the idle loop reads
+  *    the two words only when every other condition of ss3 already holds (the last CPU of all, its deadline, the latency holds),
+  *    and a suspend reads them at its entry for its level. A slice not reserved at the decision keeps ss3 out (cl5 instead).
+@@ -35,7 +35,7 @@
+ {
+ 	p->ss3_ok = true;
+ 	int level = piano_pm_pick_domain(p, param);
+-	if (level == 3 && !island(ctx)) {
++	if (level >= 3 && !island(ctx)) {
+ 		p->ss3_ok = false;
+ 		level = piano_pm_pick_domain(p, param);
+ 	}
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -75,10 +75,10 @@
+ _Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+     "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
+ 
+-/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
++/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x50 from boards/muyu/board.toml. */
+ #define PIANO_SDAM2_PPID 0x071u
+ #ifndef PIANO_SLEEP_SDAM_OFFSET
+-#define PIANO_SLEEP_SDAM_OFFSET 0x68u
++#define PIANO_SLEEP_SDAM_OFFSET 0x50u
+ #endif
+ 
+ static bool piano_sdam2_ready;
+@@ -739,111 +739,49 @@
+  * The LLCC island check, before any ss3. Ubuntu on this tablet found that with the island slice's ways only as bonus ways (the
+  * upstream SM8750 table), every system sleep that reached CX collapse reset the SoC (PS_HOLD), and that reserving them (the
+  * downstream table) cured it (UniXNU-piano docs/ubuntu-history/kernel.md §2.2; the facts of its llcc-qcom change, GPL, read
+- * as data only). Natively nothing programs the LLCC slices, so the boot chain's table applies. LLCC v6 (SM8750): slice n's
+- * TRP_ATTR0 (reserved ways) at 0x41000 + 64 n and TRP_ATTR1 (bonus ways) at +8, through the broadcast base 0x26800000;
+- * ISLAND1 is SCID 12 and needs reserved ways 0x7fffffff and no bonus ways. Read only.
++ * as data only). SM8635 uses the v50 broadcast layout in piano_pm_blockers.h, with 13 reserved ways and no bonus.
+  */
+-#define PIANO_LLCC_BROADCAST    0x25800000ULL
+-#define PIANO_LLCC_TRP_ATTR     0x21000ULL
+-#define PIANO_LLCC_ISLAND1      12
+-
+ static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+ static uint32_t piano_llcc_res, piano_llcc_bonus;
+ static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+-static uint32_t piano_llcc_early = 0; /* SM8635: skip SM8750 v6 pre-ADSP SCID 12 programming by default */
++static uint32_t piano_llcc_early = 0; /* SM8635: skip optional v50 pre-ADSP SCID 12 programming by default */
+ static bool piano_llcc_early_programmed;
+ static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
+ 
+-/*
+- * Pre-ADSP LLCC ISLAND1 (SCID 12) reservation at EARLY_BOOT (unless piano-llcc-early=0), before any
+- * kext starts ADSP PAS, matching Linux CONFIG_QCOM_LLCC=y probe order (drivers/soc/qcom/llcc-qcom.c
+- * sm8750_data / _qcom_llcc_cfg_program_v6, arch/arm64/boot/dts/qcom/sm8750.dtsi): writes and ATTR0..3
+- * go through the broadcast OR view, num_banks comes from bank0 COMMON_STATUS0, and TRP_STATUS uses
+- * the broadcast AND view.
+- */
++/* Explicit opt-in only, before ADSP PAS. Match MuyuGpuLlcc.h, including the v50 capacity and priority fields. */
+ static void
+ piano_llcc_early_program(volatile uint32_t *trp)
+ {
+-	const volatile uint32_t *hw_page = (const volatile uint32_t *)io_map(
+-	    PIANO_LLCC_BCAST_OR_PA + PIANO_LLCC_V6_HW_INFO_OFF, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+-	const volatile uint32_t *stat_page = (const volatile uint32_t *)io_map(
+-	    PIANO_LLCC_BCAST_AND_PA + (PIANO_LLCC_ISLAND1_STAT & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+-	const volatile uint32_t *bank0_page = (const volatile uint32_t *)io_map(
+-	    PIANO_LLCC_BANK0_PA + (PIANO_LLCC_V6_STATUS0_OFF & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+-	if (hw_page == NULL || stat_page == NULL || bank0_page == NULL) {
+-		printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: auxiliary windows failed to map; nothing written\n");
+-		goto out_unmap;
+-	}
+-	const uint32_t attr_base = (PIANO_LLCC_ISLAND1 * 64u) / 4u;
+-	const uint32_t hw_info = hw_page[0];
+-	const uint32_t status0 = bank0_page[(PIANO_LLCC_V6_STATUS0_OFF & 0xfffu) / 4u];
+-	const uint32_t trp_stat = stat_page[(PIANO_LLCC_ISLAND1_STAT & 0xfffu) / 4u];
+-	const uint32_t or_attr0 = trp[attr_base + 0u];
+-	const uint32_t or_attr1 = trp[attr_base + 2u];
+-	const uint32_t or_attr2 = trp[attr_base + 4u];
+-	const uint32_t or_attr3 = trp[attr_base + 5u];
+-	const struct piano_llcc_plan plan = piano_llcc_plan_island1(
+-	    hw_info, status0, trp_stat, or_attr0, or_attr1, or_attr2, or_attr3);
+-	printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: pre-ADSP hw-info %#x, status0 %#x (%u banks), "
+-	    "trp_status(AND) %#x, ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
+-	    hw_info, status0, plan.banks, trp_stat, or_attr0, or_attr1, or_attr2, or_attr3);
+-	if (plan.status == PIANO_LLCC_PLAN_ALREADY_RESERVED) {
+-		printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: already reserved; nothing written\n");
+-		goto out_unmap;
+-	}
+-	if (plan.status != PIANO_LLCC_PLAN_PROGRAM) {
+-		const char *why = plan.status == PIANO_LLCC_PLAN_ACTIVE ? "SCID 12 active" :
+-		    plan.status == PIANO_LLCC_PLAN_BAD_BANKS ? "invalid bank count" : "LLCC v6 not accessible";
+-		printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: refused (%s); nothing written\n", why);
+-		goto out_unmap;
+-	}
+-	trp[attr_base + 0u] = plan.attr0_want;
+-	__builtin_arm_dsb(DSB_SY);
+-	trp[attr_base + 2u] = plan.attr1_want;
+-	__builtin_arm_dsb(DSB_SY);
+-	if (plan.write_attr2) {
+-		trp[attr_base + 4u] = plan.attr2_want;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
+-	if (plan.write_attr3) {
+-		trp[attr_base + 5u] = plan.attr3_want;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
+-	const uint32_t rb_or0 = trp[attr_base + 0u];
+-	const uint32_t rb_or1 = trp[attr_base + 2u];
+-	const uint32_t rb_or2 = trp[attr_base + 4u];
+-	const uint32_t rb_or3 = trp[attr_base + 5u];
+-	if (piano_llcc_verify_island1(&plan, rb_or0, rb_or1, rb_or2, rb_or3)) {
+-		piano_llcc_early_programmed = true;
+-		printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: programmed and verified: "
+-		    "ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
+-		    rb_or0, rb_or1, rb_or2, rb_or3);
+-		goto out_unmap;
+-	}
+-	printf("piano-pm: LLCC ISLAND1 (SCID 12) piano-llcc-early=1: readback mismatch "
+-	    "(ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x); restoring\n",
+-	    rb_or0, rb_or1, rb_or2, rb_or3);
+-	if (plan.write_attr3) {
+-		trp[attr_base + 5u] = or_attr3;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
+-	if (plan.write_attr2) {
+-		trp[attr_base + 4u] = or_attr2;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
+-	trp[attr_base + 2u] = or_attr1;
+-	__builtin_arm_dsb(DSB_SY);
+-	trp[attr_base + 0u] = or_attr0;
+-	__builtin_arm_dsb(DSB_SY);
+-out_unmap:
+-	if (bank0_page != NULL) {
+-		ml_io_unmap((vm_offset_t)(uintptr_t)bank0_page, 0x1000);
+-	}
+-	if (stat_page != NULL) {
+-		ml_io_unmap((vm_offset_t)(uintptr_t)stat_page, 0x1000);
+-	}
+-	if (hw_page != NULL) {
+-		ml_io_unmap((vm_offset_t)(uintptr_t)hw_page, 0x1000);
++	const volatile uint32_t *common = (const volatile uint32_t *)io_map(
++	    PIANO_LLCC_BANK0_COMMON, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *stat = (const volatile uint32_t *)io_map(
++	    PIANO_LLCC_BROADCAST + (PIANO_LLCC_ISLAND1_STAT & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	if (common != NULL && stat != NULL) {
++		uint32_t cfg = piano_llcc_island1_attr1(common[3] >> 28);
++		uint32_t res = trp[PIANO_LLCC_RES_IDX], old = trp[PIANO_LLCC_CFG_IDX], bonus = trp[PIANO_LLCC_BONUS_IDX];
++		if (cfg && (common[0] >> 24) == 5u && (stat[(PIANO_LLCC_ISLAND1_STAT & 0xfffu) / 4] & 3u) == 2u &&
++		    res != UINT32_MAX && old != UINT32_MAX && bonus != UINT32_MAX && !piano_pm_llcc_island_ok(res, bonus)) {
++			trp[PIANO_LLCC_RES_IDX] = PIANO_LLCC_ISLAND1_RES;
++			trp[PIANO_LLCC_CFG_IDX] = cfg;
++			trp[PIANO_LLCC_BONUS_IDX] = PIANO_LLCC_ISLAND1_BONUS;
++			__builtin_arm_dsb(DSB_SY);
++			if (trp[PIANO_LLCC_CFG_IDX] == cfg &&
++			    piano_pm_llcc_island_ok(trp[PIANO_LLCC_RES_IDX], trp[PIANO_LLCC_BONUS_IDX])) {
++				piano_llcc_early_programmed = true;
++			} else {
++				trp[PIANO_LLCC_BONUS_IDX] = bonus;
++				trp[PIANO_LLCC_CFG_IDX] = old;
++				trp[PIANO_LLCC_RES_IDX] = res;
++				__builtin_arm_dsb(DSB_SY);
++				printf("piano-pm: LLCC ISLAND1 readback mismatch, restored previous attributes\n");
++			}
++		}
++	}
++	if (stat != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)stat, 0x1000);
++	}
++	if (common != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)common, 0x1000);
+ 	}
+ }
+ 
+@@ -864,8 +802,8 @@
+ 			if (piano_llcc_early == 1) {
+ 				piano_llcc_early_program(trp);
+ 			}
+-			piano_llcc_res = trp[(PIANO_LLCC_ISLAND1 * 64) / 4];
+-			piano_llcc_bonus = trp[(PIANO_LLCC_ISLAND1 * 64 + 8) / 4];
++			piano_llcc_res = trp[PIANO_LLCC_RES_IDX];
++			piano_llcc_bonus = trp[PIANO_LLCC_BONUS_IDX];
+ 			piano_llcc_island = piano_pm_llcc_island_ok(piano_llcc_res, piano_llcc_bonus);
+ 			printf("piano-pm: LLCC ISLAND1 (SCID 12): reserved ways %#x, bonus ways %#x: %s\n", piano_llcc_res, piano_llcc_bonus,
+ 			    piano_llcc_island ? "reserved, as CX collapse needs" :
+@@ -896,8 +834,8 @@
+ 	volatile uint32_t *trp = piano_llcc_trp;
+ 	uint32_t res = 0, bonus = 0;
+ 	if (trp != NULL) {
+-		res = trp[(PIANO_LLCC_ISLAND1 * 64) / 4];
+-		bonus = trp[(PIANO_LLCC_ISLAND1 * 64 + 8) / 4];
++		res = trp[PIANO_LLCC_RES_IDX];
++		bonus = trp[PIANO_LLCC_BONUS_IDX];
+ 	}
+ 	const bool reserved = trp != NULL && piano_pm_llcc_island_ok(res, bonus);
+ 	os_atomic_inc(&piano_llcc_live_reads, relaxed);
+@@ -991,6 +929,11 @@
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 2) ? "extended" : "original",
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 1) ? ", OS-initiated mode supported" : "",
+ 	    piano_psci_system_suspend, piano_psci_set_mode, piano_psci_cpu_off, piano_psci_stat);
++	/* cpuidle may probe PSCI without enabling system sleep. */
++	uint32_t sleep = 0;
++	if (!PE_parse_boot_argn("piano-sleep", &sleep, sizeof(sleep)) || sleep != 1) {
++		return;
++	}
+ 	piano_rpmh_ensure_init();
+ 	const volatile uint32_t *rsc = (const volatile uint32_t *)(const volatile void *)piano_rsc_drv2;
+ 	piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
+@@ -1008,7 +951,7 @@
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	pc->table = cdp->cpu_cluster_type == CLUSTER_TYPE_P ? piano_pm_states_p : piano_pm_states_e;
++	pc->table = cdp->cpu_number == 7 ? piano_pm_states_prime : (cdp->cpu_cluster_type == CLUSTER_TYPE_P ? piano_pm_states_p : piano_pm_states_e);
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+@@ -1057,7 +1000,8 @@
+ 	if (max >= 3 && (p.idle & p.all_mask) == p.all_mask) {
+ 		p.all_until = piano_domain_until(p.all_mask);
+ 	}
+-	return piano_pm_pick_domain(&p, param);
++	return piano_llcc_live ? piano_pm_pick_domain_island(&p, param, piano_llcc_island_cb, NULL) :
++	       piano_pm_pick_domain(&p, param);
+ }
+ 
+ /*
+@@ -1129,6 +1073,9 @@
+ 			pc->quick[level] = 0;
+ 		}
+ 	} else {
++		if (level > 0) {
++			os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
++		}
+ 		level = 0;
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+@@ -1226,6 +1173,7 @@
+ piano_cpuidle_latency_hold(uint32_t max_exit_us)
+ {
+ 	int handle = -1;
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_latency_lock, LCK_GRP_NULL);
+ 	uint32_t tightest = UINT32_MAX;
+ 	for (int i = 0; i < PIANO_LATENCY_SLOTS; i++) {
+@@ -1239,6 +1187,7 @@
+ 	}
+ 	os_atomic_store(&piano_latency_us, tightest, release);
+ 	simple_unlock(&piano_latency_lock);
++	ml_set_interrupts_enabled(istate);
+ 	return handle;
+ }
+ 
+@@ -1248,6 +1197,7 @@
+ 	if (handle < 0 || handle >= PIANO_LATENCY_SLOTS) {
+ 		return;
+ 	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_latency_lock, LCK_GRP_NULL);
+ 	piano_latency_slot[handle] = 0;
+ 	uint32_t tightest = UINT32_MAX;
+@@ -1258,6 +1208,7 @@
+ 	}
+ 	os_atomic_store(&piano_latency_us, tightest, release);
+ 	simple_unlock(&piano_latency_lock);
++	ml_set_interrupts_enabled(istate);
+ }
+ 
+ /* ---- the report ---- */
+@@ -1586,7 +1537,7 @@
+ 		return;
+ 	}
+ 	piano_pm_probe();
+-	if (probe != 0) {
++	if (probe != 0 || level >= 3) {
+ 		(void)piano_llcc_island_ok();
+ 	}
+ 	piano_llcc_live_init();   /* k27 0064 */
+@@ -1673,7 +1624,8 @@
+ #define PIANO_PON_PPID          0x013u
+ #define PIANO_PON_RT_STS        0x10
+ #define PIANO_TLMM              0x0F100000ULL
+-#define PIANO_GPIO_HALL         80
++/* GPIO80 is WLAN SW_CTRL. GPIO97 is the inherited PDC route, TODO/待实机FDT复核. */
++#define PIANO_GPIO_HALL         PIANO_PDC_HALL_GPIO
+ #define PIANO_GPIO_KBD_STATUS   95
+ 
+ static bool piano_sleep_on;
+@@ -2401,6 +2353,14 @@
+ 	if (level == 3 && !piano_llcc_ss3_ok()) {   /* k27 0064: live, the island as it is now */
+ 		level = 2;
+ 	}
++	/* Park and suspend resume in place (allow_pd=false). Only accept a shallow
++	 * non-power-down prefix; on cliffs all three PSCI states lose CPU context. */
++	for (uint32_t i = 1; i <= level; i++) {
++		if ((piano_pm_states_e[i].param | piano_pm_states_p[i].param) & PIANO_PM_POWER_DOWN) {
++			level = i - 1;
++			break;
++		}
++	}
+ 	if (level > 0 && piano_psci_suspend_features < 0) {
+ 		level = 0;
+ 	}
+@@ -2613,7 +2573,7 @@
+ 		r8,
+ 		flags,
+ 	};
+-	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. The wake reason takes the
++	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 at PIANO_SLEEP_SDAM_OFFSET across reset. The wake reason takes the
+ 	 * low half of its byte: the high half is how the last session ended (piano_reset_cause.h), which this does not touch. */
+ 	_Static_assert(PIANO_WAKE_CANCELLED <= (uint8_t)~PIANO_RESET_MASK, "a wake reason fits the low half of its byte");
+ 	for (unsigned i = 0; i < sizeof(buf); i++) {
+@@ -3242,7 +3202,7 @@
+ static void
+ piano_sleep_init(void)
+ {
+-	piano_rpmh_ensure_init();
++	/* muyu /defaults/sleep-disabled=1: require explicit opt-in before mapping RPMh. */
+ 	uint32_t on = 0;
+ 	if (!PE_parse_boot_argn("piano-sleep", &on, sizeof(on)) || on != 1) {
+ 		return;
+@@ -3251,16 +3211,17 @@
+ 		printf("piano-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
+ 		return;
+ 	}
++	piano_rpmh_ensure_init();
+ 	PE_parse_boot_argn("piano-sleep-state", &piano_sleep_state, sizeof(piano_sleep_state));
+ 	PE_parse_boot_argn("piano-sleep-poll", &piano_sleep_poll_ms, sizeof(piano_sleep_poll_ms));
+ 	PE_parse_boot_argn("piano-sleep-wake", &piano_sleep_wake, sizeof(piano_sleep_wake));
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+ 	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));
+ 	PE_parse_boot_argn("piano-sleep-test", &piano_sleep_test_s, sizeof(piano_sleep_test_s));
+-	if (PE_parse_boot_argn("piano-sleep-hall-gpio", &piano_gpio_hall, sizeof(piano_gpio_hall)) && piano_gpio_hall >= 256) {
++	if (PE_parse_boot_argn("piano-sleep-hall-gpio", &piano_gpio_hall, sizeof(piano_gpio_hall)) && (piano_gpio_hall >= 178 || piano_gpio_hall == 80)) {
+ 		piano_gpio_hall = PIANO_GPIO_HALL;
+ 	}
+-	if (PE_parse_boot_argn("piano-sleep-kbd-gpio", &piano_gpio_kbd_status, sizeof(piano_gpio_kbd_status)) && piano_gpio_kbd_status >= 256) {
++	if (PE_parse_boot_argn("piano-sleep-kbd-gpio", &piano_gpio_kbd_status, sizeof(piano_gpio_kbd_status)) && (piano_gpio_kbd_status >= 178 || piano_gpio_kbd_status == 80)) {
+ 		piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+ 	}
+ 	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1606,18 +1606,23 @@
+ static void
+ piano_reset_init(void)
+ {
++	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;
++	}
++	/* Selecting a reset destination does not require an automatic reset. */
++	char to[16] = "";
++	if (PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to)) &&
++	    (strcmp(to, "bootloader") == 0 || strcmp(to, "normal") == 0)) {
++		int err = piano_set_restart_reason(strcmp(to, "bootloader") == 0 ? 2 : 0, "piano-reset-to");
++		if (err != 0) {
++			printf("piano-reset-to: SDAM write failed (%d), reset destination unknown\n", err);
++		}
++	}
+ 	uint32_t secs = 0;
+-	if (!PE_parse_boot_argn("piano-reset-after", &secs, sizeof(secs)) || secs == 0 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++	if (!PE_parse_boot_argn("piano-reset-after", &secs, sizeof(secs)) || secs == 0) {
+ 		return;
+ 	}
+ 	piano_reset_after_ns = (uint64_t)secs * NSEC_PER_SEC;
+-	char to[16] = "";
+-	if (PE_parse_boot_argn("piano-reset-to", to, sizeof(to)) && strcmp(to, "bootloader") == 0) {
+-		int err = piano_set_restart_reason(2, "piano-reset-to");
+-		if (err != 0) {
+-			printf("piano-reset-to: SDAM write failed (%d); resets return to the installed OS\n", err);
+-		}
+-	}
+ 	bool wdt = piano_watchdog_hold(PIANO_WDT_RESET_AFTER);
+ 	printf("piano-reset-after: reset at %u s, Gunyah watchdog %s\n", secs, wdt ? "armed (32 s bite)" : "not available");
+ 	piano_reset_call = thread_call_allocate_with_options(piano_reset_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);

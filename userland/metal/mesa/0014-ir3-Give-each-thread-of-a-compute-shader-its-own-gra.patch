@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:14:11 +0800
+Subject: [PATCH] ir3: Give each thread of a compute shader its own gradients
+
+samgq takes one gradient for a quad, which in a compute shader is four
+threads that may ask for four different ones. Take the way out that the
+geometry stages have.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_compiler.h | 2 +-
+ src/freedreno/ir3/ir3_legalize.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 8f3f85a..4d99ac8 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -106,7 +106,7 @@ struct ir3_compiler {
+     */
+    bool array_index_add_half;
+ 
+-   /* on a6xx, rewrite samgp to sequence of samgq0-3 in vertex shaders:
++   /* on a6xx, rewrite samgq to sequence of samgp0-3 outside of fragment shaders:
+     */
+    bool samgq_workaround;
+ 
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 5cddec9..55fac43 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -826,7 +826,7 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+       }
+ 
+       if (ctx->compiler->samgq_workaround &&
+-          !is_compute_or_frag(ctx->type) &&
++          ctx->type != MESA_SHADER_FRAGMENT &&
+           n->opc == OPC_SAMGQ) {
+          struct ir3_instruction *samgp;
+ 

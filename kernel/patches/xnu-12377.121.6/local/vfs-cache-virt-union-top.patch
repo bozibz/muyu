@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 17:10:00 +0800
+Subject: [PATCH] bsd/vfs: add lock-free O(1) cache to virt_union_top() and
+ avoid repeated calls per stat/getattrlist
+
+Under union-hide-lower=1, every stat() and getattrlist() called
+virt_union_top(vp->v_mount) 1-4 times, each invoking VFS_ROOT() + vnode_put()
+on APFS.
+
+Add a 16-slot direct-mapped lock-free seqlock cache keyed by mount_t and
+versioned by a monotonic mount generation counter invalidated on
+mount_list_add(), mount_list_remove(), and dounmount() coveredvp teardown.
+Also cache the virt_union_top() result in a local variable in
+attr_pack_common() (DEVID/FSID) and vn_stat_noauth().
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 7233e77..593fab0 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -1766,13 +1766,14 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 		attrlist_pack_string(abp, cnp, cnl);
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++	mount_t union_mp = NULL;
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+ 		if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK4((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0]);
++		} else if (vp && (union_mp = virt_union_top(vp->v_mount)) != vp->v_mount) {
++			ATTR_PACK4((*abp), union_mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+@@ -1793,8 +1794,8 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK8((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid);
++		} else if (vp && (union_mp != NULL ? union_mp : (union_mp = virt_union_top(vp->v_mount))) != vp->v_mount) {
++			ATTR_PACK8((*abp), union_mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index c4c57a9..689e9d9 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -7703,6 +7703,8 @@ virt_union_hide_lower_enabled(void)
+ 	return val;
+ }
+ 
++void virt_union_top_cache_invalidate(void);
++
+ int
+ mount_list_add(mount_t mp)
+ {
+@@ -7718,6 +7720,10 @@ mount_list_add(mount_t mp)
+ 	}
+ 	mount_list_unlock();
+ 
++	if (res == 0) {
++		virt_union_top_cache_invalidate();
++	}
++
+ 	/* Bring-up diagnostic (boot-arg mount-log=1): CoreServices' FileIDTree aborts on two volumes with the same device id. */
+ 	if (__improbable(virt_mount_log_enabled())) {
+ 		printf("mount-log: %s on %s from %s fsid %#x %#x\n", mp->mnt_vfsstat.f_fstypename, mp->mnt_vfsstat.f_mntonname,
+@@ -7736,6 +7742,7 @@ mount_list_remove(mount_t mp)
+ 	mp->mnt_list.tqe_next = NULL;
+ 	mp->mnt_list.tqe_prev = NULL;
+ 	mount_list_unlock();
++	virt_union_top_cache_invalidate();
+ }
+ 
+ mount_t
+@@ -13566,6 +13573,32 @@ vnode_isappendonly(vnode_t vp)
+  * come from two APFS volumes with two device ids. CoreServices expects one device per mount point and aborts on a device id that no
+  * mount lists. The mount whose root vnode another mount covers reports the covering mount's device id and statfs.
+  */
++#define VIRT_UNION_TOP_CACHE_SIZE 16u
++#define VIRT_UNION_TOP_CACHE_MASK (VIRT_UNION_TOP_CACHE_SIZE - 1u)
++
++struct virt_union_top_slot {
++	uint64_t seq;
++	uint64_t gen;
++	mount_t  mp;
++	mount_t  top;
++};
++
++static struct virt_union_top_slot virt_union_top_cache[VIRT_UNION_TOP_CACHE_SIZE];
++static uint64_t virt_union_top_gen = 1;
++
++static inline uint32_t
++virt_union_top_hash(mount_t mp)
++{
++	uintptr_t v = (uintptr_t)mp;
++	return (uint32_t)(((v >> 6) ^ (v >> 10) ^ (v >> 14)) & VIRT_UNION_TOP_CACHE_MASK);
++}
++
++void
++virt_union_top_cache_invalidate(void)
++{
++	os_atomic_inc(&virt_union_top_gen, release);
++}
++
+ mount_t
+ virt_union_top(mount_t mp)
+ {
+@@ -13575,11 +13608,37 @@ virt_union_top(mount_t mp)
+ 	if (mp == NULL || !virt_union_hide_lower_enabled()) {
+ 		return mp;
+ 	}
++
++	uint64_t gen = os_atomic_load(&virt_union_top_gen, acquire);
++	struct virt_union_top_slot *slot = &virt_union_top_cache[virt_union_top_hash(mp)];
++	uint64_t seq1 = os_atomic_load(&slot->seq, acquire);
++	if (__probable((seq1 & 1ULL) == 0ULL)) {
++		uint64_t slot_gen = os_atomic_load(&slot->gen, relaxed);
++		mount_t slot_mp = os_atomic_load(&slot->mp, relaxed);
++		mount_t slot_top = os_atomic_load(&slot->top, relaxed);
++		os_atomic_thread_fence(acq_rel);
++		uint64_t seq2 = os_atomic_load(&slot->seq, relaxed);
++		if (__probable(seq1 == seq2 && slot_gen == gen && slot_mp == mp && slot_top != NULL)) {
++			return slot_top;
++		}
++	}
++
+ 	if (VFS_ROOT(mp, &rvp, vfs_context_current()) == 0) {
+ 		if (rvp->v_mountedhere != NULL) {
+ 			top = rvp->v_mountedhere;
+ 		}
+ 		vnode_put(rvp);
++		if (os_atomic_load(&virt_union_top_gen, acquire) == gen) {
++			uint64_t cur = os_atomic_load(&slot->seq, relaxed);
++			if ((cur & 1ULL) == 0ULL &&
++			    os_atomic_cmpxchg(&slot->seq, cur, cur + 1ULL, acquire)) {
++				os_atomic_thread_fence(acq_rel);
++				os_atomic_store(&slot->gen, gen, relaxed);
++				os_atomic_store(&slot->mp, mp, relaxed);
++				os_atomic_store(&slot->top, top, relaxed);
++				os_atomic_store(&slot->seq, cur + 2ULL, release);
++			}
++		}
+ 	}
+ 	return top;
+ }
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 5374658..205b031 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3190,6 +3190,10 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
+ 		wakeup(&coveredvp->v_flag);
+ 		vnode_unlock(coveredvp);
+ 		vnode_put(coveredvp);
++		{
++			extern void virt_union_top_cache_invalidate(void);
++			virt_union_top_cache_invalidate();
++		}
+ 	}
+ 
+ 	mount_list_lock();
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 95cc4c0..4d42cb0 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1587,11 +1587,12 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 	/*
+ 	 * Copy from vattr table
+ 	 */
++	mount_t union_mp = virt_union_top(vp->v_mount);
+ 	if (isstat64 != 0) {
+-		sb64->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		sb64->st_dev = union_mp == vp->v_mount ? va.va_fsid : union_mp->mnt_vfsstat.f_fsid.val[0];
+ 		sb64->st_ino = (ino64_t)va.va_fileid;
+ 	} else {
+-		sb->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		sb->st_dev = union_mp == vp->v_mount ? va.va_fsid : union_mp->mnt_vfsstat.f_fsid.val[0];
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
+ 	mode = va.va_mode;

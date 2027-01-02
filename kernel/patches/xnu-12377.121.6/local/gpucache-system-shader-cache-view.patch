@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 21 Dec 2026 11:58:53 +0800
+Subject: [PATCH] exec: mount runtime system shader cache view read-only at
+ /Library/GPUBundles
+
+SPDX-License-Identifier: APSL-2.0
+
+Adapt UniXNU gpucache-system-shader-cache-view.patch to muyu's Plan A layout
+where NativeAdrenoMetalV2.bundle and factory air-cache.nmpack live under
+/System/Library/Extensions via project-image.
+
+Create /private/var/tmp/NativeAdrenoMetal.cache (verified VDIR with
+VNODE_LOOKUP_NOFOLLOW, uid 88 _windowserver, gid 0 wheel, mode 0755 reset
+at every boot) and bind-mount it read-only with
+MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV at
+/Library/GPUBundles/NativeAdrenoMetal.cache (verified VDIR). Zero Sandbox
+MAC policy changes are required (preserving commit 7bd1199's revert of
+sandbox-allow-ro-gpubundles-exec-mmap.patch) because system.sb already
+grants file-read* on /Library/GPUBundles and the cache holds only data.
+
+Disable with boot-arg gpu-prime-system=0. Status is recorded in
+native_gpu_shader_cache_view without panicking on failure.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 12adbcb..8441e44 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8636,6 +8636,140 @@ done:
+ 	    native_project_refused, error);
+ }
+ 
++/*
++ * Runtime incremental system shader cache view for NativeAdrenoMetalV2.
++ *
++ * Adapted from UniXNU profiles/os/macos-27.3-26C5035r/patches/xnu-12377/
++ * gpucache-system-shader-cache-view.patch for muyu's Plan A layout
++ * (NativeAdrenoMetalV2.bundle + factory air-cache.nmpack live under
++ * /System/Library/Extensions via project-image).
++ *
++ * Backing directory: /private/var/tmp/NativeAdrenoMetal.cache
++ *   - Owned by _windowserver (uid 88), group wheel (gid 0), mode 0755,
++ *     enforced at every boot only after VNODE_LOOKUP_NOFOLLOW confirms VDIR.
++ *   - Only _windowserver (and root) can write; sticky-bit /private/var/tmp
++ *     prevents unprivileged rename or replacement.
++ *
++ * Read-only view: /Library/GPUBundles/NativeAdrenoMetal.cache
++ *   - Mounted via bindfs with MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV
++ *     and native_bindfs_boot_mount = 1 (BINDM_FORCE_ROOT -> root:wheel).
++ *   - Carries pure shader cache data (.nmir3), never executable bundles.
++ *   - Readable by all graphics sandboxes via system.sb's existing file-read*
++ *     rule for /Library/GPUBundles with zero Sandbox MAC hook changes
++ *     (preserving commit 7bd1199's revert of exec-mmap bypass).
++ *   - MNT_NOEXEC prevents execution even for processes holding
++ *     file-map-executable on /Library/GPUBundles.
++ *
++ * Boot-arg: gpu-prime-system=0 disables this view (default: enabled).
++ * Status: 1 shown, 0 disabled, else 0x100 * step + errno (1 backing mkdir,
++ * 2 backing vnode/setattr, 3 mountpoint mkdir/vnode, 4 bindfs mount).
++ */
++#define NATIVE_GPU_SHADER_CACHE_OWNER 88
++volatile int native_gpu_shader_cache_view = 0;
++
++static void
++native_owner_gpu_shader_cache_prepare(proc_t p, user_addr_t scratch)
++{
++	static const char cache[] = "/private/var/tmp/NativeAdrenoMetal.cache";
++	static const char parent[] = "/Library/GPUBundles";
++	static const char point[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
++	struct mkdir_args mkdir_req = {.path = scratch + 0xc00, .mode = 0755};
++	int32_t result = 0;
++	uint32_t asked = 1;
++	vnode_t vp = NULLVP;
++	int step = 1;
++	int error = 0;
++
++	if (PE_parse_boot_argn("gpu-prime-system", &asked, sizeof(asked)) && asked == 0) {
++		native_gpu_shader_cache_view = 0;
++		return;
++	}
++
++	error = copyout(cache, mkdir_req.path, sizeof(cache));
++	if (!error) {
++		error = mkdir(p, &mkdir_req, &result);
++	}
++	if (error == EEXIST) {
++		error = 0;
++	}
++	if (!error) {
++		step = 2;
++		/* Refuse symlinks or regular files planted in /private/var/tmp; enforce owner/mode every boot. */
++		error = vnode_lookup(cache, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel());
++		if (!error) {
++			if (vnode_vtype(vp) != VDIR) {
++				error = ENOTDIR;
++			} else {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_uid, NATIVE_GPU_SHADER_CACHE_OWNER);
++				VATTR_SET(&va, va_gid, 0);
++				VATTR_SET(&va, va_mode, 0755);
++				error = vnode_setattr(vp, &va, vfs_context_kernel());
++			}
++			vnode_put(vp);
++			vp = NULLVP;
++		}
++	}
++	if (!error) {
++		step = 3;
++		error = copyout(parent, mkdir_req.path, sizeof(parent));
++		if (!error) {
++			error = mkdir(p, &mkdir_req, &result);
++		}
++		if (error == EEXIST) {
++			error = 0;
++		}
++		if (!error) {
++			error = vnode_lookup(parent, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel());
++			if (!error) {
++				if (vnode_vtype(vp) != VDIR) {
++					error = ENOTDIR;
++				}
++				vnode_put(vp);
++				vp = NULLVP;
++			}
++		}
++		if (!error) {
++			error = copyout(point, mkdir_req.path, sizeof(point));
++			if (!error) {
++				error = mkdir(p, &mkdir_req, &result);
++			}
++			if (error == EEXIST) {
++				error = 0;
++			}
++		}
++		if (!error) {
++			error = vnode_lookup(point, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel());
++			if (!error) {
++				if (vnode_vtype(vp) != VDIR) {
++					error = ENOTDIR;
++				}
++				vnode_put(vp);
++				vp = NULLVP;
++			}
++		}
++	}
++	if (!error) {
++		step = 4;
++		struct mount_args mnt_req = {
++			.type = scratch + 0x400,
++			.path = scratch + 0x440,
++			.flags = MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV,
++			.data = scratch + 0x540,
++		};
++		if ((error = copyout("bindfs", mnt_req.type, 7)) == 0 &&
++		    (error = copyout(point, mnt_req.path, sizeof(point))) == 0 &&
++		    (error = copyout(cache, mnt_req.data, sizeof(cache))) == 0) {
++			native_bindfs_boot_mount = 1;
++			error = mount(p, &mnt_req, &result);
++			native_bindfs_boot_mount = 0;
++		}
++	}
++	native_gpu_shader_cache_view = error ? (0x100 * step + error) : 1;
++	printf("owner Data: GPU shader cache %s shown at %s: step %d, %d\n", cache, point, step, error);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8701,6 +8835,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_firmlinks_prepare();
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_project_prepare(p, scratch);
++	if (!error) native_owner_gpu_shader_cache_prepare(p, scratch);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

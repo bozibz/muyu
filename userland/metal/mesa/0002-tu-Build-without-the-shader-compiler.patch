@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:54:18 +0800
+Subject: [PATCH] tu: Build without the shader compiler
+
+With -Dturnip-builtin-shaders=HEADER Turnip links no NIR, no SPIR-V parser
+and no ir3 backend. Pipelines take shaders that were compiled elsewhere
+through their stages' pNext, and Turnip's own blit, clear and empty shaders
+come from the header. Ray tracing, whose BVH builds are compiled at run
+time, is not offered.
+
+tu_global_shader() and tu_empty_fs() are the one source of the builtin
+shaders either way, so a compiler build can also write that header.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ meson.options                               |   7 +
+ src/freedreno/vulkan/meson.build            |  26 +++-
+ src/freedreno/vulkan/tu_clear_blit.cc       | 142 ++++++++++++++------
+ src/freedreno/vulkan/tu_device.cc           |  14 +-
+ src/freedreno/vulkan/tu_device.h            |   8 +-
+ src/freedreno/vulkan/tu_formats.cc          |   2 +-
+ src/freedreno/vulkan/tu_pipeline.cc         |  61 ++++++++-
+ src/freedreno/vulkan/tu_shader.cc           |  23 ++--
+ src/freedreno/vulkan/tu_shader.h            |  12 ++
+ src/freedreno/vulkan/tu_subsampled_image.cc |   2 +
+ 10 files changed, 233 insertions(+), 64 deletions(-)
+
+diff --git a/meson.options b/meson.options
+index 10c5380..e3a115a 100644
+--- a/meson.options
++++ b/meson.options
+@@ -214,6 +214,13 @@ option(
+                 'gallium and vulkan driver',
+ )
+ 
++option(
++  'turnip-builtin-shaders',
++  type : 'string',
++  value : '',
++  description : 'Header of builtin shaders to build Turnip without its shader compiler: it then takes only shaders that are ready',
++)
++
+ option(
+   'amd-options',
+   type : 'array',
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 2b5eafe..f7d6192 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -33,7 +33,6 @@ tu_drirc = custom_target(
+ libtu_files = files(
+   'bvh/tu_bvh_defines.h',
+   'layers/tu_rmv_layer.cc',
+-  'tu_acceleration_structure.cc',
+   'tu_autotune.cc',
+   'tu_buffer.cc',
+   'tu_buffer_view.cc',
+@@ -49,9 +48,6 @@ libtu_files = files(
+   'tu_image.cc',
+   'tu_knl.cc',
+   'tu_lrz.cc',
+-  'tu_nir_lower_demote_samples.cc',
+-  'tu_nir_lower_multiview.cc',
+-  'tu_nir_lower_ray_query.cc',
+   'tu_pass.cc',
+   'tu_pipeline.cc',
+   'tu_sampler.cc',
+@@ -103,6 +99,26 @@ tu_link_with = []
+ tu_deps = []
+ tu_flags = [sse2_args]
+ 
++tu_builtin_shaders = get_option('turnip-builtin-shaders')
++if tu_builtin_shaders == ''
++  tu_flags += '-DTU_HAS_COMPILER=1'
++  libtu_files += files(
++    'tu_acceleration_structure.cc',
++    'tu_nir_lower_demote_samples.cc',
++    'tu_nir_lower_multiview.cc',
++    'tu_nir_lower_ray_query.cc',
++  )
++  tu_runtime = idep_vulkan_runtime
++else
++  tu_flags += ['-DTU_HAS_COMPILER=0', '-DTU_BUILTIN_SHADERS="' + tu_builtin_shaders + '"']
++  # What is needed of the full runtime, which has the compiler in it.
++  libtu_files += files(
++    '../../vulkan/runtime/vk_pipeline_cache.c',
++    '../../vulkan/runtime/vk_shader_module.c',
++  )
++  tu_runtime = [idep_vulkan_runtime_headers, idep_vulkan_lite_runtime]
++endif
++
+ tu_wsi = false
+ 
+ if with_platform_x11
+@@ -219,7 +235,7 @@ libvulkan_freedreno = shared_library(
+     idep_nir,
+     tu_deps,
+     idep_vulkan_util,
+-    idep_vulkan_runtime,
++    tu_runtime,
+     idep_vulkan_wsi,
+     idep_mesautil,
+   ],
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 129ef9b..4972a13 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -824,6 +824,7 @@ r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ 
+ /* r3d_ = shader path operations */
+ 
++#if TU_HAS_COMPILER
+ static nir_def *
+ load_const(nir_builder *b, unsigned base, unsigned components)
+ {
+@@ -1085,11 +1086,11 @@ build_clear_fs_shader(unsigned mrts)
+    return b->shader;
+ }
+ 
+-static void
+-compile_shader(struct tu_device *dev, struct nir_shader *nir,
+-               unsigned consts, unsigned *offset, enum global_shader idx)
++static struct ir3_shader_variant *
++compile_shader(struct ir3_compiler *compiler, struct nir_shader *nir,
++               unsigned consts, enum global_shader idx)
+ {
+-   nir->options = ir3_get_compiler_options(dev->compiler);
++   nir->options = ir3_get_compiler_options(compiler);
+ 
+    nir_assign_io_var_locations(nir, nir_var_shader_in);
+    nir_assign_io_var_locations(nir, nir_var_shader_out);
+@@ -1106,60 +1107,123 @@ compile_shader(struct tu_device *dev, struct nir_shader *nir,
+          idx >= GLOBAL_SH_VS_CLEAR && idx <= GLOBAL_SH_FS_CLEAR_MAX,
+    };
+ 
+-   ir3_finalize_nir(dev->compiler, &options.nir_options, nir);
++   ir3_finalize_nir(compiler, &options.nir_options, nir);
+ 
+    ir3_nir_lower_io(nir);
+ 
+-   struct ir3_shader *sh =
+-      ir3_shader_from_nir(dev->compiler, nir, &options);
+-
++   struct ir3_shader *sh = ir3_shader_from_nir(compiler, nir, &options);
++   struct ir3_shader_key key = {};
++   struct ir3_shader_variant *so = ir3_shader_create_variant(sh, &key, false);
++   ir3_shader_destroy(sh);
++   return so;
++}
++
++struct ir3_shader_variant *
++tu_global_shader(struct ir3_compiler *compiler, enum global_shader idx)
++{
++   switch (idx) {
++   case GLOBAL_SH_VS_BLIT:
++      return compile_shader(compiler, build_blit_vs_shader(), 3, idx);
++   case GLOBAL_SH_VS_MULTI_BLIT:
++      return compile_shader(compiler, build_multi_blit_vs_shader(), 3, idx);
++   case GLOBAL_SH_VS_CLEAR:
++      return compile_shader(compiler, build_clear_vs_shader(), 2, idx);
++   case GLOBAL_SH_FS_BLIT:
++      return compile_shader(compiler, build_blit_fs_shader(false, false), 0, idx);
++   case GLOBAL_SH_FS_BLIT_ZSCALE:
++      return compile_shader(compiler, build_blit_fs_shader(true, false), 0, idx);
++   case GLOBAL_SH_FS_BLIT_SWAP_COORDS:
++      return compile_shader(compiler, build_blit_fs_shader(false, true), 0, idx);
++   case GLOBAL_SH_FS_BLIT_ZSCALE_SWAP_COORDS:
++      return compile_shader(compiler, build_blit_fs_shader(true, true), 0, idx);
++   case GLOBAL_SH_FS_COPY_MS:
++      return compile_shader(compiler, build_ms_copy_fs_shader(false), 0, idx);
++   case GLOBAL_SH_FS_COPY_MS_HALF:
++      return compile_shader(compiler, build_ms_copy_fs_shader(true), 0, idx);
++   case GLOBAL_SH_FS_RESOLVE_MS2:
++   case GLOBAL_SH_FS_RESOLVE_MS4:
++   case GLOBAL_SH_FS_RESOLVE_MS8:
++      return compile_shader(compiler, build_ms_resolve_fs_shader(2 << (idx - GLOBAL_SH_FS_RESOLVE_MS2)), 0, idx);
++   default: {
++      const unsigned num_rts = idx - GLOBAL_SH_FS_CLEAR0;
++      return compile_shader(compiler, build_clear_fs_shader(num_rts), num_rts, idx);
++   }
++   }
++}
++
++struct ir3_shader_variant *
++tu_empty_fs(struct ir3_compiler *compiler)
++{
++   const struct ir3_shader_options options = {};
++   nir_builder fs_b =
++      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
++                                     ir3_get_compiler_options(compiler),
++                                     "noop_fs");
++   struct ir3_shader *sh = ir3_shader_from_nir(compiler, fs_b.shader, &options);
+    struct ir3_shader_key key = {};
+-   struct ir3_shader_variant *so =
+-      ir3_shader_get_variant(sh, &key, false, false, NULL, NULL);
++   struct ir3_shader_variant *so = ir3_shader_create_variant(sh, &key, false);
++   ir3_shader_destroy(sh);
++   return so;
++}
+ 
+-   struct tu6_global *global = dev->global_bo_map;
++#else
++/* tu_builtin_shaders[], with every global_shader and then the empty fragment
++ * shader as ir3_blob_write::variant() has them.
++ */
++#include TU_BUILTIN_SHADERS
+ 
+-   assert(*offset + so->info.sizedwords <= ARRAY_SIZE(global->shaders));
+-   dev->global_shaders[idx] = sh;
+-   dev->global_shader_variants[idx] = so;
+-   memcpy(&global->shaders[*offset], so->bin,
+-          sizeof(uint32_t) * so->info.sizedwords);
+-   dev->global_shader_va[idx] = dev->global_bo->iova +
+-      offsetof_arr(struct tu6_global, shaders, *offset);
+-   *offset += align(so->info.sizedwords, 32);
++static_assert(ARRAY_SIZE(tu_builtin_shaders) == GLOBAL_SH_COUNT + 1);
++
++static struct ir3_shader_variant *
++read_builtin(struct ir3_compiler *compiler, unsigned idx)
++{
++   struct blob_reader blob;
++   blob_reader_init(&blob, tu_builtin_shaders[idx].data, tu_builtin_shaders[idx].size);
++
++   const struct ir3_shader_variant *so;
++   ir3_blob_read reader { &blob, compiler };
++   reader.variant(so);
++   return const_cast<struct ir3_shader_variant *>(so);
+ }
+ 
++struct ir3_shader_variant *
++tu_global_shader(struct ir3_compiler *compiler, enum global_shader idx)
++{
++   return read_builtin(compiler, idx);
++}
++
++struct ir3_shader_variant *
++tu_empty_fs(struct ir3_compiler *compiler)
++{
++   return read_builtin(compiler, GLOBAL_SH_COUNT);
++}
++#endif /* TU_HAS_COMPILER */
++
+ void
+ tu_init_clear_blit_shaders(struct tu_device *dev)
+ {
++   struct tu6_global *global = dev->global_bo_map;
+    unsigned offset = 0;
+-   compile_shader(dev, build_blit_vs_shader(), 3, &offset, GLOBAL_SH_VS_BLIT);
+-   compile_shader(dev, build_multi_blit_vs_shader(), 3, &offset, GLOBAL_SH_VS_MULTI_BLIT);
+-   compile_shader(dev, build_clear_vs_shader(), 2, &offset, GLOBAL_SH_VS_CLEAR);
+-   compile_shader(dev, build_blit_fs_shader(false, false), 0, &offset, GLOBAL_SH_FS_BLIT);
+-   compile_shader(dev, build_blit_fs_shader(true, false), 0, &offset, GLOBAL_SH_FS_BLIT_ZSCALE);
+-   compile_shader(dev, build_blit_fs_shader(false, true), 0, &offset, GLOBAL_SH_FS_BLIT_SWAP_COORDS);
+-   compile_shader(dev, build_blit_fs_shader(true, true), 0, &offset, GLOBAL_SH_FS_BLIT_ZSCALE_SWAP_COORDS);
+-   compile_shader(dev, build_ms_copy_fs_shader(false), 0, &offset, GLOBAL_SH_FS_COPY_MS);
+-   compile_shader(dev, build_ms_copy_fs_shader(true), 0, &offset, GLOBAL_SH_FS_COPY_MS_HALF);
+-   for (unsigned i = 0; i < 3; i++) {
+-      compile_shader(dev, build_ms_resolve_fs_shader(2 << i), 0, &offset,
+-                     static_cast<enum global_shader>(GLOBAL_SH_FS_RESOLVE_MS2 + i));
+-   }
+ 
+-   for (uint32_t num_rts = 0; num_rts <= MAX_RTS; num_rts++) {
+-      compile_shader(dev, build_clear_fs_shader(num_rts), num_rts, &offset,
+-                     static_cast<enum global_shader>(GLOBAL_SH_FS_CLEAR0 + num_rts));
++   for (unsigned i = 0; i < GLOBAL_SH_COUNT; i++) {
++      struct ir3_shader_variant *so =
++         tu_global_shader(dev->compiler, static_cast<enum global_shader>(i));
++
++      assert(offset + so->info.sizedwords <= ARRAY_SIZE(global->shaders));
++      dev->global_shader_variants[i] = so;
++      memcpy(&global->shaders[offset], so->bin,
++             sizeof(uint32_t) * so->info.sizedwords);
++      dev->global_shader_va[i] = dev->global_bo->iova +
++         offsetof_arr(struct tu6_global, shaders, offset);
++      offset += align(so->info.sizedwords, 32);
+    }
+ }
+ 
+ void
+ tu_destroy_clear_blit_shaders(struct tu_device *dev)
+ {
+-   for (unsigned i = 0; i < GLOBAL_SH_COUNT; i++) {
+-      if (dev->global_shaders[i])
+-         ir3_shader_destroy(dev->global_shaders[i]);
+-   }
++   for (unsigned i = 0; i < GLOBAL_SH_COUNT; i++)
++      ralloc_free(dev->global_shader_variants[i]);
+ }
+ 
+ enum r3d_type {
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 208f1df..b3c2e45 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -216,7 +216,7 @@ get_device_extensions(const struct tu_physical_device *device,
+     * kgsl returns false. If it does have a fuse, enable raytracing if the
+     * fuse is set and we have ray_intersection.
+     */
+-   bool has_raytracing =
++   bool has_raytracing = TU_HAS_COMPILER &&
+       device->info->props.has_ray_intersection &&
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
+@@ -1681,7 +1681,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
+ 
+ static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
+    &tu_shader_ops,
++#if TU_HAS_COMPILER
+    &tu_nir_shaders_ops,
++#endif
+    NULL,
+ };
+ 
+@@ -2965,7 +2967,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    }
+ 
+    device->vk.command_buffer_ops = &tu_cmd_buffer_ops;
++#if TU_HAS_COMPILER
+    device->vk.as_build_ops = &tu_as_build_ops;
++#endif
+    device->vk.check_status = tu_device_check_status;
+    device->vk.get_timestamp = tu_device_get_timestamp;
+ 
+@@ -3058,9 +3062,11 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          (global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR);
+    }
+ 
++#if TU_HAS_COMPILER
+    result = vk_meta_device_init(&device->vk, &device->meta);
+    if (result != VK_SUCCESS)
+       goto fail_queues;
++#endif
+ 
+    result = tu_compiler_init(&device->shader_compiler, &physical_device->dev_id,
+                              physical_device->info,
+@@ -3148,6 +3154,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    device->global_bo_map = global;
+    tu_init_clear_blit_shaders(device);
+ 
++#if TU_HAS_COMPILER
+    if (device->vk.enabled_features.accelerationStructure &&
+        device->vk.enabled_features.nullDescriptor) {
+       result = tu_init_null_accel_struct(device);
+@@ -3156,6 +3163,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_null_accel_struct;
+       }
+    }
++#endif
+ 
+    result = tu_init_empty_shaders(device);
+    if (result != VK_SUCCESS) {
+@@ -3358,7 +3366,9 @@ fail_free_zombie_vma:
+    u_vector_finish(&device->zombie_vmas);
+    tu_compiler_finish(&device->shader_compiler);
+ fail_compiler:
++#if TU_HAS_COMPILER
+    vk_meta_device_finish(&device->vk, &device->meta);
++#endif
+ fail_queues:
+    for (unsigned i = 0; i < TU_MAX_QUEUE_FAMILIES; i++) {
+       for (int q = device->queue_count[i] - 1; q >= 0; q--)
+@@ -3411,7 +3421,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    tu_destroy_dynamic_rendering(device);
+ 
++#if TU_HAS_COMPILER
+    vk_meta_device_finish(&device->vk, &device->meta);
++#endif
+ 
+    tu_compiler_finish(&device->shader_compiler);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index f6e023f..204facc 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -63,6 +63,13 @@ enum global_shader {
+    GLOBAL_SH_COUNT,
+ };
+ 
++/* The caller owns the variant. */
++struct ir3_shader_variant *
++tu_global_shader(struct ir3_compiler *compiler, enum global_shader idx);
++
++struct ir3_shader_variant *
++tu_empty_fs(struct ir3_compiler *compiler);
++
+ struct tu_memory_heap {
+    /* Standard bits passed on to the client */
+    VkDeviceSize size;
+@@ -369,7 +376,6 @@ struct tu_device
+    struct tu_bo *tess_bo;
+ 
+    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
+-   struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];
+    uint64_t global_shader_va[GLOBAL_SH_COUNT];
+ 
+    struct tu_shader *empty_tcs, *empty_tes, *empty_gs, *empty_fs, *empty_fs_fdm;
+diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_formats.cc
+index 4417f8b..6b0c188 100644
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -375,7 +375,7 @@ tu_physical_device_get_format_properties(
+    if (vk_format == VK_FORMAT_R8_UINT)
+       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+ 
+-   if (vk_acceleration_struct_vtx_format_supported(vk_format))
++   if (TU_HAS_COMPILER && vk_acceleration_struct_vtx_format_supported(vk_format))
+       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+ 
+ end:
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 368efcb..f7049fc 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1545,6 +1545,7 @@ tu_append_executable(struct tu_pipeline *pipeline,
+    util_dynarray_append(&pipeline->executables, exe);
+ }
+ 
++#if TU_HAS_COMPILER
+ static void
+ tu_hash_stage(blake3_hasher *ctx,
+               VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -2207,6 +2208,50 @@ fail:
+    return result;
+ }
+ 
++#else
++static struct tu_shader *
++ready_shader(const VkPipelineShaderStageCreateInfo *stage)
++{
++   vk_foreach_struct_const(sType, ext, stage->pNext) {
++      if (sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_SHADER_CREATE_INFO_TU)
++         return ((const struct tu_pipeline_shader_stage_shader_create_info *) ext)->shader;
++   }
++   return NULL;
++}
++
++static VkResult
++tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
++                                    struct tu_pipeline *pipeline)
++{
++   struct tu_device *dev = builder->device;
++   struct tu_shader *shaders[MESA_SHADER_FRAGMENT + 1] = {
++      [MESA_SHADER_VERTEX] = NULL,
++      [MESA_SHADER_TESS_CTRL] = dev->empty_tcs,
++      [MESA_SHADER_TESS_EVAL] = dev->empty_tes,
++      [MESA_SHADER_GEOMETRY] = dev->empty_gs,
++      [MESA_SHADER_FRAGMENT] = builder->fragment_density_map ? dev->empty_fs_fdm : dev->empty_fs,
++   };
++
++   for (uint32_t i = 0; i < builder->create_info->stageCount; i++) {
++      const VkPipelineShaderStageCreateInfo *stage = &builder->create_info->pStages[i];
++      if (!(builder->active_stages & stage->stage))
++         continue;
++
++      struct tu_shader *shader = ready_shader(stage);
++      if (!shader)
++         return VK_PIPELINE_COMPILE_REQUIRED;
++      shaders[vk_to_mesa_shader_stage(stage->stage)] = shader;
++   }
++
++   for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++) {
++      vk_pipeline_cache_object_ref(&shaders[i]->base);
++      pipeline->shaders[i] = shaders[i];
++      pipeline->active_desc_sets |= shaders[i]->active_desc_sets;
++   }
++   return VK_SUCCESS;
++}
++#endif /* TU_HAS_COMPILER */
++
+ static void
+ tu_pipeline_builder_parse_libraries(struct tu_pipeline_builder *builder,
+                                     struct tu_pipeline *pipeline)
+@@ -5070,6 +5115,10 @@ tu_compute_pipeline_create(VkDevice device,
+    util_dynarray_init(&pipeline->base.executables, pipeline->base.executables_mem_ctx);
+    pipeline->base.active_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+ 
++   void *pipeline_mem_ctx = ralloc_context(NULL);
++   char *nir_initial_disasm = NULL;
++
++#if TU_HAS_COMPILER
+    struct tu_shader_key key = { };
+    key.version = dev->instance->drirc.misc.override_compute_shader_version;
+    bool allow_varying_subgroup_size =
+@@ -5089,8 +5138,6 @@ tu_compute_pipeline_create(VkDevice device,
+    vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs, pCreateInfo->pNext, stage_info->pNext);
+    tu_shader_key_robustness(&key, &rs);
+ 
+-   void *pipeline_mem_ctx = ralloc_context(NULL);
+-
+    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
+    tu_hash_compute(pipeline_blake3, flags, stage_info, layout, &key);
+ 
+@@ -5112,8 +5159,6 @@ tu_compute_pipeline_create(VkDevice device,
+          VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    }
+ 
+-   char *nir_initial_disasm = NULL;
+-
+    if (!shader) {
+       if (flags &
+           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+@@ -5144,6 +5189,14 @@ tu_compute_pipeline_create(VkDevice device,
+ 
+       shader = tu_pipeline_cache_insert(cache, shader);
+    }
++#else
++   struct tu_shader *shader = ready_shader(stage_info);
++   if (!shader) {
++      result = VK_PIPELINE_COMPILE_REQUIRED;
++      goto fail;
++   }
++   vk_pipeline_cache_object_ref(&shader->base);
++#endif
+ 
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 4356b62..af4dfd0 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -27,6 +27,7 @@
+ #include "tu_sampler.h"
+ #include "tu_subsampled_image.h"
+ 
++#if TU_HAS_COMPILER
+ static void
+ init_ir3_nir_options(struct ir3_shader_nir_options *options,
+                      const struct tu_shader_key *key)
+@@ -159,6 +160,8 @@ tu_init_softfloat64(struct tu_compiler *tc)
+    mtx_unlock(&tc->softfloat_mutex);
+ }
+ 
++#endif /* TU_HAS_COMPILER */
++
+ VkResult
+ tu_compiler_init(struct tu_compiler *tc,
+                  const struct fd_dev_id *dev_id,
+@@ -206,6 +209,7 @@ tu_compiler_finish(struct tu_compiler *tc)
+    ir3_compiler_destroy(tc->ir3);
+ }
+ 
++#if TU_HAS_COMPILER
+ static void
+ tu_nir_lower_softfloat32(struct tu_compiler *tc, nir_shader *nir)
+ {
+@@ -2153,6 +2157,8 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+    *align = comp_size;
+ }
+ 
++#endif /* TU_HAS_COMPILER */
++
+ static uint32_t
+ tu_xs_get_immediates_packet_size_dwords(const struct ir3_shader_variant *xs)
+ {
+@@ -3557,6 +3563,7 @@ tu_shader_deserialize(struct vk_pipeline_cache *cache,
+    return shader ? &shader->base : NULL;
+ }
+ 
++#if TU_HAS_COMPILER
+ void
+ tu_lower_nir(struct tu_compiler *tc,
+              nir_shader *nir,
+@@ -4194,6 +4201,8 @@ fail:
+    return result;
+ }
+ 
++#endif /* TU_HAS_COMPILER */
++
+ void
+ tu_shader_key_subgroup_size(struct tu_shader_key *key,
+                             bool allow_varying_subgroup_size,
+@@ -4282,15 +4291,6 @@ static VkResult
+ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+                    bool fragment_density_map)
+ {
+-   struct ir3_shader_key key = {};
+-   const struct ir3_shader_options options = {};
+-   const nir_shader_compiler_options *nir_options =
+-      ir3_get_compiler_options(dev->compiler);
+-   nir_builder fs_b;
+-
+-   fs_b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_options,
+-                                         "noop_fs");
+-
+    *shader = tu_shader_init(&dev->vk.alloc, NULL, 0);
+    if (!*shader)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -4299,10 +4299,7 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+    if (fragment_density_map && dev->physical_device->info->chip < 7)
+       (*shader)->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
+ 
+-   struct ir3_shader *ir3_shader =
+-      ir3_shader_from_nir(dev->compiler, fs_b.shader, &options);
+-   (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
+-   ir3_shader_destroy(ir3_shader);
++   (*shader)->variant = tu_empty_fs(dev->compiler);
+ 
+    return tu_upload_shader(dev, *shader);
+ }
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index c524ae6..c0245c4 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -304,4 +304,16 @@ void
+ tu_shader_destroy(struct tu_device *dev,
+                   struct tu_shader *shader);
+ 
++#define VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_SHADER_CREATE_INFO_TU          \
++   ((VkStructureType) 1000290100)
++
++/* Internal: chained to a VkPipelineShaderStageCreateInfo, the shader of that
++ * stage, uploaded. The pipeline takes its own reference.
++ */
++struct tu_pipeline_shader_stage_shader_create_info {
++   VkStructureType sType;
++   const void *pNext;
++   struct tu_shader *shader;
++};
++
+ #endif /* TU_SHADER_H */
+diff --git a/src/freedreno/vulkan/tu_subsampled_image.cc b/src/freedreno/vulkan/tu_subsampled_image.cc
+index 947311f..fe2cc1b 100644
+--- a/src/freedreno/vulkan/tu_subsampled_image.cc
++++ b/src/freedreno/vulkan/tu_subsampled_image.cc
+@@ -120,6 +120,7 @@ tu_emit_subsampled_metadata(struct tu_cmd_buffer *cmd,
+       TU_CMD_FLAG_WAIT_MEM_WRITES;
+ }
+ 
++#if TU_HAS_COMPILER
+ nir_def *
+ tu_get_subsampled_coordinates(nir_builder *b,
+                               nir_def *coords,
+@@ -173,6 +174,7 @@ tu_get_subsampled_coordinates(nir_builder *b,
+ 
+    return nir_ffma_weak(b, coords, bin_scale, bin_offset);
+ }
++#endif
+ 
+ /* Calculate the y coordinate in subsampled space of a given number of tiles
+  * after the start of "tile".

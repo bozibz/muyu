@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:47:40 +0800
+Subject: [PATCH] arm64: keep a cpuidle level through pending wakeups, drop it
+ only on INVALID_PARAMETERS
+
+Adapted from yzddmr6/onepluspad-2pro-macos@c5dee36fa8637bc6b558168fc0609f5ae8750547
+(kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch,
+APSL-2.0) to SM8635 piano_pm.c / piano_pm_policy.h.
+
+Previously piano-cpuidle disabled a level for the rest of the boot after 16
+consecutive INVALID_PARAMETERS or 64 consecutive <10 us returns with ISR_EL1=0.
+A retention state returns immediately on any pending wakeup event, so counting
+quick returns could strand a CPU in plain WFI until the next reboot.
+
+Only PSCI INVALID_PARAMETERS (-2) now disables a level for that CPU via
+piano_pm_level_off() in piano_pm_policy.h; PSCI_E_INVALID is retained for
+piano_s2idle_pd_suspend() non-SMC guard.
+
+Also aligns PIANO_INTID_SPI_IPI (1008/+8 -> 1004/+16) with UniXNU/ArmCpu@3c8744f
+kIpiSpiBase=1004 (1004..1019) so s2idle classifies CPU0..3 SPI-IPIs as IPIs
+rather than spurious peripheral wakeups.
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 63ca281..fde0bb8 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -26,7 +26,7 @@
+  * HLOS gets 3). Here: OSI is set at boot (PSCI_SET_SUSPEND_MODE from the boot CPU before any CPU_SUSPEND) for N >= 2 unless
+  * piano-cpuidle-pc=1; this CPU's next timer deadline and its cluster's (or every CPU's) must leave the state's min-residency;
+  * a DENIED (another CPU woke) falls back to the CPU state at once. Level 3 needs the LLCC island slice reserved
+- * (piano_llcc_island_ok). A state PSCI rejects as invalid 16 times in a row is disabled for that CPU.
++ * (piano_llcc_island_ok). A state PSCI rejects as INVALID_PARAMETERS is disabled for that CPU (piano_pm_level_off).
+  *
+  * Choice: the deepest enabled level up to piano-cpuidle=N whose min-residency fits before the CPU's next timer deadline
+  * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency fits every latency hold
+@@ -250,8 +250,6 @@ struct piano_idle_cpu {
+ 	uint64_t ticks[PIANO_IDLE_LEVELS];      /* time in the state, counter ticks */
+ 	uint64_t rejected[PIANO_IDLE_LEVELS];
+ 	uint64_t denied[PIANO_IDLE_LEVELS];
+-	uint32_t consecutive[PIANO_IDLE_LEVELS];
+-	uint32_t quick[PIANO_IDLE_LEVELS];      /* returns in a row too quick to have suspended */
+ 	uint8_t  disabled[PIANO_IDLE_LEVELS];
+ 	int64_t  last_error;
+ 	uint64_t reset_resumes;
+@@ -284,7 +282,6 @@ static bool piano_cpuidle_pd;              /* piano-cpuidle-pd=1 */
+ static uint32_t piano_cpuidle_apc1_railpc; /* piano-cpuidle-apc1-railpc=1: allow APC1 (cpu3..7) rail-pc/deeper in normal cpuidle */
+ static uint32_t piano_cpuidle_period = 60; /* piano-cpuidle-period=S */
+ static uint64_t piano_resume_pa;           /* the entry point for a power-down: the reset vector */
+-static uint64_t piano_quick_ticks = 192;   /* 10 us of the 19.2 MHz counter (set from CNTFRQ at boot) */
+ static thread_call_t piano_cpuidle_call;
+ 
+ /* The domains: the CPUs in a PSCI state (or about to enter one), their next deadlines, and the CPUs of each cluster. */
+@@ -1568,23 +1565,12 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 				os_atomic_store(&piano_sleep_pd_state_last_err[level], r, relaxed);
+ 			}
+ 			pc->last_error = r;
+-			if (r == PSCI_E_INVALID && ++pc->consecutive[level] >= 16) {
++			if (piano_pm_level_off(r)) {
+ 				pc->disabled[level] = 1;
+ 			}
+ 			__builtin_arm_dsb(DSB_SY);
+ 			__builtin_arm_wfi();
+ 			level = 0;
+-		} else if (!s2idle_pd && piano_counter() - called < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
+-			/* Back at once with nothing pending: a CPU_SUSPEND that did not suspend would turn the idle loop into a spin
+-			 * of SMCs, so 64 of these in a row turn the level off for this CPU (WFI blocks until an interrupt). */
+-			pc->consecutive[level] = 0;
+-			if (++pc->quick[level] >= 64) {
+-				pc->disabled[level] = 1;
+-				pc->last_error = 1;   /* "quick": shown in the summary as last error 1 */
+-			}
+-		} else {
+-			pc->consecutive[level] = 0;
+-			pc->quick[level] = 0;
+ 		}
+ 	} else {
+ 		if (level > 0) {
+@@ -2134,7 +2120,6 @@ piano_pm_domains_setup(int deepest)
+ 		}
+ 	}
+ 	piano_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+-	piano_quick_ticks = __builtin_arm_rsr64("CNTFRQ_EL0") / 100000;
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("piano-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+ 	if (deepest < 3 || piano_osi || piano_osi_result != 1 || pc_mode == 1) {
+@@ -2265,7 +2250,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
+ #define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
+ #define ICC_HPPIR1_EL1          "S3_0_C12_C12_2"
+ #define PIANO_INTID_VTIMER      27
+-#define PIANO_INTID_SPI_IPI     1008       /* ArmCpu's armcpu-spi-ipi: SPI 1008 + core */
++#define PIANO_INTID_SPI_IPI     1004       /* ArmCpu @ 3c8744f kIpiSpiBase: SPI 1004 + core (16 slots) */
+ 
+ #define SPMI_ARB_CORE           0x0C400000ULL
+ #define SPMI_ARB_CNFG           0x0C42D000ULL
+@@ -3260,7 +3245,7 @@ piano_timer_in(uint64_t ticks)
+ static inline bool
+ piano_intid_ipi(uint32_t id)
+ {
+-	return id < 16 || (id >= PIANO_INTID_SPI_IPI && id < PIANO_INTID_SPI_IPI + 8);
++	return id < 16 || (id >= PIANO_INTID_SPI_IPI && id < PIANO_INTID_SPI_IPI + 16);
+ }
+ 
+ /* The pending interrupt after a wake from the state (the highest one, ICC_HPPIR1): the poll timer is acknowledged and quietened
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index bee2742..1b428ad 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -65,6 +65,19 @@ struct piano_pm_pick {
+ 	bool     ss3_ok;                /* the LLCC island is reserved (or overridden) */
+ };
+ 
++/*
++ * After CPU_SUSPEND returned R for a level: whether the level goes off for this CPU. Only INVALID_PARAMETERS (PSCI DEN0022 5.4.2):
++ * the firmware refuses the level's power_state, a constant of the DT, so every later call gets the same answer. DENIED (OS-initiated
++ * coordination) and a return at once (a pending wakeup: a retention state returns on any wakeup event) keep it, as in Linux, whose
++ * cpuidle core only counts a rejected entry.
++ */
++#define PIANO_PSCI_INVALID_PARAMETERS   (-2)
++static inline bool
++piano_pm_level_off(int64_t r)
++{
++	return r == PIANO_PSCI_INVALID_PARAMETERS;
++}
++
+ static inline bool
+ piano_pm_fits(uint64_t now, uint64_t until, uint64_t residency)
+ {

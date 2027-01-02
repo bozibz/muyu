@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sun, 27 Dec 2026 12:25:00 +0800
+Subject: [PATCH] arm64: export unified SPMI lock shared between XNU and native kexts
+
+Replace the kernel-private simple_lock piano_spmi_lock with the exported
+sm8750_spmi_words lock matching drivers/common/include/Sm8750Spmi.h so kernel
+SDAM/RTC/restart-reason transactions and native kext SPMI transactions never
+run concurrently on the PMIC arbiter. Direct atomic takeover avoids any
+transient owner == 0 window and tracks contended/taken_over counts cleanly.
+Clean-room port of erhai ac71efbb design (APSL-2.0).
+
+License: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1110,7 +1110,109 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SDAM_REASON     0x48u
+ 
+ /* Commands on the SPMI channels this file uses (the restart reason, the RTC, its offset cell and the boot mailbox): one at a time. */
+-static SIMPLE_LOCK_DECLARE(piano_spmi_lock, 0);
++/*
++ * One command at a time on the SPMI bus: the arbiter drops a second command while one is in
++ * flight (status 0x9). Export sm8750_spmi_words so XNU and all native kexts share one lock;
++ * layout and protocol match drivers/common/include/Sm8750Spmi.h (Sm8750SpmiWords).
++ * 待对照 muyu 实时 FDT/厂商模块核实: SM8635 PMIC arbiter v7 concurrent-channel behavior.
++ */
++struct sm8750_spmi_words {
++	volatile uint32_t owner, depth;
++	volatile uint64_t holder;
++	volatile uint32_t takes, contended, nested, taken_over;
++	volatile uint32_t wait_max_us, hold_max_us, last_waiter, last_holder;
++	volatile uint64_t wait_total_us;
++};
++_Static_assert(sizeof(struct sm8750_spmi_words) == 56, "Sm8750SpmiWords size");
++_Static_assert(__builtin_offsetof(struct sm8750_spmi_words, takes) == 16, "Sm8750SpmiWords takes offset");
++extern struct sm8750_spmi_words sm8750_spmi_words;
++struct sm8750_spmi_words sm8750_spmi_words;
++#define PIANO_SPMI_TAG          0x584e5520u     /* "XNU " */
++#define PIANO_SPMI_BOUND_US     20000u
++
++static bool
++piano_spmi_try(boolean_t *were)
++{
++	uint32_t owner = 0u;
++	*were = ml_set_interrupts_enabled(FALSE);
++	if (!__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &owner, PIANO_SPMI_TAG,
++	    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		ml_set_interrupts_enabled(*were);
++		return false;
++	}
++	__atomic_store_n(&sm8750_spmi_words.holder, (uint64_t)(uintptr_t)current_thread(), __ATOMIC_RELAXED);
++	sm8750_spmi_words.depth = 1u;
++	sm8750_spmi_words.takes = sm8750_spmi_words.takes + 1u;
++	return true;
++}
++
++static boolean_t
++piano_spmi_take(void)
++{
++	boolean_t were = FALSE;
++	uint32_t epoch = __atomic_load_n(&sm8750_spmi_words.takes, __ATOMIC_RELAXED);
++	uint32_t same = 0u, spins = 0u, other = 0u, over = 0u;
++	const uint64_t self = (uint64_t)(uintptr_t)current_thread();
++	for (;;) {
++		uint32_t expected = 0u;
++		were = ml_set_interrupts_enabled(FALSE);
++		if (__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &expected, PIANO_SPMI_TAG,
++		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			break;
++		}
++		other = expected;
++		const uint32_t now = __atomic_load_n(&sm8750_spmi_words.takes, __ATOMIC_RELAXED);
++		if (now != epoch) {
++			epoch = now;
++			same = 0u;
++		}
++		if (same >= PIANO_SPMI_BOUND_US) {
++			/* Take over directly from a stopped/crashed holder without leaving owner == 0. */
++			if (__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &expected, PIANO_SPMI_TAG,
++			    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++				over = 1u;
++				break;
++			}
++			ml_set_interrupts_enabled(were);
++			same = 0u;
++			continue;
++		}
++		ml_set_interrupts_enabled(were);
++		delay(1);
++		spins++;
++		same++;
++	}
++	__atomic_store_n(&sm8750_spmi_words.holder, self, __ATOMIC_RELAXED);
++	sm8750_spmi_words.depth = 1u;
++	sm8750_spmi_words.takes = sm8750_spmi_words.takes + 1u;
++	if (spins != 0u) {
++		sm8750_spmi_words.contended = sm8750_spmi_words.contended + 1u;
++		sm8750_spmi_words.last_waiter = PIANO_SPMI_TAG;
++		sm8750_spmi_words.last_holder = other;
++	}
++	if (over != 0u) {
++		sm8750_spmi_words.taken_over = sm8750_spmi_words.taken_over + 1u;
++	}
++	return were;
++}
++
++static void
++piano_spmi_give(boolean_t were)
++{
++	const uint64_t self = (uint64_t)(uintptr_t)current_thread();
++	if (__atomic_load_n(&sm8750_spmi_words.holder, __ATOMIC_RELAXED) == self) {
++		sm8750_spmi_words.depth = 0u;
++		uint64_t holder = self;
++		if (__atomic_compare_exchange_n(&sm8750_spmi_words.holder, &holder, 0ull,
++		    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++			uint32_t expected = PIANO_SPMI_TAG;
++			(void)__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &expected, 0u,
++			    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++		}
++	}
++	ml_set_interrupts_enabled(were);
++}
++
+ static uint16_t piano_sdam_cached_ppid;
+ static uint32_t piano_sdam_cached_apid;
+ static volatile uint32_t *piano_sdam_cached_obsv;
+@@ -1134,17 +1221,17 @@ piano_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	if (ppid == 0) {
+ 		return -3;
+ 	}
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	boolean_t were = piano_spmi_take();
+ 	if (piano_sdam_cached_ppid == ppid && piano_sdam_cached_obsv != NULL && piano_sdam_cached_chnl != NULL) {
+ 		*obsv_out = piano_sdam_cached_obsv;
+ 		*chnl_out = piano_sdam_cached_chnl;
+ 		if (apid_out != NULL) {
+ 			*apid_out = piano_sdam_cached_apid;
+ 		}
+-		simple_unlock(&piano_spmi_lock);
++		piano_spmi_give(were);
+ 		return 0;
+ 	}
+-	simple_unlock(&piano_spmi_lock);
++	piano_spmi_give(were);
+ 
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+ 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+@@ -1173,7 +1260,7 @@ piano_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 		return -4;
+ 	}
+ 
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	were = piano_spmi_take();
+ 	if (piano_sdam_cached_ppid != ppid) {
+ 		piano_sdam_cached_ppid = ppid;
+ 		piano_sdam_cached_apid = apid;
+@@ -1185,7 +1272,7 @@ piano_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	if (apid_out != NULL) {
+ 		*apid_out = piano_sdam_cached_apid;
+ 	}
+-	simple_unlock(&piano_spmi_lock);
++	piano_spmi_give(were);
+ 	return 0;
+ }
+ 
+@@ -1207,13 +1294,11 @@ piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
+ 	bool ok = piano_spmi_wait(&obsv[2]);
+ 	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	if (!ok) {
+ 		return -5;
+ 	}
+@@ -1232,8 +1317,7 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	chnl[4] = (uint32_t)val;
+ 	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
+ 	bool ok = piano_spmi_wait(&chnl[2]);
+@@ -1245,8 +1329,7 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 			rb = (uint8_t)obsv[6];
+ 		}
+ 	}
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	if (!ok) {
+ 		return -6;
+ 	}
+@@ -1255,7 +1338,7 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 
+ /*
+  * The bits of MASK in an SDAM byte set to VAL's, the others kept: a read first unless MASK is the whole byte, then the write and a
+- * read back. The caller holds piano_spmi_lock. 0, or -6 a command failed, -7 the byte did not read back as written.
++ * read back. The caller holds the SPMI lock. 0, or -6 a command failed, -7 the byte did not read back as written.
+  */
+ static int
+ piano_sdam_update_locked(volatile uint32_t *obsv, volatile uint32_t *chnl, uint8_t reg, uint8_t mask, uint8_t val)
+@@ -1296,9 +1379,9 @@ piano_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	err = piano_sdam_update_locked(obsv, chnl, reg, mask, val);
+-	simple_unlock(&piano_spmi_lock);
++	piano_spmi_give(were);
+ 	return err;
+ }
+ 
+@@ -1308,7 +1391,7 @@ piano_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+  * waits at most PIANO_SPMI_TRY_US for the lock and uses only the channel already mapped for PPID, else gives up (-8), so the
+  * record of a reset never holds the reset back.
+  *
+- * Why 2 ms: a holder of piano_spmi_lock issues at most three commands of at most eight bytes under it (a read, a write and a read
++ * Why 2 ms: a holder of the SPMI lock issues at most three commands of at most eight bytes under it (a read, a write and a read
+  * back), each waiting on the channel's status register. A command is one SPMI frame, about 40 bus clocks for one byte and about
+  * 110 for eight (SPMI 2.0 extended register frames: address, data and parity bits), at most about 110 us each with the bus clocked
+  * at 1 MHz or faster; Linux's spmi-pmic-arb polls the same register every 1 us and calls a command still pending after
+@@ -1329,7 +1412,8 @@ piano_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	uint64_t end;
+ 	nanoseconds_to_absolutetime((uint64_t)PIANO_SPMI_TRY_US * NSEC_PER_USEC, &end);
+ 	end += mach_absolute_time();
+-	while (!simple_lock_try(&piano_spmi_lock, LCK_GRP_NULL)) {
++	boolean_t were = FALSE;
++	while (!piano_spmi_try(&were)) {
+ 		if (mach_absolute_time() >= end) {
+ 			return -8;
+ 		}
+@@ -1337,7 +1421,7 @@ piano_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	volatile uint32_t *obsv = piano_sdam_cached_obsv, *chnl = piano_sdam_cached_chnl;
+ 	int err = piano_sdam_cached_ppid != ppid || obsv == NULL || chnl == NULL ? -3 :
+ 	    piano_sdam_update_locked(obsv, chnl, reg, mask, val);
+-	simple_unlock(&piano_spmi_lock);
++	piano_spmi_give(were);
+ 	return err;
+ }
+ 
+@@ -1586,27 +1670,23 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!piano_spmi_wait(&obsv[2])) {
+-		simple_unlock(&piano_spmi_lock);
+-		ml_set_interrupts_enabled(intr);
++		piano_spmi_give(were);
+ 		return -5;
+ 	}
+ 	uint8_t old = (uint8_t)obsv[6];
+ 	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
+ 	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+ 	if (!piano_spmi_wait(&chnl[2])) {
+-		simple_unlock(&piano_spmi_lock);
+-		ml_set_interrupts_enabled(intr);
++		piano_spmi_give(were);
+ 		return -6;
+ 	}
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+ 	(void)piano_spmi_wait(&obsv[2]);
+ 	uint8_t now = (uint8_t)obsv[6];
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+ 	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
+ }
+@@ -2190,17 +2270,14 @@ piano_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+ 	if (n == 0 || n > 8) {
+ 		return -1;
+ 	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);   /* extended read */
+ 	if (!piano_spmi_wait(&ch[2])) {
+-		simple_unlock(&piano_spmi_lock);
+-		ml_set_interrupts_enabled(intr);
++		piano_spmi_give(were);
+ 		return -1;
+ 	}
+ 	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	for (unsigned b = 0; b < n; b++) {
+ 		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
+ 	}
+@@ -2294,13 +2371,11 @@ piano_rtc_calendar(clock_sec_t *secs)
+ 		printf("piano-rtc: the RDATA read failed\n");
+ 		return -1;
+ 	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	uint32_t offset = piano_rtc_offset;
+ 	bool log_calendar = !piano_rtc_logged;
+ 	piano_rtc_logged = true;
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	uint32_t utc = piano_rtc_utc(count, offset);
+ 	struct piano_rtc_date d;
+ 	piano_rtc_civil(utc, &d);
+@@ -2341,30 +2416,24 @@ piano_rtc_set_calendar(clock_sec_t secs)
+ 		printf("piano-rtc: the time set is not kept: the RDATA read failed\n");
+ 		return -1;
+ 	}
+-	boolean_t state_intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t state_were = piano_spmi_take();
+ 	const uint32_t offset = (uint32_t)secs - count, was = piano_rtc_offset;
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(state_intr);
++	piano_spmi_give(state_were);
+ 	if (offset == was) {
+ 		return 0;
+ 	}
+ 	uint8_t back[4] = {0};
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = piano_spmi_take();
+ 	piano_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
+ 	piano_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)piano_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
+ 	const bool written = piano_spmi_wait(&piano_rtc_sdam_chnl[2]);
+-	simple_unlock(&piano_spmi_lock);
+-	ml_set_interrupts_enabled(intr);
++	piano_spmi_give(were);
+ 	const bool read = written && piano_rtc_spmi_read((void *)(uintptr_t)piano_rtc_sdam_apid, piano_rtc_sdam_cell, back, 4) == 0;
+ 	const bool kept = read && piano_rtc_le32(back) == offset;
+ 	if (kept) {
+-		boolean_t update_intr = ml_set_interrupts_enabled(FALSE);
+-		simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++		const boolean_t update_were = piano_spmi_take();
+ 		piano_rtc_offset = offset;
+-		simple_unlock(&piano_spmi_lock);
+-		ml_set_interrupts_enabled(update_intr);
++		piano_spmi_give(update_were);
+ 	}
+ 	struct piano_rtc_date d;
+ 	piano_rtc_civil((uint32_t)secs, &d);

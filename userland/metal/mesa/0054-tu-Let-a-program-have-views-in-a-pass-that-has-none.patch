@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:24:31 +0800
+Subject: [PATCH] tu: Let a program have views in a pass that has none
+
+The program already carries the registers that run a draw once per view, but
+MULTIVIEW_ENABLE and the bits that add the view to the layer and to the
+viewport came from the render pass. Enable multiview for a program with a view
+mask too, and keep the additions for passes with one: elsewhere the vertex
+shader says which layer and viewport each view goes to.
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  2 ++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  2 ++
+ src/freedreno/vulkan/tu_pipeline.cc   | 14 ++++++++++----
+ src/freedreno/vulkan/tu_pipeline.h    |  4 ++++
+ 4 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6068,8 +6068,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    }
+ 
+    if (pipeline->program.per_view_viewport != cmd->state.per_view_viewport ||
++       pipeline->program.multiview != cmd->state.program_multiview ||
+        pipeline->program.fake_single_viewport != cmd->state.fake_single_viewport) {
+       cmd->state.per_view_viewport = pipeline->program.per_view_viewport;
++      cmd->state.program_multiview = pipeline->program.multiview;
+       cmd->state.fake_single_viewport =
+          pipeline->program.fake_single_viewport;
+       cmd->state.dirty |= TU_CMD_DIRTY_PER_VIEW_VIEWPORT;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -533,6 +533,8 @@ struct tu_cmd_state
+    bool has_fdm;
+    /* See tu_pipeline::per_view_viewport */
+    bool per_view_viewport;
++   /* See tu_pipeline::multiview */
++   bool program_multiview;
+    /* See tu_pipeline::per_layer_viewport */
+    bool per_layer_viewport;
+    /* See tu_pipeline::fake_single_viewport */
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2528,6 +2528,8 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+       (dev->vk.enabled_features.multiviewPerViewViewports ||
+        (shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm &&
+        dev->physical_device->info->props.has_per_view_viewport));
++   prog->multiview = last_shader->view_mask != 0 &&
++      dev->physical_device->info->props.has_hw_multiview;
+    prog->per_layer_viewport = last_shader->per_layer_viewport;
+    prog->fake_single_viewport =
+       (prog->per_view_viewport &&
+@@ -3607,6 +3609,7 @@ tu6_rast_size(struct tu_device *dev,
+               const struct vk_rasterization_state *rs,
+               const struct vk_viewport_state *vp,
+               bool multiview,
++              bool multiview_pass,
+               bool per_view_viewport,
+               bool disable_fs,
+               bool fdm)
+@@ -3626,6 +3629,7 @@ tu6_emit_rast(struct tu_cs *cs,
+               const struct vk_rasterization_state *rs,
+               const struct vk_viewport_state *vp,
+               bool multiview,
++              bool multiview_pass,
+               bool per_view_viewport,
+               bool disable_fs,
+               bool fdm)
+@@ -3642,13 +3646,13 @@ tu6_emit_rast(struct tu_cs *cs,
+                      .poly_offset = rs->depth_bias.enable,
+                      .line_mode = line_mode,
+                      .multiview_enable = multiview,
+-                     .rendertargetindexincr = multiview,
+-                     .viewportindexincr = multiview && per_view_viewport));
++                     .rendertargetindexincr = multiview_pass,
++                     .viewportindexincr = multiview_pass && per_view_viewport));
+ 
+    if (CHIP >= A8XX) {
+       tu_cs_emit_regs(cs, GRAS_SU_STEREO_CNTL(CHIP,
+-         .rendertargetindexincr = multiview,
+-         .viewportindexincr = multiview && per_view_viewport,
++         .rendertargetindexincr = multiview_pass,
++         .viewportindexincr = multiview_pass && per_view_viewport,
+       ));
+    }
+ 
+@@ -4206,6 +4210,7 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+                    pipeline_contains_all_shader_state(pipeline) &&
+                       pipeline->disable_fs.valid,
+                    builder->graphics_state.rs, builder->graphics_state.vp,
++                   pipeline->program.multiview,
+                    builder->graphics_state.mv->view_mask != 0 &&
+                       builder->device->physical_device->info->props.has_hw_multiview,
+                    pipeline->program.per_view_viewport,
+@@ -4482,6 +4487,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                                        TU_CMD_DIRTY_RAST),
+                    &cmd->vk.dynamic_graphics_state.rs,
+                    &cmd->vk.dynamic_graphics_state.vp,
++                   hw_multiview || cmd->state.program_multiview,
+                    hw_multiview,
+                    cmd->state.per_view_viewport,
+                    cmd->state.disable_fs,
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -147,6 +147,10 @@ struct tu_program_state
+        * is a viewport per view.
+        */
+       bool per_view_viewport;
++      /* Whether draws run for more than one view. In a render pass without
++       * views the vertex shader writes the layer and viewport of each.
++       */
++      bool multiview;
+       /* Whether gl_ViewportIndex has been set to gl_Layer, so that from a HW
+        * point of view (but not necessarily the user's point of view!) there
+        * is a viewport per view.

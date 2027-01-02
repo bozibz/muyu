@@ -1,0 +1,1114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:15:42 +0800
+Subject: [PATCH] arm64: add unified SM8750 RPMh transport, sleep cache, and
+ TCS flush
+
+Export sm8750_rpmh_drv2_owner, piano_rpmh_write, piano_rpmh_write_batch, and piano_rpmh_adsp_handover. Map aop-cmd-db@81c60000 with VM_WIMG_WCOMB (Linux MEMREMAP_WC) and parse via 32-bit aligned volatile loads, align PIANO_RSC_NCPT_SHIFT with Linux DRV_NCPT_SHIFT (27), and flush VCD-grouped SLEEP/WAKE TCSes without touching CMD_WAIT_FOR_CMPL.
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 791c41c..d39ec80 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -61,6 +61,7 @@
+ #include <arm64/piano_pm_policy.h>
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
+ #include <arm64/piano_pm_blockers.h>
++#include <arm64/piano_rpmh.h>
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -179,6 +180,380 @@ static int64_t piano_psci_version = -1, piano_psci_suspend_features = -1, piano_
+ static volatile uint32_t *piano_rpmh_stats;
+ static const volatile uint32_t *piano_smem;
+ 
++/* Unified DRV2 transport, cache, and R1 readback state (Linux rpmh-rsc.c / rpmh.c). */
++#define PIANO_RPMH_LOCK_TAG     0x584E5532u /* "XNU2" */
++uint32_t sm8750_rpmh_drv2_owner = 0;
++
++static volatile uint8_t *piano_rsc_drv2;
++static uint32_t piano_rpmh_ncpt = PIANO_RPMH_MAX_NCPT;
++static struct piano_rpmh_cache piano_rpmh_cache;
++static uint32_t piano_rpmh_init_state; /* 0: uninit, 1: initing, 2: ready */
++static bool piano_rpmh_tcs_stuck[PIANO_RPMH_ACTIVE_TCS_CNT];
++static uint32_t piano_rpmh_tx_count;
++static uint32_t piano_rpmh_flush_count;
++static uint32_t piano_rpmh_flush_busy;
++static uint32_t piano_rpmh_flush_err;
++static uint32_t piano_rpmh_last_sleep_cmds;
++static uint32_t piano_rpmh_last_wake_cmds;
++static bool piano_rpmh_first_logged;
++static bool piano_rpmh_first_ok;
++static uint32_t piano_rpmh_first_tcs;
++static uint32_t piano_rpmh_first_addr;
++static uint32_t piano_rpmh_first_data;
++static uint32_t piano_rpmh_first_rb_addr;
++static uint32_t piano_rpmh_first_rb_data;
++
++static inline uint32_t
++piano_rsc_rd32(uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_rsc_drv2 + off);
++}
++
++static inline void
++piano_rsc_wr32(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(volatile void *)(piano_rsc_drv2 + off) = val;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static inline uint32_t
++piano_tcs_off(uint32_t tcs_id, uint32_t reg)
++{
++	return PIANO_RPMH_TCS_OFFSET + PIANO_RSC_TCS_STRIDE * tcs_id + reg;
++}
++
++static inline uint32_t
++piano_tcs_cmd_off(uint32_t tcs_id, uint32_t cmd_id, uint32_t reg)
++{
++	return piano_tcs_off(tcs_id, reg) + PIANO_RSC_CMD_STRIDE * cmd_id;
++}
++
++static void
++piano_tcs_wr32_sync(uint32_t off, uint32_t val)
++{
++	piano_rsc_wr32(off, val);
++	for (uint32_t i = 0; i < 1000u; i++) {
++		if (piano_rsc_rd32(off) == val) {
++			return;
++		}
++		/* Linux drivers/soc/qcom/rpmh-rsc.c write_tcs_reg_sync */
++		delay(1);
++	}
++}
++
++static void
++piano_rpmh_ensure_init(void)
++{
++	if (os_atomic_load(&piano_rpmh_init_state, acquire) == 2u) {
++		return;
++	}
++	uint32_t expected = 0u;
++	if (!os_atomic_cmpxchg(&piano_rpmh_init_state, expected, 1u, acq_rel)) {
++		/* Peer thread is mapping DRV2 / seeding cmd-db during early boot. */
++		while (os_atomic_load(&piano_rpmh_init_state, acquire) == 1u) {
++			__builtin_arm_yield();
++		}
++		return;
++	}
++	volatile uint8_t *drv2 = (volatile uint8_t *)ml_io_map(PIANO_RPMH_DRV2_PA, PIANO_RPMH_DRV2_SIZE);
++	if (drv2 != NULL) {
++		piano_rsc_drv2 = drv2;
++		uint32_t cfg = piano_rsc_rd32(PIANO_RSC_DRV_PRNT_CHLD_CFG);
++		uint32_t ncpt = (cfg >> PIANO_RSC_NCPT_SHIFT) & PIANO_RSC_NCPT_MASK;
++		if (ncpt >= 1u && ncpt <= PIANO_RPMH_MAX_NCPT) {
++			piano_rpmh_ncpt = ncpt;
++		}
++	}
++	/* Linux drivers/soc/qcom/cmd-db.c: MEMREMAP_WC on aop-cmd-db@81c60000; map RO unmappable once, then release. */
++	const void *cmddb = (const void *)io_map(PIANO_CMD_DB_PA, PIANO_CMD_DB_SIZE, VM_WIMG_WCOMB, VM_PROT_READ, true);
++	if (cmddb != NULL) {
++		(void)piano_rpmh_seed_from_cmddb(&piano_rpmh_cache, cmddb, PIANO_CMD_DB_SIZE);
++		ml_io_unmap((vm_offset_t)(uintptr_t)cmddb, PIANO_CMD_DB_SIZE);
++	}
++	if (piano_rsc_drv2 != NULL) {
++		for (uint32_t t = 0; t < PIANO_RPMH_TOTAL_TCS; t++) {
++			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++			if (en == 0u) {
++				continue;
++			}
++			uint32_t state = PIANO_RPMH_STATE_ACTIVE;
++			if (t >= PIANO_RPMH_SLEEP_TCS_BASE && t < PIANO_RPMH_SLEEP_TCS_BASE + PIANO_RPMH_SLEEP_TCS_CNT) {
++				state = PIANO_RPMH_STATE_SLEEP;
++			} else if (t >= PIANO_RPMH_WAKE_TCS_BASE) {
++				state = PIANO_RPMH_STATE_WAKE;
++			}
++			for (uint32_t c = 0; c < piano_rpmh_ncpt; c++) {
++				if ((en & (1u << c)) == 0u) {
++					continue;
++				}
++				uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR));
++				uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA));
++				piano_rpmh_seed_tcs_slot(&piano_rpmh_cache, state, a, d);
++			}
++		}
++	}
++	os_atomic_store(&piano_rpmh_init_state, 2u, release);
++}
++
++static bool
++piano_rpmh_lock_acquire(boolean_t *istate_out)
++{
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	/* Linux drivers/soc/qcom/rpmh.c / PianoDwc3.cpp 2s DRV-2 busy wait under interrupt lock. */
++	for (uint32_t n = 0; n <= 200000u; n++) {
++		uint32_t expected = 0u;
++		if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, PIANO_RPMH_LOCK_TAG,
++		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			*istate_out = istate;
++			return true;
++		}
++		if (n == 200000u) {
++			break;
++		}
++		/* Linux drivers/soc/qcom/rpmh.c 2s DRV-2 lock busy wait under interrupt lock */
++		delay(10);
++	}
++	ml_set_interrupts_enabled(istate);
++	return false;
++}
++
++static void
++piano_rpmh_lock_release(boolean_t istate)
++{
++	uint32_t expected = PIANO_RPMH_LOCK_TAG;
++	__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, 0u,
++	    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	ml_set_interrupts_enabled(istate);
++}
++
++static kern_return_t
++piano_rpmh_amc_send_chunk_locked(const struct piano_rpmh_cmd *cmds, uint32_t chunk,
++    bool record_first, uint32_t *out_tcs, uint32_t *out_rb_addr, uint32_t *out_rb_data)
++{
++	int chosen = -1;
++	for (uint32_t t = 0; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
++		if (piano_rpmh_tcs_stuck[t]) {
++			continue;
++		}
++		uint32_t st = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_STATUS));
++		uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++		uint32_t ctrl = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL));
++		if ((st & 1u) != 0u && en == 0u && ctrl == 0u) {
++			chosen = (int)t;
++			break;
++		}
++	}
++	if (chosen < 0) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	const uint32_t tcs = (uint32_t)chosen;
++	const uint32_t bit = 1u << tcs;
++	const uint32_t irq_en_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE;
++	const uint32_t irq_st_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS;
++	const uint32_t irq_clr_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_CLEAR;
++	const uint32_t mask = (chunk == 32u) ? 0xFFFFFFFFu : ((1u << chunk) - 1u);
++
++	uint32_t saved_irq_en = piano_rsc_rd32(irq_en_off);
++	if ((piano_rsc_rd32(irq_st_off) & bit) != 0u) {
++		piano_rsc_wr32(irq_clr_off, bit);
++	}
++	/* Linux rpmh-rsc.c __tcs_buffer_write: write MSGID/ADDR/DATA/CMD_ENABLE without CMD_WAIT_FOR_CMPL. */
++	for (uint32_t c = 0; c < chunk; c++) {
++		uint32_t msgid = PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE | PIANO_RSC_CMD_MSGID_RESP;
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_MSGID), msgid);
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_ADDR), cmds[c].addr);
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_DATA), cmds[c].data);
++	}
++	piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), mask);
++	piano_rsc_wr32(irq_en_off, saved_irq_en | bit);
++
++	uint32_t ctrl = piano_rsc_rd32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL));
++	ctrl &= ~PIANO_RSC_TCS_AMC_TRIGGER;
++	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
++	ctrl &= ~PIANO_RSC_TCS_AMC_ENABLE;
++	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
++	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), PIANO_RSC_TCS_AMC_ENABLE);
++	piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), PIANO_RSC_TCS_AMC_ENABLE | PIANO_RSC_TCS_AMC_TRIGGER);
++
++	bool done = false;
++	/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS (100 ms in 10 us steps). */
++	for (uint32_t waited_us = 0; waited_us <= PIANO_RPMH_TIMEOUT_MS * 1000u; waited_us += 10u) {
++		uint32_t all = PIANO_RSC_CMD_STATUS_COMPL;
++		for (uint32_t c = 0; c < chunk; c++) {
++			all &= piano_rsc_rd32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_STATUS));
++		}
++		if ((piano_rsc_rd32(irq_st_off) & bit) != 0u || all == PIANO_RSC_CMD_STATUS_COMPL) {
++			done = true;
++			break;
++		}
++		/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS (100 ms in 10 us steps) */
++		delay(10);
++	}
++	if (record_first) {
++		*out_tcs = tcs;
++		*out_rb_addr = piano_rsc_rd32(piano_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_ADDR));
++		*out_rb_data = piano_rsc_rd32(piano_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_DATA));
++	}
++	if (done) {
++		piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), 0u);
++		piano_rsc_wr32(irq_clr_off, bit);
++		uint32_t cval = piano_rsc_rd32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL)) & ~PIANO_RSC_TCS_AMC_TRIGGER;
++		piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), cval);
++		piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), 0u);
++	} else {
++		piano_rpmh_tcs_stuck[tcs] = true;
++	}
++	piano_rsc_wr32(irq_en_off, saved_irq_en);
++	return done ? KERN_SUCCESS : KERN_OPERATION_TIMED_OUT;
++}
++
++kern_return_t
++piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count)
++{
++	if (cmds == NULL || count == 0u || state > PIANO_RPMH_STATE_SLEEP) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	piano_rpmh_ensure_init();
++	if (piano_rsc_drv2 == NULL) {
++		return KERN_FAILURE;
++	}
++
++	boolean_t istate = FALSE;
++	if (!piano_rpmh_lock_acquire(&istate)) {
++		return KERN_OPERATION_TIMED_OUT;
++	}
++
++	kern_return_t kr = KERN_SUCCESS;
++	bool log_first = false;
++	uint32_t first_tcs = 0u, first_rb_a = 0u, first_rb_d = 0u;
++	uint32_t first_a = cmds[0].addr, first_d = cmds[0].data;
++
++	if (state == PIANO_RPMH_STATE_ACTIVE) {
++		uint32_t off = 0u;
++		while (off < count) {
++			uint32_t chunk = count - off;
++			if (chunk > piano_rpmh_ncpt) {
++				chunk = piano_rpmh_ncpt;
++			}
++			bool rec = (off == 0u && !piano_rpmh_first_logged);
++			kr = piano_rpmh_amc_send_chunk_locked(&cmds[off], chunk, rec,
++			    &first_tcs, &first_rb_a, &first_rb_d);
++			if (kr != KERN_SUCCESS) {
++				break;
++			}
++			for (uint32_t c = 0; c < chunk; c++) {
++				(void)piano_rpmh_cache_update(&piano_rpmh_cache, PIANO_RPMH_STATE_ACTIVE,
++				    cmds[off + c].addr, cmds[off + c].data);
++			}
++			piano_rpmh_tx_count += chunk;
++			if (rec) {
++				piano_rpmh_first_logged = true;
++				piano_rpmh_first_tcs = first_tcs;
++				piano_rpmh_first_addr = first_a;
++				piano_rpmh_first_data = first_d;
++				piano_rpmh_first_rb_addr = first_rb_a;
++				piano_rpmh_first_rb_data = first_rb_d;
++				piano_rpmh_first_ok = (first_rb_a == first_a && first_rb_d == first_d);
++				log_first = true;
++			}
++			off += chunk;
++		}
++	} else {
++		for (uint32_t c = 0; c < count; c++) {
++			(void)piano_rpmh_cache_update(&piano_rpmh_cache, state, cmds[c].addr, cmds[c].data);
++		}
++	}
++
++	piano_rpmh_lock_release(istate);
++	if (log_first) {
++		printf("piano-rpmh: first write tcs%u addr %#x data %#x readback %#x/%#x (%s)\n",
++		    first_tcs, first_a, first_d, first_rb_a, first_rb_d,
++		    piano_rpmh_first_ok ? "ok" : "mismatch");
++	}
++	return kr;
++}
++
++kern_return_t
++piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data)
++{
++	const struct piano_rpmh_cmd cmd = {
++		.addr = addr,
++		.data = data,
++		/* Linux include/soc/qcom/tcs.h struct tcs_cmd */
++		.wait = 1u,
++	};
++	return piano_rpmh_write_batch(state, &cmd, 1u);
++}
++
++void
++piano_rpmh_adsp_handover(void)
++{
++	piano_rpmh_ensure_init();
++	boolean_t istate = FALSE;
++	if (!piano_rpmh_lock_acquire(&istate)) {
++		return;
++	}
++	piano_rpmh_mark_adsp_handover(&piano_rpmh_cache);
++	piano_rpmh_lock_release(istate);
++}
++
++static void
++piano_rpmh_write_ctrl_tcs(uint32_t tcs_id, const struct piano_rpmh_tcs_batch *b)
++{
++	if (b->count == 0u) {
++		return;
++	}
++	for (uint32_t c = 0; c < b->count; c++) {
++		uint32_t msgid = PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE |
++		    (b->resp_req[c] ? PIANO_RSC_CMD_MSGID_RESP : 0u);
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs_id, c, PIANO_RSC_TCS_CMD_MSGID), msgid);
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs_id, c, PIANO_RSC_TCS_CMD_ADDR), b->cmds[c].addr);
++		piano_rsc_wr32(piano_tcs_cmd_off(tcs_id, c, PIANO_RSC_TCS_CMD_DATA), b->cmds[c].data);
++	}
++	uint32_t mask = (b->count == 32u) ? 0xFFFFFFFFu : ((1u << b->count) - 1u);
++	piano_rsc_wr32(piano_tcs_off(tcs_id, PIANO_RSC_TCS_CMD_ENABLE), mask);
++}
++
++/* Flush cached sleep/wake TCSes on the last CPU with IRQs masked (Linux rpmh_flush). */
++static void
++piano_rpmh_flush_irqs_off(void)
++{
++	if (piano_rsc_drv2 == NULL || !piano_rpmh_cache.dirty) {
++		return;
++	}
++	if (__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
++		piano_rpmh_flush_busy++;
++		return;
++	}
++	for (uint32_t t = 0; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
++		if ((piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_STATUS)) & 1u) == 0u ||
++		    piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE)) != 0u) {
++			piano_rpmh_flush_busy++;
++			return;
++		}
++	}
++	struct piano_rpmh_flush_plan plan;
++	if (piano_rpmh_plan_flush(&piano_rpmh_cache, piano_rpmh_ncpt, &plan) != KERN_SUCCESS) {
++		piano_rpmh_flush_err++;
++		return;
++	}
++	/* Linux rpmh-rsc.c rpmh_rsc_invalidate: clear CMD_ENABLE on SLEEP (3..4) and WAKE (5..6) TCSes. */
++	for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
++		piano_tcs_wr32_sync(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE), 0u);
++		piano_rsc_wr32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL), 0u);
++	}
++	for (uint32_t b = 0; b < PIANO_RPMH_SLEEP_TCS_CNT; b++) {
++		piano_rpmh_write_ctrl_tcs(PIANO_RPMH_SLEEP_TCS_BASE + b, &plan.sleep[b]);
++	}
++	for (uint32_t b = 0; b < PIANO_RPMH_WAKE_TCS_CNT; b++) {
++		piano_rpmh_write_ctrl_tcs(PIANO_RPMH_WAKE_TCS_BASE + b, &plan.wake[b]);
++	}
++	piano_rpmh_cache.dirty = false;
++	piano_rpmh_flush_count++;
++	piano_rpmh_last_sleep_cmds = plan.total_sleep_cmds;
++	piano_rpmh_last_wake_cmds = plan.total_wake_cmds;
++}
++
+ static inline void
+ piano_append_fmt(size_t *pos, size_t len, int rc)
+ {
+@@ -520,7 +895,8 @@ piano_pm_probe(void)
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 2) ? "extended" : "original",
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 1) ? ", OS-initiated mode supported" : "",
+ 	    piano_psci_system_suspend, piano_psci_set_mode, piano_psci_cpu_off, piano_psci_stat);
+-	volatile uint32_t *rsc = (volatile uint32_t *)ml_io_map(PIANO_APPS_RSC_DRV2, 0x1000);
++	piano_rpmh_ensure_init();
++	const volatile uint32_t *rsc = (const volatile uint32_t *)(const volatile void *)piano_rsc_drv2;
+ 	piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
+ 	piano_smem = (const volatile uint32_t *)ml_io_map_with_prot(PIANO_SMEM_PA, PIANO_SMEM_SIZE, VM_PROT_READ);
+ 	char line[160], smem_line[384];
+@@ -1758,6 +2134,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	if (quiesce != NULL) {
+ 		quiesce();
+ 	}
++	piano_rpmh_flush_irqs_off();
+ 	cpu_data_t *cdp = getCpuDatap();
+ 	struct piano_idle_cpu *pc = &piano_idle[boot];
+ 	if (!pc->ready) {
+@@ -1934,6 +2311,15 @@ piano_sleep_format(char *buf, size_t len)
+ 			n = len - 1;
+ 		}
+ 	}
++	if (n < len) {
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; rpmh-tx %u (first tcs%u %#x=%#x rb %#x=%#x %s), flush %u (s:%u w:%u busy:%u err:%u), adsp %d",
++		    piano_rpmh_tx_count, piano_rpmh_first_tcs, piano_rpmh_first_addr, piano_rpmh_first_data,
++		    piano_rpmh_first_rb_addr, piano_rpmh_first_rb_data,
++		    !piano_rpmh_first_logged ? "none" : piano_rpmh_first_ok ? "ok" : "mismatch",
++		    piano_rpmh_flush_count, piano_rpmh_last_sleep_cmds, piano_rpmh_last_wake_cmds,
++		    piano_rpmh_flush_busy, piano_rpmh_flush_err, piano_rpmh_cache.adsp_handover_done ? 1 : 0));
++	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+ 	}
+@@ -1943,6 +2329,7 @@ piano_sleep_format(char *buf, size_t len)
+ static void
+ piano_sleep_init(void)
+ {
++	piano_rpmh_ensure_init();
+ 	uint32_t on = 0;
+ 	if (!PE_parse_boot_argn("piano-sleep", &on, sizeof(on)) || on != 1) {
+ 		return;
+@@ -2094,4 +2481,24 @@ piano_s2idle_cancel_test_due(void)
+ 	return false;
+ }
+ 
++uint32_t sm8750_rpmh_drv2_owner = 0;
++
++kern_return_t
++piano_rpmh_write_batch(uint32_t state __unused, const struct piano_rpmh_cmd *cmds __unused,
++    uint32_t count __unused)
++{
++	return KERN_FAILURE;
++}
++
++kern_return_t
++piano_rpmh_write(uint32_t state __unused, uint32_t addr __unused, uint32_t data __unused)
++{
++	return KERN_FAILURE;
++}
++
++void
++piano_rpmh_adsp_handover(void)
++{
++}
++
+ #endif /* defined(XNU_VM_GUEST) */
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+new file mode 100644
+index 0000000..7a3e388
+--- /dev/null
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -0,0 +1,640 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * Copyright (c) 2026 yzddmr6.
++ *
++ * Unified SM8750 RPMh DRV2 transport, cmd-db reader, software sleep/wake cache,
++ * SM8750 SLV_ARC / keepalive BCM table, and VCD-grouped TCS flush planner.
++ * Hardware layout and protocol match Linux drivers/soc/qcom/rpmh-rsc.c (v3.0),
++ * drivers/soc/qcom/rpmh.c, drivers/soc/qcom/cmd-db.c, drivers/interconnect/qcom/sm8750.c,
++ * drivers/interconnect/qcom/bcm-voter.c, drivers/pmdomain/qcom/rpmhpd.c, and
++ * drivers/clk/qcom/clk-rpmh.c (arch/arm64/boot/dts/qcom/sm8750.dtsi).
++ */
++
++#ifndef _ARM64_PIANO_RPMH_H_
++#define _ARM64_PIANO_RPMH_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef KERNEL
++#include <mach/kern_return.h>
++#else
++#ifndef KERN_SUCCESS
++typedef int kern_return_t;
++#define KERN_SUCCESS           0
++#define KERN_INVALID_ARGUMENT  4
++#define KERN_FAILURE           5
++#define KERN_RESOURCE_SHORTAGE 6
++#define KERN_OPERATION_TIMED_OUT 49
++#endif
++#endif
++
++#define PIANO_RPMH_STATE_ACTIVE 0u /* Linux include/soc/qcom/tcs.h: RPMH_ACTIVE_ONLY_STATE */
++#define PIANO_RPMH_STATE_WAKE   1u /* RPMH_WAKE_ONLY_STATE */
++#define PIANO_RPMH_STATE_SLEEP  2u /* RPMH_SLEEP_STATE */
++
++struct piano_rpmh_cmd {
++	uint32_t addr;
++	uint32_t data;
++	uint32_t wait;
++};
++
++#ifdef KERNEL
++extern uint32_t sm8750_rpmh_drv2_owner;
++kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
++kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
++void piano_rpmh_adsp_handover(void);
++#endif
++
++/* sm8750.dtsi apps_rsc@16500000 reg "drv-2", aop_cmd_db_mem@81c60000 */
++#define PIANO_RPMH_DRV2_PA          0x16520000ULL
++#define PIANO_RPMH_DRV2_SIZE        0x10000u
++#define PIANO_RPMH_TCS_OFFSET       0xD00u /* sm8750.dtsi: qcom,tcs-offset = <0xd00> */
++#define PIANO_CMD_DB_PA             0x81C60000ULL
++#define PIANO_CMD_DB_SIZE           0x20000u
++
++/* sm8750.dtsi: qcom,tcs-config = <ACTIVE_TCS 3>, <SLEEP_TCS 2>, <WAKE_TCS 2>, <CONTROL_TCS 0> */
++#define PIANO_RPMH_ACTIVE_TCS_BASE  0u
++#define PIANO_RPMH_ACTIVE_TCS_CNT   3u
++#define PIANO_RPMH_SLEEP_TCS_BASE   3u
++/* sm8750.dtsi: qcom,tcs-config SLEEP_TCS count = 2 */
++#define PIANO_RPMH_SLEEP_TCS_CNT    2u
++#define PIANO_RPMH_WAKE_TCS_BASE    5u
++#define PIANO_RPMH_WAKE_TCS_CNT     2u
++#define PIANO_RPMH_TOTAL_TCS        7u
++#define PIANO_RPMH_MAX_NCPT         16u
++#define PIANO_RPMH_SLEEP_SLOTS_MAX  (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
++
++/* Linux drivers/soc/qcom/rpmh-rsc.c rpmh_rsc_reg_offset_ver_3_0 */
++#define PIANO_RSC_DRV_PRNT_CHLD_CFG 0x0Cu /* relative to drv2 base */
++#define PIANO_RSC_TCS_STRIDE        672u  /* RSC_DRV_TCS_OFFSET */
++#define PIANO_RSC_CMD_STRIDE        24u   /* RSC_DRV_CMD_OFFSET */
++#define PIANO_RSC_IRQ_ENABLE        0x00u /* relative to drv2 + tcs_offset */
++#define PIANO_RSC_IRQ_STATUS        0x04u
++#define PIANO_RSC_IRQ_CLEAR         0x08u
++#define PIANO_RSC_TCS_CONTROL       0x24u
++#define PIANO_RSC_TCS_STATUS        0x28u
++#define PIANO_RSC_TCS_CMD_ENABLE    0x2Cu
++#define PIANO_RSC_TCS_CMD_MSGID     0x34u
++#define PIANO_RSC_TCS_CMD_ADDR      0x38u
++#define PIANO_RSC_TCS_CMD_DATA      0x3Cu
++#define PIANO_RSC_TCS_CMD_STATUS    0x40u
++
++#define PIANO_RSC_TCS_AMC_ENABLE    (1u << 16)
++#define PIANO_RSC_TCS_AMC_TRIGGER   (1u << 24)
++#define PIANO_RSC_CMD_MSGID_LEN     8u
++#define PIANO_RSC_CMD_MSGID_RESP    (1u << 8)
++#define PIANO_RSC_CMD_MSGID_WRITE   (1u << 16)
++#define PIANO_RSC_CMD_STATUS_COMPL  (1u << 16)
++#define PIANO_RSC_NCPT_MASK         0x1Fu
++#define PIANO_RSC_NCPT_SHIFT        27u /* Linux drivers/soc/qcom/rpmh-rsc.c: DRV_NCPT_SHIFT */
++
++/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS */
++#define PIANO_RPMH_TIMEOUT_MS       100u
++
++/* Linux include/soc/qcom/tcs.h BCM_TCS_CMD */
++#define PIANO_BCM_TCS_CMD(commit, valid, vx, vy) \
++	((((uint32_t)(!!(commit))) << 30) |      \
++	 (((uint32_t)(!!(valid)))  << 29) |      \
++	 (((uint32_t)(vx) & 0x3FFFu) << 14) |    \
++	 ((uint32_t)(vy) & 0x3FFFu))
++#define PIANO_BCM_COMMIT_BIT        (1u << 30)
++
++/* Linux drivers/soc/qcom/cmd-db.c */
++#define PIANO_CMD_DB_MAX_SLV        8u
++#define PIANO_CMD_DB_SLV_ARC        3u
++#define PIANO_CMD_DB_SLV_VRM        4u
++#define PIANO_CMD_DB_SLV_BCM        5u
++
++struct piano_cmddb_entry {
++	uint8_t  id[8];
++	uint32_t priority[2];
++	uint32_t addr;
++	uint16_t len;
++	uint16_t offset;
++};
++
++struct piano_cmddb_rsc_hdr {
++	uint16_t slv_id;
++	uint16_t header_offset;
++	uint16_t data_offset;
++	uint16_t cnt;
++	uint16_t version;
++	uint16_t reserved[3];
++};
++
++struct piano_cmddb_header {
++	uint32_t version;
++	uint8_t  magic[4];
++	struct piano_cmddb_rsc_hdr header[PIANO_CMD_DB_MAX_SLV];
++	uint32_t checksum;
++	uint32_t reserved;
++};
++
++#define PIANO_RPMH_MAX_CACHE        128u
++#define PIANO_RPMH_MAX_BCMS         96u
++
++struct piano_rpmh_bcm_meta {
++	uint32_t addr;
++	uint8_t  vcd;
++	bool     keepalive;
++};
++
++struct piano_rpmh_cache_entry {
++	uint32_t addr;
++	uint32_t wake_val;
++	uint32_t sleep_val;
++	uint8_t  slv_id;
++	uint8_t  vcd;
++	bool     keepalive;
++	bool     is_adsp_proxy;
++	bool     arc_withdraw; /* true for SM8750 SLV_ARC entries */
++};
++
++struct piano_rpmh_cache {
++	struct piano_rpmh_bcm_meta    bcms[PIANO_RPMH_MAX_BCMS];
++	uint32_t                      bcm_count;
++	struct piano_rpmh_cache_entry entries[PIANO_RPMH_MAX_CACHE];
++	uint32_t                      count;
++	bool                          dirty;
++	bool                          adsp_handover_done;
++};
++
++struct piano_rpmh_tcs_batch {
++	struct piano_rpmh_cmd cmds[PIANO_RPMH_MAX_NCPT];
++	bool                  resp_req[PIANO_RPMH_MAX_NCPT];
++	uint32_t              count;
++};
++
++struct piano_rpmh_flush_plan {
++	struct piano_rpmh_tcs_batch sleep[PIANO_RPMH_SLEEP_TCS_CNT];
++	struct piano_rpmh_tcs_batch wake[PIANO_RPMH_WAKE_TCS_CNT];
++	uint32_t                    total_sleep_cmds;
++	uint32_t                    total_wake_cmds;
++};
++
++static inline bool
++piano_rpmh_name_eq8(const uint8_t a[8], const char *s)
++{
++	for (uint32_t i = 0; i < 8u; i++) {
++		char c = s[i];
++		if ((char)a[i] != c) {
++			return false;
++		}
++		if (c == '\0') {
++			for (uint32_t j = i + 1u; j < 8u; j++) {
++				if (a[j] != 0u) {
++					return false;
++				}
++			}
++			return true;
++		}
++	}
++	return s[8] == '\0';
++}
++
++static inline bool
++piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
++{
++	/* Linux drivers/interconnect/qcom/sm8750.c (.keepalive = true, SN2 excluded). */
++	static const char *const keepalives[] = {
++		"CN0", "MC0", "QUP0", "QUP1", "QUP2", "SH0", "SN0",
++	};
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(keepalives) / sizeof(keepalives[0])); i++) {
++		if (piano_rpmh_name_eq8(id, keepalives[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline bool
++piano_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
++{
++	/*
++	 * Linux drivers/pmdomain/qcom/rpmhpd.c (sm8750_rpmhpds) +
++	 * drivers/clk/qcom/clk-rpmh.c (bi_tcxo xo.lvl). mxa.lvl is absent on SM8750.
++	 * lcx.lvl / lmx.lvl carry ADSP proxy votes withdrawn only after SMP2P kHandover.
++	 */
++	static const char *const arcs[] = {
++		"cx.lvl", "ebi.lvl", "gfx.lvl", "gmxc.lvl", "lcx.lvl",
++		"lmx.lvl", "mx.lvl", "mmcx.lvl", "mss.lvl", "mxc.lvl",
++		"nsp.lvl", "nsp2.lvl", "xo.lvl",
++	};
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(arcs) / sizeof(arcs[0])); i++) {
++		if (piano_rpmh_name_eq8(id, arcs[i])) {
++			if (is_adsp_proxy != NULL) {
++				*is_adsp_proxy = piano_rpmh_name_eq8(id, "lcx.lvl") ||
++				    piano_rpmh_name_eq8(id, "lmx.lvl");
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline const struct piano_rpmh_bcm_meta *
++piano_rpmh_find_bcm_meta(const struct piano_rpmh_cache *c, uint32_t addr)
++{
++	for (uint32_t i = 0; i < c->bcm_count; i++) {
++		if (c->bcms[i].addr == addr) {
++			return &c->bcms[i];
++		}
++	}
++	return NULL;
++}
++
++static inline struct piano_rpmh_cache_entry *
++piano_rpmh_cache_get_or_add(struct piano_rpmh_cache *c, uint32_t addr, uint8_t slv_id)
++{
++	for (uint32_t i = 0; i < c->count; i++) {
++		if (c->entries[i].addr == addr) {
++			return &c->entries[i];
++		}
++	}
++	if (c->count >= PIANO_RPMH_MAX_CACHE) {
++		return NULL;
++	}
++	struct piano_rpmh_cache_entry *e = &c->entries[c->count++];
++	e->addr = addr;
++	e->wake_val = UINT32_MAX;
++	e->sleep_val = UINT32_MAX;
++	const struct piano_rpmh_bcm_meta *meta = piano_rpmh_find_bcm_meta(c, addr);
++	if (meta != NULL) {
++		e->slv_id = PIANO_CMD_DB_SLV_BCM;
++		e->vcd = meta->vcd;
++		e->keepalive = meta->keepalive;
++	} else {
++		e->slv_id = slv_id != 0u ? slv_id : (uint8_t)((addr >> 16) & 0x7u);
++		e->vcd = 0u;
++		e->keepalive = false;
++	}
++	e->is_adsp_proxy = false;
++	e->arc_withdraw = false;
++	return e;
++}
++
++static inline bool
++piano_cmddb_word_in_bounds(size_t off, size_t blob_bytes)
++{
++	const size_t aligned = off & ~(size_t)3u;
++	return aligned <= blob_bytes && blob_bytes - aligned >= 4u;
++}
++
++static inline uint8_t
++piano_cmddb_rd8(const void *blob, size_t off)
++{
++	const volatile uint32_t *w =
++	    (const volatile uint32_t *)((const uint8_t *)blob + (off & ~(size_t)3u));
++	return (uint8_t)((*w >> ((off & 3u) * 8u)) & 0xFFu);
++}
++
++static inline uint16_t
++piano_cmddb_rd16(const void *blob, size_t off)
++{
++	return (uint16_t)piano_cmddb_rd8(blob, off) |
++	       (uint16_t)((uint16_t)piano_cmddb_rd8(blob, off + 1u) << 8);
++}
++
++static inline uint32_t
++piano_cmddb_rd32(const void *blob, size_t off)
++{
++	if ((off & 3u) == 0u) {
++		return *(const volatile uint32_t *)((const uint8_t *)blob + off);
++	}
++	return (uint32_t)piano_cmddb_rd16(blob, off) |
++	       ((uint32_t)piano_cmddb_rd16(blob, off + 2u) << 16);
++}
++
++/*
++ * Parse cmd-db once at boot (Linux drivers/soc/qcom/cmd-db.c + drivers/interconnect/qcom/icc-rpmh.h):
++ * register all SLV_BCM VCDs/keepalive flags, seed keepalive BCMs (WAKE=1, SLEEP=0), and register
++ * SM8750 SLV_ARC entries for sleep withdrawal (SLEEP=0, ADSP proxy gated on kHandover).
++ * Read only via 32-bit aligned volatile loads so Device/WC MMIO never sees unaligned or 16-byte accesses.
++ */
++static inline bool
++piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t blob_bytes)
++{
++	if (blob == NULL || (((uintptr_t)blob) & 3u) != 0u ||
++	    blob_bytes < sizeof(struct piano_cmddb_header)) {
++		return false;
++	}
++	static const uint8_t magic[4] = { 0xdbu, 0x30u, 0x03u, 0x0cu };
++	for (uint32_t i = 0; i < 4u; i++) {
++		if (piano_cmddb_rd8(blob, 4u + i) != magic[i]) {
++			return false;
++		}
++	}
++	const size_t base_off = sizeof(struct piano_cmddb_header);
++	const size_t avail = blob_bytes - base_off;
++
++	for (uint32_t s = 0; s < PIANO_CMD_DB_MAX_SLV; s++) {
++		const size_t r_off = 8u + (size_t)s * sizeof(struct piano_cmddb_rsc_hdr);
++		const uint16_t slv_id = piano_cmddb_rd16(blob, r_off + 0u);
++		const uint16_t hdr_off = piano_cmddb_rd16(blob, r_off + 2u);
++		const uint16_t data_off = piano_cmddb_rd16(blob, r_off + 4u);
++		const uint16_t cnt = piano_cmddb_rd16(blob, r_off + 6u);
++		if (cnt == 0u) {
++			continue;
++		}
++		if ((size_t)hdr_off > avail ||
++		    (size_t)cnt * sizeof(struct piano_cmddb_entry) > avail - (size_t)hdr_off) {
++			continue;
++		}
++		const size_t ents_off = base_off + (size_t)hdr_off;
++		for (uint16_t k = 0; k < cnt; k++) {
++			const size_t e_off = ents_off + (size_t)k * sizeof(struct piano_cmddb_entry);
++			if (!piano_cmddb_word_in_bounds(e_off + sizeof(struct piano_cmddb_entry) - 1u, blob_bytes)) {
++				break;
++			}
++			const uint32_t ent_addr = piano_cmddb_rd32(blob, e_off + 16u);
++			if (ent_addr == 0u) {
++				continue;
++			}
++			uint8_t ent_id[8];
++			for (uint32_t i = 0; i < 8u; i++) {
++				ent_id[i] = piano_cmddb_rd8(blob, e_off + i);
++			}
++			const uint16_t ent_len = piano_cmddb_rd16(blob, e_off + 20u);
++			const uint16_t ent_offset = piano_cmddb_rd16(blob, e_off + 22u);
++			if (slv_id == PIANO_CMD_DB_SLV_BCM) {
++				uint8_t vcd = 0u;
++				/* struct bcm_db { __le32 unit; __le16 width; u8 vcd; u8 reserved; } */
++				if (ent_len >= 7u && (size_t)data_off <= avail &&
++				    (size_t)ent_offset + 7u <= avail - (size_t)data_off) {
++					const size_t vcd_off = base_off + (size_t)data_off + (size_t)ent_offset + 6u;
++					if (piano_cmddb_word_in_bounds(vcd_off, blob_bytes)) {
++						vcd = piano_cmddb_rd8(blob, vcd_off);
++					}
++				}
++				const bool keep = piano_rpmh_is_keepalive_bcm_name(ent_id);
++				if (c->bcm_count < PIANO_RPMH_MAX_BCMS && piano_rpmh_find_bcm_meta(c, ent_addr) == NULL) {
++					struct piano_rpmh_bcm_meta *m = &c->bcms[c->bcm_count++];
++					m->addr = ent_addr;
++					m->vcd = vcd;
++					m->keepalive = keep;
++				}
++				if (keep) {
++					struct piano_rpmh_cache_entry *e =
++					    piano_rpmh_cache_get_or_add(c, ent_addr, PIANO_CMD_DB_SLV_BCM);
++					if (e != NULL) {
++						e->wake_val = PIANO_BCM_TCS_CMD(0u, 1u, 1u, 1u);
++						e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++						c->dirty = true;
++					}
++				}
++			} else if (slv_id == PIANO_CMD_DB_SLV_ARC) {
++				bool adsp_proxy = false;
++				if (piano_rpmh_is_sm8750_arc_name(ent_id, &adsp_proxy)) {
++					struct piano_rpmh_cache_entry *e =
++					    piano_rpmh_cache_get_or_add(c, ent_addr, PIANO_CMD_DB_SLV_ARC);
++					if (e != NULL) {
++						e->is_adsp_proxy = adsp_proxy;
++						e->arc_withdraw = true;
++						e->sleep_val = 0u;
++						c->dirty = true;
++					}
++				}
++			}
++		}
++	}
++	return true;
++}
++
++/* Record an existing TCS slot vote discovered at UEFI boot handoff. */
++static inline void
++piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
++{
++	if (addr == 0u) {
++		return;
++	}
++	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, addr, 0u);
++	if (e == NULL) {
++		return;
++	}
++	if (e->keepalive) {
++		return; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
++	}
++	if (e->slv_id == PIANO_CMD_DB_SLV_BCM && !e->keepalive && state != PIANO_RPMH_STATE_SLEEP) {
++		e->wake_val = data & ~PIANO_BCM_COMMIT_BIT;
++		if (e->sleep_val == UINT32_MAX) {
++			e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++		}
++		c->dirty = true;
++		return;
++	}
++	if (state == PIANO_RPMH_STATE_SLEEP) {
++		e->sleep_val = data;
++	} else {
++		e->wake_val = data;
++	}
++	c->dirty = true;
++}
++
++/* Linux drivers/soc/qcom/rpmh.c cache_rpm_request */
++static inline bool
++piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
++{
++	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, addr, 0u);
++	if (e == NULL) {
++		return false;
++	}
++	const uint32_t old_s = e->sleep_val;
++	const uint32_t old_w = e->wake_val;
++	uint32_t stored = data;
++	if (e->slv_id == PIANO_CMD_DB_SLV_BCM) {
++		stored &= ~PIANO_BCM_COMMIT_BIT; /* COMMIT bit recalculated per VCD on flush */
++	}
++	if (state == PIANO_RPMH_STATE_SLEEP) {
++		e->sleep_val = stored;
++	} else {
++		e->wake_val = stored;
++	}
++	if (e->sleep_val != old_s || e->wake_val != old_w) {
++		if (e->sleep_val != UINT32_MAX && (e->wake_val != UINT32_MAX || e->arc_withdraw)) {
++			c->dirty = true;
++		}
++	}
++	return true;
++}
++
++static inline void
++piano_rpmh_mark_adsp_handover(struct piano_rpmh_cache *c)
++{
++	if (!c->adsp_handover_done) {
++		c->adsp_handover_done = true;
++		c->dirty = true;
++	}
++}
++
++static inline bool
++piano_rpmh_entry_emit_sleep(const struct piano_rpmh_cache *c, const struct piano_rpmh_cache_entry *e,
++    bool *emit_wake)
++{
++	if (e->is_adsp_proxy && !c->adsp_handover_done) {
++		return false;
++	}
++	if (e->sleep_val == UINT32_MAX) {
++		return false;
++	}
++	if (e->wake_val != UINT32_MAX) {
++		if (e->sleep_val == e->wake_val) {
++			return false;
++		}
++		*emit_wake = true;
++		return true;
++	}
++	if (e->arc_withdraw) {
++		*emit_wake = false;
++		return true;
++	}
++	return false;
++}
++
++static inline kern_return_t
++piano_rpmh_append_non_bcm(struct piano_rpmh_tcs_batch batches[2], uint32_t ncpt,
++    uint32_t addr, uint32_t data, bool resp_req, uint32_t *total)
++{
++	for (uint32_t b = 0; b < 2u; b++) {
++		if (batches[b].count < ncpt) {
++			uint32_t idx = batches[b].count++;
++			batches[b].cmds[idx].addr = addr;
++			batches[b].cmds[idx].data = data;
++			batches[b].cmds[idx].wait = resp_req ? 1u : 0u;
++			batches[b].resp_req[idx] = resp_req;
++			(*total)++;
++			return KERN_SUCCESS;
++		}
++	}
++	return KERN_RESOURCE_SHORTAGE;
++}
++
++/*
++ * Pack BCM commands sorted by VCD ascending without splitting any VCD across TCS boundaries
++ * (Linux drivers/interconnect/qcom/bcm-voter.c cmp_vcd + tcs_list_gen).
++ */
++static inline kern_return_t
++piano_rpmh_pack_bcms(const struct piano_rpmh_cache *c, bool is_wake, uint32_t ncpt,
++    struct piano_rpmh_tcs_batch batches[2], uint32_t *total)
++{
++	uint32_t idxs[PIANO_RPMH_MAX_CACHE];
++	uint32_t n_bcm = 0u;
++
++	for (uint32_t i = 0; i < c->count; i++) {
++		const struct piano_rpmh_cache_entry *e = &c->entries[i];
++		bool emit_wake = false;
++		if (e->slv_id != PIANO_CMD_DB_SLV_BCM) {
++			continue;
++		}
++		if (!piano_rpmh_entry_emit_sleep(c, e, &emit_wake)) {
++			continue;
++		}
++		if (is_wake && !emit_wake) {
++			continue;
++		}
++		idxs[n_bcm++] = i;
++	}
++	if (n_bcm == 0u) {
++		return KERN_SUCCESS;
++	}
++	/* Insertion sort by (vcd, addr) ascending. */
++	for (uint32_t i = 1u; i < n_bcm; i++) {
++		uint32_t key = idxs[i];
++		uint32_t j = i;
++		while (j > 0u) {
++			const struct piano_rpmh_cache_entry *prev = &c->entries[idxs[j - 1u]];
++			const struct piano_rpmh_cache_entry *cur = &c->entries[key];
++			if (prev->vcd < cur->vcd || (prev->vcd == cur->vcd && prev->addr <= cur->addr)) {
++				break;
++			}
++			idxs[j] = idxs[j - 1u];
++			j--;
++		}
++		idxs[j] = key;
++	}
++
++	uint32_t b = 0u;
++	uint32_t cur_vcd_start = 0u;
++	for (uint32_t i = 0; i < n_bcm; i++) {
++		const struct piano_rpmh_cache_entry *e = &c->entries[idxs[i]];
++		const bool is_last_of_vcd = (i + 1u == n_bcm) ||
++		    (c->entries[idxs[i + 1u]].vcd != e->vcd);
++		const uint32_t raw = is_wake ? e->wake_val : e->sleep_val;
++		const uint32_t val = is_last_of_vcd ? (raw | PIANO_BCM_COMMIT_BIT) : (raw & ~PIANO_BCM_COMMIT_BIT);
++
++		if (batches[b].count >= ncpt) {
++			/* Move the partial VCD out of batch b so no VCD spans two TCSes. */
++			const uint32_t move = batches[b].count - cur_vcd_start;
++			if (b + 1u >= 2u || move >= ncpt) {
++				return KERN_RESOURCE_SHORTAGE;
++			}
++			for (uint32_t k = 0; k < move; k++) {
++				batches[b + 1u].cmds[k] = batches[b].cmds[cur_vcd_start + k];
++				batches[b + 1u].resp_req[k] = batches[b].resp_req[cur_vcd_start + k];
++			}
++			batches[b].count = cur_vcd_start;
++			batches[b + 1u].count = move;
++			b++;
++			cur_vcd_start = 0u;
++		}
++		const uint32_t slot = batches[b].count++;
++		batches[b].cmds[slot].addr = e->addr;
++		batches[b].cmds[slot].data = val;
++		/* Linux rpmh.c send_single: WAKE sets RESP_REQ, SLEEP omits RESP_REQ. */
++		batches[b].cmds[slot].wait = is_wake ? 1u : 0u;
++		batches[b].resp_req[slot] = is_wake;
++		(*total)++;
++		if (is_last_of_vcd) {
++			cur_vcd_start = batches[b].count;
++		}
++	}
++	return KERN_SUCCESS;
++}
++
++static inline kern_return_t
++piano_rpmh_plan_flush(const struct piano_rpmh_cache *c, uint32_t ncpt, struct piano_rpmh_flush_plan *plan)
++{
++	if (ncpt == 0u || ncpt > PIANO_RPMH_MAX_NCPT) {
++		ncpt = PIANO_RPMH_MAX_NCPT;
++	}
++	for (uint32_t b = 0; b < 2u; b++) {
++		plan->sleep[b].count = 0u;
++		plan->wake[b].count = 0u;
++	}
++	plan->total_sleep_cmds = 0u;
++	plan->total_wake_cmds = 0u;
++
++	kern_return_t kr = piano_rpmh_pack_bcms(c, false, ncpt, plan->sleep, &plan->total_sleep_cmds);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++	kr = piano_rpmh_pack_bcms(c, true, ncpt, plan->wake, &plan->total_wake_cmds);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++
++	for (uint32_t i = 0; i < c->count; i++) {
++		const struct piano_rpmh_cache_entry *e = &c->entries[i];
++		bool emit_wake = false;
++		if (e->slv_id == PIANO_CMD_DB_SLV_BCM) {
++			continue;
++		}
++		if (!piano_rpmh_entry_emit_sleep(c, e, &emit_wake)) {
++			continue;
++		}
++		kr = piano_rpmh_append_non_bcm(plan->sleep, ncpt, e->addr, e->sleep_val, false, &plan->total_sleep_cmds);
++		if (kr != KERN_SUCCESS) {
++			return kr;
++		}
++		if (emit_wake) {
++			kr = piano_rpmh_append_non_bcm(plan->wake, ncpt, e->addr, e->wake_val, true, &plan->total_wake_cmds);
++			if (kr != KERN_SUCCESS) {
++				return kr;
++			}
++		}
++	}
++	return KERN_SUCCESS;
++}
++
++#endif /* _ARM64_PIANO_RPMH_H_ */

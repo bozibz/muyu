@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:37:21 +0800
+Subject: [PATCH 32/38] fix(xnu): bounded kIOReturnBusy submit retry and
+ stepwise BO release (s8e + 58815d3e02)
+
+Port bounded K_IORETURN_BUSY retry loops and stepwise BO release:
+- Retry transient K_IORETURN_BUSY (-536870187) on submit_ibs_internal up
+  to 2000 ms (waiting on oldest_in_flight_fence_value(), aborting
+  immediately on fault/NotResponding/Aborted) and in unlocked Tunnel
+  call_tunnel_raw (50 us..2 ms backoff bounded by total elapsed time
+  including IOKit call duration, covering SUBMIT/SUBMIT_MANIFEST/FLEX).
+- Commit cpu_ptr and cpu_token stepwise in free_bo and execute_bo_release
+  so partial release retries never double-unmap or drop leases.
+---
+ rust/backend-xnu-adreno/src/lib.rs       | 545 +++++++++++++++--------
+ rust/backend-xnu-adreno/src/transport.rs | 115 ++++-
+ 2 files changed, 470 insertions(+), 190 deletions(-)
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 64eda6c..ca2ca29 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -78,6 +78,17 @@ pub struct IbSubmitSegment<'a> {
+ pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
+ /// Exact A7XX PM4 Type-7 packet header for `CP_SET_DRAW_STATE` (opcode `0x43`, count `3`).
+ pub const CP_SET_DRAW_STATE_PKT7_HDR_3: u32 = 0x7043_8003;
++/// XNU `kIOReturnBusy` (`0xe00002d5` / `-536870187`): transient KMD submit slot exhaustion.
++const K_IORETURN_BUSY: i32 = crate::transport::K_IORETURN_BUSY;
++/// XNU `kIOReturnTimeout` (`0xe00002d6` / `-536870186`).
++const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
++/// XNU `kIOReturnAborted` (`0xe00002eb` / `-536870165`).
++const K_IORETURN_ABORTED: i32 = 0xe000_02ebu32 as i32;
++/// XNU `kIOReturnNotResponding` (`0xe00002ed` / `-536870163`).
++const K_IORETURN_NOT_RESPONDING: i32 = 0xe000_02edu32 as i32;
++const SUBMIT_BUSY_DEADLINE: Duration = Duration::from_millis(2_000);
++const SUBMIT_BUSY_WAIT_SLICE_NS: u64 = 50_000_000;
++const SUBMIT_BUSY_FALLBACK_SLEEP: Duration = Duration::from_micros(100);
+ 
+ /// Compute exact A7XX PM4 Type-7 packet header for `CP_SET_DRAW_STATE` (opcode `0x43`) with
+ /// payload count `cnt` (3 * N, N = 1..=32).
+@@ -539,6 +550,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     pub cpu_invalidate_count: u64,
+     pub status_page_poll_hits: u64,
+     pub status_page_wait_hits: u64,
++    pub submit_busy_retries: u64,
++    last_submitted_fence: u64,
+     pub manifest_submit_count: u64,
+     manifest_submit_supported: bool,
+     /// Submissions the kernel accepted as Method 21 (also counted in `manifest_submit_count`).
+@@ -720,6 +733,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             cpu_invalidate_count: 0,
+             status_page_poll_hits: 0,
+             status_page_wait_hits: 0,
++            submit_busy_retries: 0,
++            last_submitted_fence: 0,
+             manifest_submit_count: 0,
+             manifest_submit_supported,
+             manifest_flex_submit_count: 0,
+@@ -740,6 +755,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         self.status_page.is_some() && self.status_epoch_valid
+     }
+ 
++    fn oldest_in_flight_fence_value(&self) -> u64 {
++        let ring_f = self
++            .pm4_ring
++            .as_ref()
++            .and_then(|r| r.in_flight.front())
++            .map(|s| s.fence.value)
++            .filter(|&v| v > 0);
++        let ib_f = self
++            .pending_ibs
++            .front()
++            .map(|ib| ib.fence.value)
++            .filter(|&v| v > 0);
++        match (ring_f, ib_f) {
++            (Some(a), Some(b)) => a.min(b),
++            (Some(a), None) => a,
++            (None, Some(b)) => b,
++            (None, None) => self.last_submitted_fence,
++        }
++    }
++
+     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
+     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
+     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
+@@ -2520,32 +2555,28 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             self.quarantined_raw_bos.remove(&token.id);
+             return Ok(());
+         }
+-        // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
+-        // transient kernel error can be retried and never drops the handle silently.
+-        let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
+-            let bo = self
+-                .bos
+-                .get(&token.id)
+-                .filter(|b| b.token == token)
+-                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+-            (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
+-        };
+-        if let Some(tok) = cpu_token {
+-            if let Some(ptr) = cpu_ptr {
+-                let _ = self.transport.unmap_cpu_view(tok, ptr);
++        // C2-P0.4 + 58815d3e02: Validate & keep BO handle in `self.bos` until kernel BO_FREE
++        // succeeds, committing `cpu_ptr` and `cpu_token` stepwise so retries never double-unmap
++        // a stale address or drop a lease on transient kernel errors.
++        let bo = self
++            .bos
++            .get_mut(&token.id)
++            .filter(|b| b.token == token)
++            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
++        let (handle, iova, size_bytes) = (bo.handle, bo.iova, bo.size_bytes);
++        if let Some(tok) = bo.cpu_token {
++            if let Some(ptr) = bo.cpu_ptr {
++                self.transport.unmap_cpu_view(tok, ptr)?;
++                bo.cpu_ptr = None;
+             }
+             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+                 handle,
+                 token: tok,
+                 reserved: 0,
+             };
+-            let _ = self
+-                .transport
+-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+-            if let Some(bo) = self.bos.get_mut(&token.id) {
+-                bo.cpu_ptr = None;
+-                bo.cpu_token = None;
+-            }
++            self.transport
++                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
++            bo.cpu_token = None;
+         }
+         let free_req = NativeAdrenoAbiBoFree { handle };
+         let free_res = self
+@@ -3423,144 +3454,206 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         let mut rep = NativeAdrenoAbiSubmitReply::default();
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+-        let flex_res = if use_manifest {
+-            self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
+-        } else {
+-            None
+-        };
+-        let submit_res = if let Some(res) = flex_res {
+-            res
+-        } else if use_manifest {
+-            let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
+-            let max_entries = if kernel_has_seed {
+-                NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
++        let busy_start = Instant::now();
++        let mut last_fast_retired_fence: Option<u64> = None;
++        let submit_res = loop {
++            let attempt_res = if let Some(res) = if use_manifest {
++                self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
+             } else {
+-                NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
+-            };
+-            let mut complete = imports_all_valid;
+-            let mut reasons: u32 = 0;
+-            if !imports_all_valid {
+-                reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
+-            }
+-            let send_count = if resolved_imports.len() > max_entries {
+-                complete = false;
+-                reasons |= manifest_flags::REASON_TOO_MANY_ACCESSES;
+-                max_entries
+-            } else {
+-                resolved_imports.len()
+-            };
+-            self.manifest_seq = self.manifest_seq.wrapping_add(1);
+-            let mut mreq = NativeAdrenoAbiSubmitManifest {
+-                base: sub,
+-                manifest_flags: manifest_flags::HAS_MANIFEST
+-                    | if complete { manifest_flags::COMPLETE } else { 0 }
+-                    | if kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
+-                    | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+-                access_count: send_count as u32,
+-                manifest_seq: self.manifest_seq,
+-                accesses: [NativeAdrenoAbiSubmitAccess::default();
+-                    NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
+-            };
+-            if kernel_has_seed {
+-                for (i, &(handle, pages, is_write, cpu_tag)) in
+-                    resolved_imports.iter().take(send_count).enumerate()
+-                {
+-                    let paf = (pages & access_flags::PAGE_COUNT_MASK)
+-                        | access_flags::READ
+-                        | if is_write { access_flags::WRITE } else { 0 };
+-                    mreq.accesses[i] = NativeAdrenoAbiSubmitAccess {
+-                        handle,
+-                        offset_pages: 0,
+-                        pages_and_flags: paf,
+-                        cpu_tag,
++                None
++            } {
++                res
++            } else if use_manifest {
++                let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
++                let max_entries = if kernel_has_seed {
++                    NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
++                } else {
++                    NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
++                };
++                let mut complete = imports_all_valid;
++                let mut reasons: u32 = 0;
++                if !imports_all_valid {
++                    reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
++                }
++                let send_count = if resolved_imports.len() > max_entries {
++                    complete = false;
++                    reasons |= manifest_flags::REASON_TOO_MANY_ACCESSES;
++                    max_entries
++                } else {
++                    resolved_imports.len()
++                };
++                self.manifest_seq = self.manifest_seq.wrapping_add(1);
++                let mut mreq = NativeAdrenoAbiSubmitManifest {
++                    base: sub,
++                    manifest_flags: manifest_flags::HAS_MANIFEST
++                        | if complete { manifest_flags::COMPLETE } else { 0 }
++                        | if kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
++                        | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
++                    access_count: send_count as u32,
++                    manifest_seq: self.manifest_seq,
++                    accesses: [NativeAdrenoAbiSubmitAccess::default();
++                        NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
++                };
++                if kernel_has_seed {
++                    for (i, &(handle, pages, is_write, cpu_tag)) in
++                        resolved_imports.iter().take(send_count).enumerate()
++                    {
++                        let paf = (pages & access_flags::PAGE_COUNT_MASK)
++                            | access_flags::READ
++                            | if is_write { access_flags::WRITE } else { 0 };
++                        mreq.accesses[i] = NativeAdrenoAbiSubmitAccess {
++                            handle,
++                            offset_pages: 0,
++                            pages_and_flags: paf,
++                            cpu_tag,
++                        };
++                    }
++                } else {
++                    // Legacy M4.7 kernel (bit 3 only): pack 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy.
++                    let raw_dst = unsafe {
++                        core::slice::from_raw_parts_mut(
++                            mreq.accesses.as_mut_ptr().cast::<u8>(),
++                            core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()
++                                * NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES,
++                        )
+                     };
++                    for (i, &(handle, pages, is_write, _)) in
++                        resolved_imports.iter().take(send_count).enumerate()
++                    {
++                        let paf = (pages & access_flags::PAGE_COUNT_MASK)
++                            | access_flags::READ
++                            | if is_write { access_flags::WRITE } else { 0 };
++                        let leg = NativeAdrenoAbiSubmitAccessLegacy {
++                            handle,
++                            offset_pages: 0,
++                            pages_and_flags: paf,
++                        };
++                        let off = i * core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>();
++                        raw_dst[off..off + core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()]
++                            .copy_from_slice(as_bytes(&leg));
++                    }
+                 }
+-            } else {
+-                // Legacy M4.7 kernel (bit 3 only): pack 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy.
+-                let raw_dst = unsafe {
+-                    core::slice::from_raw_parts_mut(
+-                        mreq.accesses.as_mut_ptr().cast::<u8>(),
+-                        core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()
+-                            * NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES,
+-                    )
++                let res = self.transport.call_tunnel(
++                    method::SUBMIT_MANIFEST,
++                    as_bytes(&mreq),
++                    as_bytes_mut(&mut rep),
++                );
++                if matches!(
++                    res,
++                    Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
++                        | Err(XnuAdrenoError::IoKitError {
++                            method: method::SUBMIT_MANIFEST,
++                            status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
++                        })
++                ) {
++                    self.manifest_submit_supported = false;
++                    self.transport
++                        .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++                } else {
++                    if res.is_ok() {
++                        self.manifest_submit_count += 1;
++                    }
++                    res
++                }
++            } else if let Some(ref entries) = scoped_entries {
++                let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
++                    buffer_count: sub.buffer_count,
++                    reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
++                    queue: sub.queue,
++                    wait_fence: sub.wait_fence,
++                    wait_timeout_ns: sub.wait_timeout_ns,
++                    ..NativeAdrenoAbiSubmitScoped::default()
+                 };
+-                for (i, &(handle, pages, is_write, _)) in
+-                    resolved_imports.iter().take(send_count).enumerate()
+-                {
+-                    let paf = (pages & access_flags::PAGE_COUNT_MASK)
+-                        | access_flags::READ
+-                        | if is_write { access_flags::WRITE } else { 0 };
+-                    let leg = NativeAdrenoAbiSubmitAccessLegacy {
++                let n_ib = sub.buffer_count as usize;
++                sub_scoped.buffers[..n_ib].copy_from_slice(&sub.buffers[..n_ib]);
++                for (i, &(handle, access)) in entries.iter().enumerate() {
++                    sub_scoped.buffers[n_ib + i] = NativeAdrenoAbiSubmitBuffer {
+                         handle,
+-                        offset_pages: 0,
+-                        pages_and_flags: paf,
++                        iova: 0,
++                        bytes: access,
+                     };
+-                    let off = i * core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>();
+-                    raw_dst[off..off + core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()]
+-                        .copy_from_slice(as_bytes(&leg));
+                 }
+-            }
+-            let res = self.transport.call_tunnel(
+-                method::SUBMIT_MANIFEST,
+-                as_bytes(&mreq),
+-                as_bytes_mut(&mut rep),
+-            );
+-            if matches!(
+-                res,
+-                Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
+-                    | Err(XnuAdrenoError::IoKitError {
+-                        method: method::SUBMIT_MANIFEST,
+-                        status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
++                let res = self.transport.call_tunnel(
++                    method::SUBMIT,
++                    as_bytes(&sub_scoped),
++                    as_bytes_mut(&mut rep),
++                );
++                if matches!(
++                    res,
++                    Err(XnuAdrenoError::IoKitError {
++                        method: method::SUBMIT,
++                        status: K_IORETURN_BAD_ARGUMENT,
+                     })
+-            ) {
+-                self.manifest_submit_supported = false;
++                ) {
++                    self.scoped_submit_supported = false;
++                    self.transport
++                        .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++                } else {
++                    res
++                }
++            } else {
+                 self.transport
+                     .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+-            } else {
+-                if res.is_ok() {
+-                    self.manifest_submit_count += 1;
+-                }
+-                res
+-            }
+-        } else if let Some(ref entries) = scoped_entries {
+-            let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
+-                buffer_count: sub.buffer_count,
+-                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
+-                queue: sub.queue,
+-                wait_fence: sub.wait_fence,
+-                wait_timeout_ns: sub.wait_timeout_ns,
+-                ..NativeAdrenoAbiSubmitScoped::default()
+             };
+-            let n_ib = sub.buffer_count as usize;
+-            sub_scoped.buffers[..n_ib].copy_from_slice(&sub.buffers[..n_ib]);
+-            for (i, &(handle, access)) in entries.iter().enumerate() {
+-                sub_scoped.buffers[n_ib + i] = NativeAdrenoAbiSubmitBuffer {
+-                    handle,
+-                    iova: 0,
+-                    bytes: access,
+-                };
+-            }
+-            let res = self.transport.call_tunnel(
+-                method::SUBMIT,
+-                as_bytes(&sub_scoped),
+-                as_bytes_mut(&mut rep),
+-            );
+-            if matches!(
+-                res,
++            match attempt_res {
+                 Err(XnuAdrenoError::IoKitError {
+-                    method: method::SUBMIT,
+-                    status: K_IORETURN_BAD_ARGUMENT,
+-                })
+-            ) {
+-                self.scoped_submit_supported = false;
+-                self.transport
+-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+-            } else {
+-                res
++                    status: K_IORETURN_BUSY,
++                    ..
++                }) => {
++                    let elapsed = busy_start.elapsed();
++                    if elapsed >= SUBMIT_BUSY_DEADLINE {
++                        break attempt_res;
++                    }
++                    self.submit_busy_retries = self.submit_busy_retries.saturating_add(1);
++                    let target_fence = self.oldest_in_flight_fence_value();
++                    if target_fence > 0 && self.try_fast_wait_fence(target_fence, true) == Some(true)
++                    {
++                        if last_fast_retired_fence == Some(target_fence) {
++                            std::thread::sleep(SUBMIT_BUSY_FALLBACK_SLEEP);
++                        } else {
++                            last_fast_retired_fence = Some(target_fence);
++                            std::thread::yield_now();
++                        }
++                    } else {
++                        if let Err(st_err) = self.poll_status() {
++                            break Err(st_err);
++                        }
++                        if target_fence > 0 {
++                            let rem_ns = SUBMIT_BUSY_DEADLINE
++                                .saturating_sub(elapsed)
++                                .as_nanos()
++                                .min(u128::from(SUBMIT_BUSY_WAIT_SLICE_NS)) as u64;
++                            let wreq = NativeAdrenoAbiWaitFence {
++                                fence: target_fence,
++                                timeout_ns: rem_ns.max(1_000_000),
++                            };
++                            match self.transport.call_tunnel(
++                                method::WAIT_FENCE,
++                                as_bytes(&wreq),
++                                &mut [],
++                            ) {
++                                Ok(_) => {
++                                    last_fast_retired_fence = Some(target_fence);
++                                }
++                                Err(XnuAdrenoError::IoKitError {
++                                    status: K_IORETURN_TIMEOUT,
++                                    ..
++                                }) => {}
++                                Err(
++                                    e @ XnuAdrenoError::IoKitError {
++                                        status: K_IORETURN_NOT_RESPONDING | K_IORETURN_ABORTED,
++                                        ..
++                                    },
++                                ) => break Err(e),
++                                Err(e) => break Err(e),
++                            }
++                        } else {
++                            std::thread::sleep(SUBMIT_BUSY_FALLBACK_SLEEP);
++                        }
++                    }
++                }
++                other => break other,
+             }
+-        } else {
+-            self.transport
+-                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+         };
+         if let Err(e) = submit_res {
+             let g = self.address_space_generation;
+@@ -3570,6 +3663,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             return Err(e);
+         }
+ 
++        self.last_submitted_fence = rep.fence;
++
+         let fence = NmFenceToken::new(
+             BackendKind::XnuAdreno as u32,
+             self.queue_id as u32,
+@@ -4220,6 +4315,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 return Err(e);
+             }
+         };
++        self.last_submitted_fence = rep.fence;
+         let fence = NmFenceToken::new(
+             BackendKind::XnuAdreno as u32,
+             self.queue_id as u32,
+@@ -4764,39 +4860,42 @@ pub fn execute_prepared_free_bo_tunnel_raw(
+     connect: u32,
+     selector: u32,
+     prep: &PreparedBoFree,
++) -> PreparedBoFreeOutcome {
++    execute_bo_release(
++        prep,
++        |tok, ptr| crate::transport::iokit::unmap_cpu_view_raw(connect, tok, ptr),
++        |method, input| {
++            crate::transport::iokit::call_tunnel_raw(connect, selector, method, input, &mut [])
++                .map(|_| ())
++        },
++    )
++}
++
++#[cfg(any(test, target_os = "macos", target_os = "ios"))]
++fn execute_bo_release(
++    prep: &PreparedBoFree,
++    unmap: impl FnOnce(u32, *mut u8) -> Result<(), XnuAdrenoError>,
++    mut call: impl FnMut(u32, &[u8]) -> Result<(), XnuAdrenoError>,
+ ) -> PreparedBoFreeOutcome {
+     let mut rem_tok = prep.cpu_token.unwrap_or(0);
+     let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
+-    if rem_tok != 0 {
+-        if !rem_ptr.is_null() {
+-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
+-            rem_ptr = core::ptr::null_mut();
+-        }
+-        let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+-            handle: prep.handle,
+-            token: rem_tok,
+-            reserved: 0,
+-        };
+-        let _ = crate::transport::iokit::call_tunnel_raw(
+-            connect,
+-            selector,
+-            method::BO_CPU_UNMAP,
+-            as_bytes(&unmap_req),
+-            &mut [],
+-        );
+-        rem_tok = 0;
+-    }
+-    let free_req = NativeAdrenoAbiBoFree {
+-        handle: prep.handle,
+-    };
+-    let result = crate::transport::iokit::call_tunnel_raw(
+-        connect,
+-        selector,
+-        method::BO_FREE,
+-        as_bytes(&free_req),
+-        &mut [],
+-    )
+-    .map(|_| ());
++    // Commit each step separately: a retry must neither unmap a stale address nor lose a lease.
++    let result = (|| {
++        if rem_tok != 0 {
++            if !rem_ptr.is_null() {
++                unmap(rem_tok, rem_ptr)?;
++                rem_ptr = core::ptr::null_mut();
++            }
++            let req = NativeAdrenoAbiBoCpuUnmap {
++                handle: prep.handle,
++                token: rem_tok,
++                reserved: 0,
++            };
++            call(method::BO_CPU_UNMAP, as_bytes(&req))?;
++            rem_tok = 0;
++        }
++        call(method::BO_FREE, as_bytes(&NativeAdrenoAbiBoFree { handle: prep.handle }))
++    })();
+     PreparedBoFreeOutcome {
+         result,
+         rem_cpu_token: rem_tok,
+@@ -7601,5 +7700,101 @@ mod tests {
+             .link_scanout_address(anchor_ptr, Some(comp), [139_264, 12_800, 256, 27_582_464])
+             .unwrap();
+     }
++
++    #[test]
++    fn retry_direct_submit_busy_respects_elapsed_budget_and_method_filter() {
++        let mut attempts = 0u32;
++        let mut slept = Vec::new();
++        let (kr, n) = crate::transport::retry_direct_submit_busy(
++            method::SUBMIT_MANIFEST,
++            Duration::from_secs(2),
++            || {
++                attempts += 1;
++                if attempts <= 2 { K_IORETURN_BUSY } else { 0 }
++            },
++            |d| slept.push(d),
++        );
++        assert_eq!((kr, n), (0, 2));
++        assert_eq!(slept, vec![Duration::from_micros(50), Duration::from_micros(100)]);
++
++        // Each refused call consumes budget; never start another call after expiry.
++        let mut calls = 0u32;
++        let total = std::cell::Cell::new(Duration::ZERO);
++        let mut max_step = Duration::ZERO;
++        let (kr, n) = crate::transport::retry_submit_until(
++            Duration::from_secs(2),
++            || {
++                calls += 1;
++                total.set(total.get() + Duration::from_millis(200));
++                K_IORETURN_BUSY
++            },
++            |d| {
++                total.set(total.get() + d);
++                max_step = max_step.max(d);
++            },
++            || total.get(),
++        );
++        assert_eq!((kr, n, calls), (K_IORETURN_BUSY, 9, 10));
++        assert_eq!(max_step, Duration::from_millis(2));
++
++        // Non-submit methods are never retried.
++        let mut free_calls = 0u32;
++        let (kr, n) = crate::transport::retry_direct_submit_busy(
++            method::BO_FREE,
++            Duration::from_secs(2),
++            || {
++                free_calls += 1;
++                K_IORETURN_BUSY
++            },
++            |_| panic!("non-submit must not sleep"),
++        );
++        assert_eq!((kr, n, free_calls), (K_IORETURN_BUSY, 0, 1));
++    }
++
++    #[test]
++    fn unlocked_release_retries_only_the_failed_step() {
++        let mut byte = 0u8;
++        let ptr = &mut byte as *mut u8;
++        let mut prep = PreparedBoFree {
++            token: NmResourceToken {
++                id: 1,
++                generation: 1,
++                kind: ResourceKind::Buffer as u16,
++                flags: 0,
++            },
++            handle: 12,
++            cpu_token: Some(7),
++            cpu_ptr: Some(ptr),
++            iova_range: None,
++        };
++        let err = XnuAdrenoError::InvalidBoHandle;
++        let mut calls = Vec::new();
++        for step in 0..4 {
++            let out = execute_bo_release(
++                &prep,
++                |tok, addr| {
++                    assert!(step < 2);
++                    assert_eq!((tok, addr), (7, ptr));
++                    if step == 0 { Err(err.clone()) } else { Ok(()) }
++                },
++                |op, _| {
++                    calls.push(op);
++                    if step == 1 || (step == 2 && op == method::BO_FREE) {
++                        return Err(err.clone());
++                    }
++                    Ok(())
++                },
++            );
++            assert_eq!(out.result, if step < 3 { Err(err.clone()) } else { Ok(()) });
++            prep.cpu_token = (out.rem_cpu_token != 0).then_some(out.rem_cpu_token);
++            prep.cpu_ptr = (!out.rem_cpu_ptr.is_null()).then_some(out.rem_cpu_ptr);
++            assert_eq!(prep.cpu_ptr, (step == 0).then_some(ptr));
++            assert_eq!(prep.cpu_token, (step < 2).then_some(7));
++        }
++        assert_eq!(
++            calls,
++            [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]
++        );
++    }
+ }
+ 
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index f990a5a..874504c 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -35,6 +35,83 @@ pub const NATIVE_ADRENO_MAILBOX_MEMORY_TYPE: u32 = 0xC0DE;
+ pub const NATIVE_ADRENO_MAILBOX_MAGIC: u32 = 0x4D41_494C; // "MAIL"
+ pub const NATIVE_ADRENO_MAILBOX_MAX_BYTES: usize = 0x700;
+ 
++/// XNU `kIOReturnBusy` (`0xe00002d5` / `-536870187`).
++pub const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
++pub const DIRECT_SUBMIT_BUSY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(2_000);
++
++static DIRECT_SUBMIT_BUSY_RETRIES: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static DIRECT_SUBMIT_BUSY_FAILURES: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
++pub fn direct_submit_busy_stats() -> (u64, u64) {
++    use std::sync::atomic::Ordering;
++    (
++        DIRECT_SUBMIT_BUSY_RETRIES.load(Ordering::Relaxed),
++        DIRECT_SUBMIT_BUSY_FAILURES.load(Ordering::Relaxed),
++    )
++}
++
++#[inline]
++fn is_submit_abi_method(abi_method: u32) -> bool {
++    matches!(
++        abi_method,
++        method::SUBMIT | method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX
++    )
++}
++
++/// Runs `call` and, for submit methods only (`SUBMIT`, `SUBMIT_MANIFEST`, `SUBMIT_MANIFEST_FLEX`),
++/// retries while it answers `kIOReturnBusy`, sleeping 50 us doubling to 2 ms. The retry deadline
++/// includes time spent inside IOKit; a call already in progress cannot be interrupted.
++pub fn retry_direct_submit_busy<C, S>(
++    abi_method: u32,
++    limit: std::time::Duration,
++    mut call: C,
++    sleep: S,
++) -> (i32, u32)
++where
++    C: FnMut() -> i32,
++    S: FnMut(std::time::Duration),
++{
++    if !is_submit_abi_method(abi_method) {
++        return (call(), 0);
++    }
++    let start = std::time::Instant::now();
++    retry_submit_until(limit, call, sleep, || start.elapsed())
++}
++
++pub(crate) fn retry_submit_until(
++    limit: std::time::Duration,
++    mut call: impl FnMut() -> i32,
++    mut sleep: impl FnMut(std::time::Duration),
++    elapsed: impl Fn() -> std::time::Duration,
++) -> (i32, u32) {
++    use std::sync::atomic::Ordering;
++    use std::time::Duration;
++    let mut kr = call();
++    if kr != K_IORETURN_BUSY {
++        return (kr, 0);
++    }
++    let mut backoff = Duration::from_micros(50);
++    let mut retries = 0u32;
++    while kr == K_IORETURN_BUSY && elapsed().saturating_add(backoff) < limit {
++        sleep(backoff);
++        if elapsed() >= limit {
++            break;
++        }
++        backoff = (backoff * 2).min(Duration::from_millis(2));
++        retries += 1;
++        kr = call();
++    }
++    if retries > 0 {
++        DIRECT_SUBMIT_BUSY_RETRIES.fetch_add(u64::from(retries), Ordering::Relaxed);
++    }
++    if kr == K_IORETURN_BUSY {
++        DIRECT_SUBMIT_BUSY_FAILURES.fetch_add(1, Ordering::Relaxed);
++    }
++    (kr, retries)
++}
++
+ /// Probes selectors `0..256` to find the first selector admitted by the macOS sandbox
+ /// profile for `AGXAccelerator` (`NativeAdrenoPublish.cpp:1145-1159`, #179.3).
+ pub fn discover_tunnel_selector<F>(mut probe_fn: F) -> Option<u32>
+@@ -182,21 +259,29 @@ pub mod iokit {
+             &heap_buf
+         };
+         let mut out_len = output.len();
+-        let (out_ptr, out_len_ptr) = if out_len == 0 {
+-            (core::ptr::null_mut(), core::ptr::null_mut())
+-        } else {
+-            (output.as_mut_ptr(), &mut out_len as *mut usize)
+-        };
+-        let kr: IoReturn = unsafe {
+-            IOConnectCallStructMethod(
+-                connect,
+-                selector,
+-                send_slice.as_ptr(),
+-                send_slice.len(),
+-                out_ptr,
+-                out_len_ptr,
+-            )
+-        };
++        let (kr, _retries) = retry_direct_submit_busy(
++            abi_method,
++            DIRECT_SUBMIT_BUSY_DEADLINE,
++            || {
++                out_len = output.len();
++                let (out_ptr, out_len_ptr) = if out_len == 0 {
++                    (core::ptr::null_mut(), core::ptr::null_mut())
++                } else {
++                    (output.as_mut_ptr(), &mut out_len as *mut usize)
++                };
++                unsafe {
++                    IOConnectCallStructMethod(
++                        connect,
++                        selector,
++                        send_slice.as_ptr(),
++                        send_slice.len(),
++                        out_ptr,
++                        out_len_ptr,
++                    )
++                }
++            },
++            std::thread::sleep,
++        );
+         if kr != KERN_SUCCESS {
+             return Err(XnuAdrenoError::IoKitError {
+                 method: abi_method,

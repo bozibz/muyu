@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:00:00 +0800
+Subject: [PATCH] tu: Keep GMEM blits inside images without padding
+
+BLIT events move blocks of 16x4 pixels, so an image is padded to those. An
+image that is placed over somebody else's memory is not: a store wrote into
+what came after its last row, and a load could fault there. The importer now
+says how much memory is the image's, and where a block would leave it the
+exact paths are taken.
+
+With them there is no need for a pitch of 16 pixels either.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/fdl/fd6_layout.c        | 11 ++++++++++-
+ src/freedreno/fdl/fd6_view.cc         |  5 +++--
+ src/freedreno/fdl/freedreno_layout.h  |  8 ++++++++
+ src/freedreno/vulkan/tu_clear_blit.cc | 26 +++++++++++++++++++++++++-
+ src/freedreno/vulkan/tu_image.cc      |  1 +
+ 5 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+index 19c38a2..053dfee 100644
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -193,7 +193,7 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+           * aligned gmem store. turnip can use CP_BLIT to work without this
+           * extra alignment, but gallium driver doesn't implement it yet
+           */
+-         if (layout->cpp > 4)
++         if (layout->cpp > 4 && !explicit_layout)
+             layout->pitchalign = fdl_cpp_shift(layout) - 2;
+ 
+          /* when possible, use a bit more alignment than necessary
+@@ -220,6 +220,15 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+       layout->pitch0 = explicit_layout->pitch;
+       if (align(layout->pitch0, 1 << layout->pitchalign) != layout->pitch0)
+          return false;
++
++      if (layout->tile_mode == TILE6_LINEAR) {
++         const uint64_t size = explicit_layout->size ? explicit_layout->size : UINT64_MAX;
++         layout->need_x2_align =
++            align(params->width0, info->gmem_align_w) * layout->cpp > layout->pitch0 ||
++            size < (uint64_t)layout->pitch0 * params->height0;
++         layout->need_y2_align =
++            size < (uint64_t)layout->pitch0 * align(params->height0, info->gmem_align_h);
++      }
+    }
+ 
+    uint32_t ubwc_width0 = params->width0;
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index 93f4d8d..9f7dc51 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -560,8 +560,9 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+ 
+    view->width = width;
+    view->height = height;
+-   view->need_y2_align =
+-      tile_mode == TILE6_LINEAR && args->base_miplevel != layout->mip_levels - 1;
++   view->need_x2_align = layout->need_x2_align;
++   view->need_y2_align = layout->need_y2_align ||
++      (tile_mode == TILE6_LINEAR && args->base_miplevel != layout->mip_levels - 1);
+ 
+    view->ubwc_enabled = ubwc_enabled;
+    /* As the hardware sees it: MUTABLEEN is for TILE6_3 only, so GMEM holds a
+diff --git a/src/freedreno/fdl/freedreno_layout.h b/src/freedreno/fdl/freedreno_layout.h
+index 7cf7ea4..1bf5bc9 100644
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -73,6 +73,10 @@ struct fdl_slice {
+ struct fdl_explicit_layout {
+    uint32_t offset;
+    uint32_t pitch;
++   /* The bytes from offset that are the image's to write. Zero: whole rows and
++    * the padding that fdl6_layout_image() would have added after them.
++    */
++   uint64_t size;
+ };
+ 
+ /**
+@@ -142,6 +146,9 @@ struct fdl_layout {
+    bool layer_first : 1; /* see above description */
+    bool tile_all : 1;
+    bool is_mutable : 1;
++   /* There is no room to write past the width or the height. */
++   bool need_x2_align : 1;
++   bool need_y2_align : 1;
+ 
+    /* Note that for tiled textures, beyond a certain mipmap level (ie.
+     * when width is less than block size) things switch to linear.  In
+@@ -400,6 +407,7 @@ struct fdl6_view {
+    uint32_t offset;
+ 
+    uint32_t width, height;
++   bool need_x2_align;
+    bool need_y2_align;
+ 
+    bool ubwc_enabled;
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 4972a13..d61c5f9 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5977,6 +5977,29 @@ tu_end_load_store_cond_exec(struct tu_cmd_buffer *cmd,
+    tu_cs_emit_qw(cs, global_iova(cmd, dbg_one));
+ }
+ 
++/* Whether the 16x4 blocks that BLIT events move would leave the memory of an
++ * image that has no padding after its rows. Outside of it even a load faults.
++ */
++static bool
++tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   const struct fd_dev_info *info = cmd->device->physical_device->info;
++   const struct fdl6_view *view = &cmd->state.attachments[a]->view;
++   unsigned render_area_count =
++      cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
++
++   for (unsigned i = 0; i < render_area_count; i++) {
++      const VkRect2D *area = &cmd->state.render_areas[i];
++      if ((view->need_x2_align &&
++           align(area->offset.x + area->extent.width, info->gmem_align_w) > view->width) ||
++          (view->need_y2_align &&
++           align(area->offset.y + area->extent.height, info->gmem_align_h) > view->height))
++         return true;
++   }
++
++   return false;
++}
++
+ template <chip CHIP>
+ void
+ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+@@ -6015,6 +6038,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+ 
+    if (TU_DEBUG(3D_LOAD) ||
+        cmd->state.pass->has_fdm ||
++       tu_attachment_blocks_leave_image(cmd, a) ||
+        /* Replicating unresolve seems to not work and the blob never uses it.
+         */
+        (a != gmem_a)) {
+@@ -6208,7 +6232,7 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+    const struct tu_image_view *iview = cmd->state.attachments[a];
+ 
+    /* Unaligned store is incredibly rare in CTS, we have to force it to test. */
+-   if (TU_DEBUG(UNALIGNED_STORE))
++   if (TU_DEBUG(UNALIGNED_STORE) || tu_attachment_blocks_leave_image(cmd, a))
+       return true;
+ 
+    unsigned render_area_count =
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index ac092eb..31e118d 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -797,6 +797,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+ 
+          plane_layout.offset = plane_layouts[i].offset;
+          plane_layout.pitch = plane_layouts[i].rowPitch;
++         plane_layout.size = plane_layouts[i].size;
+          /* arrayPitch is intentionally not consumed here. fdl6_layout_image
+           * deterministically computes layer_size from the imported pitch,
+           * format, and tiling mode. The per-layer stride is not an independent

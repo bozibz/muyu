@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:50:00 +0800
+Subject: [PATCH] tu: Keep the swap of a color image when loading GMEM
+
+The 3D path of a GMEM load sampled the image as WZYX, so that a BGRA image got
+to the shader with red and blue exchanged, and nothing exchanges them back:
+the draw that writes GMEM takes what the shader gives as RGBA. Images in
+TILE6_3 that are not mutable are WZYX in memory, which hid it. Only the
+depth/stencil formats that are loaded as four bytes need the override.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_clear_blit.cc | 15 ++++++---------
+ 1 file changed, 6 insertions(+), 9 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index d61c5f9..83e2eb1 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1681,8 +1681,7 @@ r3d_src_load(struct tu_cmd_buffer *cmd,
+              struct tu_cs *cs,
+              const struct fdl6_view *iview,
+              uint32_t layer,
+-             VkFilter filter,
+-             bool override_swap)
++             VkFilter filter)
+ {
+    uint32_t desc[FDL6_TEX_CONST_DWORDS];
+ 
+@@ -1700,14 +1699,12 @@ r3d_src_load(struct tu_cmd_buffer *cmd,
+          tex_format = FMT6_8_8_8_8_UNORM;
+ 
+       tu_desc_set_format<CHIP>(desc, tex_format);
++      tu_desc_set_swap<CHIP>(desc, WZYX);
+    }
+ 
+-   /* When loading/storing GMEM we always load the full image and don't do any
+-    * swizzling or swapping, that's done in the draw when reading/writing
+-    * GMEM, so we need to fixup the swizzle and swap.
++   /* We always load the full image, whatever the view selects. The swap of a
++    * color image stays: the draw writes what the shader reads.
+     */
+-   if (override_swap)
+-      tu_desc_set_swap<CHIP>(desc, WZYX);
+    tu_desc_set_swiz<CHIP>(desc, tu_swiz(X, Y, Z, W));
+ 
+    r3d_src_common<CHIP>(cmd, cs, desc,
+@@ -1723,7 +1720,7 @@ r3d_src_gmem_load(struct tu_cmd_buffer *cmd,
+                   const struct fdl6_view *iview,
+                   uint32_t layer)
+ {
+-   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST, true);
++   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST);
+ }
+ 
+ template <chip CHIP>
+@@ -1734,7 +1731,7 @@ r3d_src_sysmem_load(struct tu_cmd_buffer *cmd,
+                     uint32_t layer,
+                     VkFilter filter)
+ {
+-   r3d_src_load<CHIP>(cmd, cs, iview, layer, filter, false);
++   r3d_src_load<CHIP>(cmd, cs, iview, layer, filter);
+ }
+ 
+ template <chip CHIP>

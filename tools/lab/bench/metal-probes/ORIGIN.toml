@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/sqlsec/Snapdragon-Hackintosh.git"
+commit = "eaa3489d52e7bc3b552530f6d96547f0ab8f8c2a"
+license = "MIT"
+paths = [
+    "tools/stage4-native-metal/probes/mip_writes.mm",
+    "tools/stage4-native-metal/probes/pixel_regression.m",
+    "tools/stage4-native-metal/probes/surface_callback_order.mm",
+    "tools/stage4-native-metal/probes/submission_wait.mm",
+    "tools/stage4-native-metal/probes/threadgroup_memory.mm",
+]
+modifications = "Added missing '// SPDX-License-Identifier: MIT' line 1 header to surface_callback_order.mm and submission_wait.mm. Copied upstream MIT LICENSE file. Added ORIGIN.toml and README.md. All probe bodies unmodified."
+
+[files]
+"mip_writes.mm" = "tools/stage4-native-metal/probes/mip_writes.mm"
+"pixel_regression.m" = "tools/stage4-native-metal/probes/pixel_regression.m"
+"surface_callback_order.mm" = "tools/stage4-native-metal/probes/surface_callback_order.mm"
+"submission_wait.mm" = "tools/stage4-native-metal/probes/submission_wait.mm"
+"threadgroup_memory.mm" = "tools/stage4-native-metal/probes/threadgroup_memory.mm"
+
+[file_commits]
+"mip_writes.mm" = "eb81bd3"
+"pixel_regression.m" = "f1ea160"
+"surface_callback_order.mm" = "f22a67c"
+"submission_wait.mm" = "7a26f74"
+"threadgroup_memory.mm" = "7cbb44b"

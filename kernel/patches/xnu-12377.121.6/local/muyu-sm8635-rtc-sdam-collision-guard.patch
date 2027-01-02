@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Wed, 23 Dec 2026 23:41:36 +0800
+Subject: [PATCH] arm64: guard piano-rtc-sdam-offset against reserved SDAM2
+ cell collisions
+
+Validate piano-rtc-sdam-offset in the k27 0060 RTC setup path via new helper
+piano_rtc_sdam_offset_valid() in osfmk/arm64/piano_rtc.h:
+- Require 4-byte cell inside PMK8550 sdam@7100 user range [0x40, 0x80).
+- Reject overlap with restart@48, Stage 0 request (0x4a..0x4b), s2idle SDAM2
+  forensics (0x50..0x57), wr_thermal-flag@58, USB host trace (0x62..0x65),
+  Stage 0 boot-stage marker (0x70..0x71), and alarm-log@76 (0x76..0x7b).
+- Default PIANO_RTC_SDAM_OFFSET (0x72..0x75) remains accepted.
+- Rejected boot-arg falls back to PIANO_RTC_SDAM_OFFSET with a diagnostic log.
+- Note: 3-attempt carry-verified read loop is already present in
+  piano_rtc_read_count() (series #129, matching W38-A piano_rtc_read_raw()).
+
+License: APSL-2.0
+---
+ osfmk/arm64/machine_routines.c |  5 ++++-
+ osfmk/arm64/piano_rtc.h        | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 19ecdfd..e1022e0 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2269,7 +2269,10 @@ piano_rtc_setup(void)
+ 	if (!PE_parse_boot_argn("piano-rtc-offset", &piano_rtc_offset, sizeof(piano_rtc_offset))) {
+ 		uint8_t cell[4];
+ 		uint32_t sdam_off = PIANO_RTC_SDAM_OFFSET;
+-		if (PE_parse_boot_argn("piano-rtc-sdam-offset", &sdam_off, sizeof(sdam_off)) && sdam_off > 0xfc) {
++		if (PE_parse_boot_argn("piano-rtc-sdam-offset", &sdam_off, sizeof(sdam_off)) &&
++		    !piano_rtc_sdam_offset_valid(sdam_off)) {
++			printf("piano-rtc: piano-rtc-sdam-offset=%#x rejected (outside [0x40,0x7c] or reserved SDAM2 cell); using %#x\n",
++			    sdam_off, PIANO_RTC_SDAM_OFFSET);
+ 			sdam_off = PIANO_RTC_SDAM_OFFSET;
+ 		}
+ 		if (sdam < 0 || piano_rtc_spmi_read((void *)(uintptr_t)sdam, (uint8_t)sdam_off, cell, 4) != 0) {
+diff --git a/osfmk/arm64/piano_rtc.h b/osfmk/arm64/piano_rtc.h
+index 806319c..e657812 100644
+--- a/osfmk/arm64/piano_rtc.h
++++ b/osfmk/arm64/piano_rtc.h
+@@ -52,6 +52,36 @@ static inline int piano_rtc_read_count(piano_rtc_read_fn rd, void *ctx, uint32_t
+ 	return -1;
+ }
+ 
++/*
++ * Validate that a 4-byte piano-rtc-sdam-offset cell stays inside PMK8550 sdam@7100
++ * user range [0x40, 0x80) and does not overlap reserved cells (stock DTB + Stage 0
++ * + s2idle forensics + USB host trace).
++ */
++static inline int piano_rtc_sdam_offset_valid(uint32_t off)
++{
++	if (off < 0x40u || off > 0x7cu) {
++		return 0;
++	}
++	const uint32_t end = off + 4u;
++	static const struct { uint32_t start; uint32_t len; } reserved[] = {
++		{ 0x48u, 1u }, /* restart@48 (stock DTB / k27 0057) */
++		{ 0x4au, 2u }, /* Stage 0 one-shot request (0x4a..0x4b) */
++		{ 0x50u, 8u }, /* s2idle SDAM2 forensics (0x50..0x57) */
++		{ 0x58u, 1u }, /* wr_thermal-flag@58 (stock DTB) */
++		{ 0x62u, 4u }, /* USB host trace (0x62..0x65) */
++		{ 0x70u, 2u }, /* Stage 0 boot-stage marker (0x70..0x71) */
++		{ 0x76u, 6u }, /* alarm-log@76 (stock DTB, 0x76..0x7b) */
++	};
++	for (unsigned i = 0; i < (unsigned)(sizeof(reserved) / sizeof(reserved[0])); ++i) {
++		const uint32_t r_start = reserved[i].start;
++		const uint32_t r_end = r_start + reserved[i].len;
++		if (off < r_end && end > r_start) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
+ /* UTC = count + offset, modulo 2^32 as the stock reader adds them (so an offset "below zero" works too). */
+ static inline uint32_t piano_rtc_utc(uint32_t count, uint32_t offset)
+ {
+-- 
+2.50.1 (Apple Git-155)
+

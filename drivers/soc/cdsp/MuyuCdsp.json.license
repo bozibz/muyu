@@ -1,0 +1,3 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, Project Muyu contributors. All rights reserved.
+Clean-room kext descriptor for MuyuCdsp (SM8635 CDSP/NPU).

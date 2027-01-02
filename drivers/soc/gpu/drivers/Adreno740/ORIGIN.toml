@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+license = "MIT"
+scope = "Adreno740 kernel driver sources with local SM8635 / Adreno 735 adaptations"
+evidence = "docs/GRAPHICS.md"
+comparison = "Local Adreno740 fork diverged from UniXNU/Adreno740 (0bd6c5e) with SM8635 / Adreno 735 (0x43030b00) adaptations, dual-ring sync, manifest ABI, and QUERY DPU_UBWC_MODE_SHIFT (bits 10..11) advertisement; per-file upstream diff requires manual audit against UniXNU/Adreno740."
+ported = [
+    "PR 36 physical page index and alias preflight",
+    "PR 36 (cecd849, MIT) IOAccelSurface open types 0/0x20 and IOSurfaceSendRight GL drawable broker (selectors 20/21/22)",
+    "PR 37 coherent imports and two-stage retirement",
+    "PR 38 (6093143, MIT) bounded SMMU StateMismatch observation retry under ttbr0_switched",
+    "PR 39 (29ae992, MIT) NativeAdrenoScanoutSync.h + NativeAdrenoGlobalImportIndex.h per-surface scanout fence sync",
+    "PR 39 (b3244e0, MIT) native_adreno_both_rings_fences dual-ring DPU sync export (seqlock-backed)",
+    "PR 41 (1a52bb3, MIT) default native_adreno_owned_coherent=1 (WB-IS MAIR[1]=0xff SH=3; fail-closed on io_coherent=0, rollback via sheng-gpu-owned-coherent=0)",
+    "PR 43 (7bc4d61, MIT) CP_SET_MARKER(0x101) IFPC disable before emitPrologue reset/table switch (preserving MUYU outer RingCacheFlush7/RingCacheInvalidate7/RingWaitForIdle guardrail)",
+    "PR 44 (e28e82b, MIT) refcounted OOB hooks on NativeAdrenoPreemptIo/NativeAdrenoGpuContext/NativeAdrenoVm, NativeAdrenoRing::restorePreemptState() (preserving PR #45 MARKER(0x100)-before-YIELD order), Ring 1 idle auto-return 1->0, forgetVm() preemption serialization, and preemption nudge tunables",
+    "PR 45 (f24b2ab, MIT) CP_SET_MARKER(0x100) strictly before CP_CONTEXT_SWITCH_YIELD in emitFramedFence and nudgePreemptYield",
+    "PR 47 (8518725, MIT) prove ring 0 idle before CPU TTBR0 switch during table_mode_==1 recovery replay",
+    "PR 48 (9bf9160: 320bac6/b19dad6/f91b71b/5541832, MIT) ScanoutWaitState async display wake extension, kIOReturnAborted on canceled scanout waits, dispatchWithRetireRetry cancel preservation, dead preemption completion guard & idle-return recovery, UBW4/UBW0 unpair hardening & UBWP/UBWR/UBWI(12B)/UBWQ companion protocol (coexisting with MUYU UBWI 20B), drop weak header attrs",
+    "PR 35 (6ef4b949, MIT) release returned IOMemoryMap* in AGXDeviceUserClient::dropViews() to prevent vm_map/ASID leak",
+    "PR 49 (5194cdeb, MIT) NativeAdrenoRing::setSpinUs() opt-in bounded yield spin (capped 2000 us) before wait() idle fallback",
+    "UniXNU/Adreno740 FenceWaiter + native_adreno_gpu_interrupt unconditional CP_CACHE_FLUSH_TS|CP_SW retire wakeup & softwareProgress() job.retiring guard",
+    "onepluspad-2pro-macos PR #1076 (e85cbbd1, MIT) off-lock sleep on first dropped CP_RB_WPTR write under IFPC",
+    "y700-gen5-macos PR #10 (3b79a597, MIT) ARM64 __ATOMIC_SEQ_CST Dekker barriers on HFI/GMU/IRQ quiesce",
+    "Snapdragon8Elite-Hackintosh TASK-BO-LIFETIME-001 (MIT) NativeAdrenoFenceSeq.h zero-sentinel wrap helpers in NativeAdrenoRing/Submit/Vm/ScanoutSync, retireJobAfterCompletion(handle, fence) >UINT32_MAX rejection, and NativeAdrenoHandleSlots FIFO handle quarantine in NativeAdrenoHandleIndex.h",
+    "TongHuaQWQ/macOS-ForUke (3cbf985, MIT) NativeScanoutClaims.h per-thread/per-surface scanout handoff claims",
+]
+excluded = ["PR 39 gpu_render_sched"]
+modifications = "Muyu board cells, dual-ring progress and recovery, diagnostics and import handling"
+
+[related_userland]
+pins = "pins/native-metal-v2.lock.toml"
+note = "NativeMetal, the A735 silicon reference and Mesa are separate userland inputs. Their commits do not identify the KMD."

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:00:06 +0800
+Subject: [PATCH] tu: Keep where descriptor set 0's base was recorded
+
+A driver whose set 0 is one heap for the whole process has to move it when
+it grows, while command buffers that name the old address are still being
+recorded. With the places at hand it can write the new address into them
+before it submits.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 5 +++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  | 6 ++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index f373110..7087425 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4519,6 +4519,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_fini(&cmd_buffer->cb_control_points);
++   util_dynarray_fini(&cmd_buffer->set0_base_points);
+ 
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -4618,6 +4619,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_clear(&cmd_buffer->cb_control_points);
++   util_dynarray_clear(&cmd_buffer->set0_base_points);
+ 
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -4987,6 +4989,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+ 
+    if (descriptors_state->max_sets_bound > 0) {
+       tu_cs_emit_pkt4(cs, sp_bindless_base_reg, 2 * descriptors_state->max_sets_bound);
++      util_dynarray_append(&cmd->set0_base_points, cs->cur);
+       tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(descriptors_state->set_iova),
+                        2 * descriptors_state->max_sets_bound);
+       if (CHIP == A6XX) {
+@@ -6906,6 +6909,8 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+          cmd->state.total_dispatches += secondary->state.total_dispatches;
+       }
+ 
++      util_dynarray_append_dynarray(&cmd->set0_base_points,
++                                    &secondary->set0_base_points);
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index d73a0f5..35f121d 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -731,6 +731,12 @@ struct tu_cmd_buffer
+ 
+    struct util_dynarray cb_control_points;
+ 
++   /* uint32_t *: where the streams, those of the secondaries included, hold
++    * the two words of descriptor set 0's base. Whoever moves the set can still
++    * write them until the command buffer is submitted.
++    */
++   struct util_dynarray set0_base_points;
++
+    VkCommandBufferUsageFlags usage_flags;
+ 
+    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;

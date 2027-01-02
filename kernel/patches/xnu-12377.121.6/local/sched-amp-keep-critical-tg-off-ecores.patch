@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 16:30:00 +0000
+Subject: [PATCH] sched_amp: keep THREAD_GROUP_FLAGS_CRITICAL threads off the E cluster
+
+With MAX_CPU_CLUSTERS=2 and CONFIG_SCHED_EDGE_OPT_OUT=1 in
+pexpert/pexpert/arm64/board_config.h, CONFIG_SCHED_CLUTCH and
+CONFIG_SCHED_EDGE are both 0 (osfmk/kern/sched.h:195-207), so SM8635 runs
+sched_amp (CPU0-2 in ecore_set, CPU3-7 P+X4 in pcore_set) and the
+sched_clutch_ui_critical_interactivity_floor() path from patch #157 is
+compiled out.
+
+Under sched_amp, WindowServer's THREAD_GROUP_FLAGS_CRITICAL groups (marked
+by patch #157 in work_interval.c/thread_group.c) could still execute on
+CPU0-2 E cores via three gaps:
+1. recommended_pset_type() (osfmk/kern/processor.c) did not check
+   THREAD_GROUP_FLAGS_CRITICAL before switching on tg recommendation.
+2. should_spill_to_ecores() (osfmk/kern/sched_amp_common.c) spilled
+   non-RT critical threads onto CPU0-2 under P-cluster load.
+3. sched_amp_steal_thread() (osfmk/kern/sched_amp.c) dequeued the
+   pcore_set runq head onto an idle E core without checking
+   THREAD_GROUP_FLAGS_CRITICAL.
+
+Close all three paths with lock-free thread_group_get_flags() checks
+guarded by #if CONFIG_THREAD_GROUPS.
+
+---
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..d2e45bb 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1963,6 +1963,9 @@ recommended_pset_type(thread_t thread)
+ 	}
+ 
+ 	struct thread_group *tg = thread_group_get(thread);
++	if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0) {
++		return PSET_AMP_P;
++	}
+ 	cluster_type_t recommendation = thread_group_recommendation(tg);
+ 	switch (recommendation) {
+ 	case CLUSTER_TYPE_SMP:
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index d5aa40e..b444fdf 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -506,9 +506,33 @@ sched_amp_steal_thread(processor_set_t pset)
+ 		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
+ 		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
+ 		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {
++#if CONFIG_THREAD_GROUPS
++			run_queue_t rq = &pset->pset_runq;
++			for (int queue_index = bitmap_first(rq->bitmap, NRQS);
++			    queue_index >= 0 && thread == THREAD_NULL;
++			    queue_index = bitmap_next(rq->bitmap, queue_index)) {
++				circle_queue_t queue = &rq->queues[queue_index];
++				thread_t candidate;
++
++				cqe_foreach_element(candidate, queue, runq_links) {
++					struct thread_group *tg = thread_group_get(candidate);
++					if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0) {
++						continue;
++					}
++					thread = candidate;
++					break;
++				}
++			}
++			if (thread != THREAD_NULL) {
++				run_queue_remove(rq, thread);
++				KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
++				SCHED(update_pset_load_average)(pset, 0);
++			}
++#else
+ 			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
+ 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
+ 			SCHED(update_pset_load_average)(pset, 0);
++#endif /* CONFIG_THREAD_GROUPS */
+ 		}
+ 	}
+ 
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index 2774bcb..93f497b 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -42,6 +42,7 @@
+ #include <kern/sched_rt.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/thread_group.h>
+ #include <machine/atomic.h>
+ #include <sys/kdebug.h>
+ #include <kern/clock.h>
+@@ -294,6 +295,14 @@ should_spill_to_ecores(processor_set_t nset, thread_t thread)
+ 		return false;
+ 	}
+ 
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0) {
++		/* Keep compositor/critical thread groups off the E cluster */
++		return false;
++	}
++#endif /* CONFIG_THREAD_GROUPS */
++
+ 	if ((nset->recommended_bitmask & nset->cpu_state_map[PROCESSOR_IDLE]) != 0) {
+ 		/* Don't spill if idle cores */
+ 		return false;

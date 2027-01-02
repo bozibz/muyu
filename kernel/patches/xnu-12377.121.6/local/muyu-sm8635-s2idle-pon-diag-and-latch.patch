@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 23:58:00 +0800
+Subject: [PATCH] arm64: add SM8635 s2idle PON QPNPINT/PIC diagnostics and RTC-feed latch wake
+
+Capture live PMK8550 PON (PPID 0x013) QPNPINT SET_TYPE/POL/EN/RT_STS/LATCHED_STS
+and SPMI PIC ACC_ENABLE/IRQ_STATUS state on arm and RTC ticks, expose it in
+machdep.piano_sleep, and wake immediately if PON RT_STS/LATCHED_STS bit 7 is
+asserted during an RTC feed/wake even when PIC status did not fire.
+
+SPDX-License-Identifier: APSL-2.0
+---
+--- a/osfmk/arm64/piano_pm.c	2026-12-26 23:57:50
++++ b/osfmk/arm64/piano_pm.c	2026-12-26 23:57:50
+@@ -2323,7 +2323,42 @@
+ static uint32_t piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails;
+ static struct piano_s2idle_spi_park piano_pdc_spi_park;
+ static _Atomic uint32_t piano_park_stray_spis, piano_park_stray_spi_last;
++#ifndef PIANO_QPNPINT_LATCHED_STS
++#define PIANO_QPNPINT_LATCHED_STS 0x18u
++#endif
++static int piano_spmi_read(int apid, uint8_t reg, uint8_t *value, unsigned n);
++static uint8_t piano_pon_diag_t[3], piano_pon_diag_en, piano_pon_diag_rt, piano_pon_diag_lat;
++static uint32_t piano_pon_diag_acc, piano_pon_diag_sts, piano_pon_diag_owner;
++static uint32_t piano_pon_diag_intr_hit, piano_pon_diag_lat_wake;
+ 
++static void
++piano_pon_diag_capture(bool armed_snapshot)
++{
++	if (piano_pon_apid < 0) {
++		return;
++	}
++	if (piano_spmi_cnfg != NULL) {
++		piano_pon_diag_owner = piano_spmi_cnfg[piano_pon_apid] & 7u;
++	}
++	if (armed_snapshot) {
++		(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_SET_TYPE, piano_pon_diag_t, 3u);
++		(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_EN_SET, &piano_pon_diag_en, 1u);
++	}
++	(void)piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &piano_pon_diag_rt, 1u);
++	(void)piano_spmi_read(piano_pon_apid, PIANO_QPNPINT_LATCHED_STS, &piano_pon_diag_lat, 1u);
++	if (piano_pon_chnl != NULL) {
++		piano_pon_diag_acc = piano_pon_chnl[PIANO_SPMI_PIC_ACC_ENABLE >> 2];
++		piano_pon_diag_sts = piano_pon_chnl[PIANO_SPMI_PIC_IRQ_STATUS >> 2];
++	}
++	if (piano_spmi_intr != NULL) {
++		uint32_t w = (uint32_t)piano_pon_apid >> 5;
++		uint32_t b = (uint32_t)piano_pon_apid & 31u;
++		if (w < PIANO_SPMI_MAX_WORDS && (piano_spmi_intr[w] & (1u << b)) != 0u) {
++			piano_pon_diag_intr_hit++;
++		}
++	}
++}
++
+ static int
+ piano_armcpu_spi_park_cb(void *ctx __unused, int park)
+ {
+@@ -2789,6 +2823,7 @@
+ 		    PIANO_PON_PWRKEY_IRQ_TYPE) == 0 &&
+ 		    piano_qpnpint_unmask(piano_pon_apid, piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT, NULL) == 0) {
+ 			piano_pdc_pon_armed = true;
++			piano_pon_diag_capture(true);
+ 		}
+ 		/*
+ 		 * On SM8635, the PMK8550 RTC alarm (PPID 0x062, routed via spmi0_bus PDC pin 1 -> GIC INTID 513)
+@@ -3473,15 +3508,22 @@
+ 	if (act == PIANO_SPMI_ACT_RTC_FEED || act == PIANO_SPMI_ACT_RTC_WAKE) {
+ 		piano_pdc_rtc_irqs++;
+ 		bool feed = (act == PIANO_SPMI_ACT_RTC_FEED) && piano_rtc_alarm_next(now_s);
+-		if (feed && piano_pdc_pon_armed && piano_pon_chnl != NULL &&
+-		    (piano_pon_chnl[PIANO_SPMI_PIC_IRQ_STATUS >> 2] & PIANO_PON_PWRKEY_IRQ_BIT) != 0u) {
+-			/* Power key asserted during RTC feed re-arm: wake immediately instead of sleeping. */
+-			piano_rtc_alarm_disarm();
+-			piano_pdc_pon_irqs++;
+-			piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
+-			__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
+-			__builtin_arm_isb(ISB_SY);
+-			return PIANO_WAKE_POWER_KEY;
++		if (piano_pdc_pon_armed && piano_pon_chnl != NULL) {
++			piano_pon_diag_capture(false);
++			const bool pic_pon = (piano_pon_diag_sts & PIANO_PON_PWRKEY_IRQ_BIT) != 0u;
++			const bool lat_pon = ((piano_pon_diag_rt | piano_pon_diag_lat) & PIANO_PON_PWRKEY_IRQ_BIT) != 0u;
++			if (pic_pon || lat_pon) {
++				/* Power key asserted (PIC or QPNPINT RT/LATCHED) during RTC IRQ: wake immediately. */
++				if (!pic_pon) {
++					piano_pon_diag_lat_wake++;
++				}
++				piano_rtc_alarm_disarm();
++				piano_pdc_pon_irqs++;
++				piano_qpnpint_mask_clear(piano_pon_chnl, PIANO_PON_PWRKEY_IRQ_BIT);
++				__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);
++				__builtin_arm_isb(ISB_SY);
++				return PIANO_WAKE_POWER_KEY;
++			}
+ 		}
+ 		if (feed) {
+ 			piano_pdc_rtc_feeds++;
+@@ -4456,6 +4498,15 @@
+ 		}
+ 	}
+ 	if (n < len) {
++		if (n < len) {
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++			    "; pon(a:%d o:%u t:%#x/%#x/%#x e:%#x rt:%#x lat:%#x acc:%#x sts:%#x ih:%u lw:%u)",
++			    piano_pon_apid, piano_pon_diag_owner,
++			    piano_pon_diag_t[0], piano_pon_diag_t[1], piano_pon_diag_t[2],
++			    piano_pon_diag_en, piano_pon_diag_rt, piano_pon_diag_lat,
++			    piano_pon_diag_acc, piano_pon_diag_sts,
++			    piano_pon_diag_intr_hit, piano_pon_diag_lat_wake));
++		}
+ 		if (piano_sleep_vx == 0u) {
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=off"));
+ 		} else if (piano_sys_pm_vx == NULL) {

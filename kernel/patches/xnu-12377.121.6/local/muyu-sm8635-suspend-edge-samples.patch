@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: capture stable sleep counters and command edges at CPU park
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_sleep_trace.h b/osfmk/arm64/piano_sleep_trace.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/piano_sleep_trace.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: APSL-2.0
++ * Optional, bounded diagnostic reads around the s2idle loop on SM8635.
++ * No hardware writes and no memory allocation.
++ */
++#ifndef _ARM64_PIANO_SLEEP_TRACE_H_
++#define _ARM64_PIANO_SLEEP_TRACE_H_
++
++#include "piano_rpmh.h"
++#include "piano_rpmh_stats.h"
++#include "piano_pm_blockers.h"
++
++enum { PIANO_TRACE_TCS = PIANO_RPMH_SLEEP_TCS_CNT + PIANO_RPMH_WAKE_TCS_CNT };
++struct piano_cmd_sample {
++	uint32_t msg, addr, data, status;
++};
++
++struct piano_bank_sample {
++	uint32_t enable;
++	struct piano_cmd_sample cmd[PIANO_RPMH_MAX_NCPT];
++};
++
++struct piano_bank_delta {
++	uint32_t comparable, issued, complete, retained, uncertain;
++};
++
++/* Only accept a newly set completion bit accompanied by the issued bit.
++ * Unchanged bits cannot attribute a command to this suspend. The result
++ * describes CMD_STATUS edges, not physical residency or a fresh IRQ. */
++static inline struct piano_bank_delta
++piano_bank_compare(const struct piano_bank_sample *pre, const struct piano_bank_sample *post)
++{
++	struct piano_bank_delta r = { 0 };
++	const uint32_t issued = 1u << 8;
++	const uint32_t complete = PIANO_RSC_CMD_STATUS_COMPL;
++	const uint32_t both = issued | complete;
++	const uint32_t active = pre->enable | post->enable;
++	if (pre->enable == UINT32_MAX || post->enable == UINT32_MAX) {
++		r.uncertain = active;
++		return r;
++	}
++	for (uint32_t i = 0; i < PIANO_RPMH_MAX_NCPT; i++) {
++		const uint32_t bit = 1u << i;
++		if (!(pre->enable & post->enable & bit)) {
++			continue;
++		}
++		const struct piano_cmd_sample *a = &pre->cmd[i], *b = &post->cmd[i];
++		if (!a->addr || a->addr == UINT32_MAX || a->data == UINT32_MAX ||
++		    (a->msg & ~PIANO_RSC_CMD_MSGID_RESP) != (PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE) ||
++		    a->msg != b->msg || a->addr != b->addr || a->data != b->data ||
++		    a->status == UINT32_MAX || b->status == UINT32_MAX) {
++			continue;
++		}
++		r.comparable |= bit;
++		if (!(a->status & issued) && (b->status & issued)) {
++			r.issued |= bit;
++		}
++		if ((b->status & both) == both) {
++			if (!(a->status & complete)) {
++				r.complete |= bit;
++			} else {
++				r.retained |= bit;
++			}
++		}
++	}
++	r.uncertain = active & ~r.complete;
++	return r;
++}
++
++struct piano_raw_stat {
++	uint32_t tag, count;
++	uint64_t entered, exited, accumulated;
++	bool valid;
++};
++
++/* Each sample uses two identical full records. If the producer keeps
++ * updating, return unavailable rather than using the last torn sample. */
++static inline struct piano_raw_stat
++piano_trace_read_stat(piano_rpmh_stats_rd32_fn rd, void *ctx, uint32_t offset, uint32_t size)
++{
++	struct piano_raw_stat s = { 0 };
++	if (!rd || (offset & 3u) || offset > size || size - offset < 32u) {
++		return s;
++	}
++	uint32_t words[8];
++	for (uint32_t attempt = 0; attempt < 3u; ++attempt) {
++		for (uint32_t i = 0; i < 8u; i++) {
++			words[i] = rd(ctx, offset + i * 4u);
++		}
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++		bool stable = true;
++		for (uint32_t i = 0; i < 8u; i++) {
++			if (rd(ctx, offset + i * 4u) != words[i]) {
++				stable = false;
++				break;
++			}
++		}
++		if (stable) {
++			s.tag = words[0];
++			s.count = words[1];
++			s.entered = ((uint64_t)words[3] << 32) | words[2];
++			s.exited = ((uint64_t)words[5] << 32) | words[4];
++			s.accumulated = ((uint64_t)words[7] << 32) | words[6];
++			s.valid = s.tag != UINT32_MAX && s.count != UINT32_MAX &&
++			    s.entered != UINT64_MAX && s.exited != UINT64_MAX && s.accumulated != UINT64_MAX;
++			break;
++		}
++	}
++	return s;
++}
++#endif
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -70,6 +70,7 @@
+ #include <console/serial_protos.h>
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_rpmh_stats.h>
++#include <arm64/piano_sleep_trace.h>
+ #include <arm64/piano_sys_pm_vx.h>
+ #include <arm64/piano_pdc.h>
+ #include <IOKit/IOReturn.h>
+@@ -979,6 +980,106 @@
+ 	printf("%s\n", line);
+ }
+ 
++/* No lookup, allocation or formatting while secondary CPUs are frozen. */
++#define PIANO_TRACE_SMEM_COUNT 3u /* APSS, ADSP, ADSP island in piano_smem_subsystems */
++#define PIANO_TRACE_COUNT (PIANO_TRACE_SMEM_COUNT + PIANO_RPMH_STATS_DOMAIN_COUNT)
++struct piano_trace_edge {
++	uint64_t start, end;
++	struct piano_raw_stat stat[PIANO_TRACE_COUNT];
++	struct piano_bank_sample bank[PIANO_TRACE_TCS];
++};
++static struct piano_trace_edge piano_trace[2];
++static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
++static uint32_t piano_trace_frequency;
++
++static uint32_t
++piano_trace_smem_rd(void *ctx __unused, uint32_t offset)
++{
++	return piano_smem_rd32(piano_smem, offset);
++}
++
++static uint32_t
++piano_trace_rpmh_rd(void *ctx __unused, uint32_t offset)
++{
++	return piano_rpmh_stats[offset >> 2];
++}
++
++static uint32_t
++piano_trace_location(unsigned i)
++{
++	if (i < PIANO_RPMH_STATS_DOMAIN_COUNT) {
++		uint32_t slot = __atomic_load_n(&piano_rpmh_stats_cache.slot[i], __ATOMIC_ACQUIRE);
++		const uint32_t off = slot & PIANO_RPMH_STATS_SLOT_OFFMASK;
++		if (piano_rpmh_stats && (slot & PIANO_RPMH_STATS_SLOT_VALID) &&
++		    piano_rpmh_stats_offset_valid(off, PIANO_RPMH_STATS_SIZE)) {
++			return off;
++		}
++	} else {
++		const struct piano_smem_subsys_desc *d = &piano_smem_subsystems[i - PIANO_RPMH_STATS_DOMAIN_COUNT];
++		uint32_t off = 0, size = 0;
++		if (piano_smem && piano_smem_lookup_item(piano_smem, PIANO_SMEM_SIZE, d->pid, d->item, &off, &size) &&
++		    size >= 32u && !(off & 3u) && piano_smem_fits(off, 32u, PIANO_SMEM_SIZE)) {
++			return off;
++		}
++	}
++	return UINT32_MAX;
++}
++
++static void
++piano_trace_prepare(void)
++{
++	if (!piano_sleep_vx) {
++		return;
++	}
++	piano_trace_frequency = (uint32_t)__builtin_arm_rsr64("CNTFRQ_EL0");
++	for (unsigned i = 0; i < PIANO_TRACE_COUNT; ++i) {
++		piano_trace_offsets[i] = piano_trace_location(i);
++	}
++}
++
++static void
++piano_trace_sample(bool wake)
++{
++	if (!piano_sleep_vx) {
++		return;
++	}
++	struct piano_trace_edge *edge = &piano_trace[wake ? 1 : 0];
++	edge->start = piano_counter();
++	for (unsigned i = 0; i < PIANO_TRACE_COUNT; ++i) {
++		const uint32_t off = piano_trace_offsets[i];
++		const bool rpmh = i < PIANO_RPMH_STATS_DOMAIN_COUNT;
++		struct piano_raw_stat s = piano_trace_read_stat(rpmh ? piano_trace_rpmh_rd : piano_trace_smem_rd,
++		    NULL, off, rpmh ? PIANO_RPMH_STATS_SIZE : PIANO_SMEM_SIZE);
++		if (rpmh && s.valid) {
++			uint32_t dom = 0;
++			s.valid = piano_rpmh_stats_tag_to_domain(s.tag, &dom) && dom == i;
++		}
++		edge->stat[i] = s;
++	}
++	if (piano_rsc_drv2 != NULL) {
++		for (unsigned i = 0; i < PIANO_TRACE_TCS; ++i) {
++			const uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE + i;
++			struct piano_bank_sample *bank = &edge->bank[i];
++			bank->enable = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++			if ((bank->enable >> piano_rpmh_ncpt) != 0u) {
++				bank->enable = UINT32_MAX;
++				continue;
++			}
++			for (uint32_t j = 0; j < piano_rpmh_ncpt; ++j) {
++				if (!(bank->enable & (1u << j))) {
++					continue;
++				}
++				struct piano_cmd_sample *cmd = &bank->cmd[j];
++				cmd->msg = piano_rsc_rd32(piano_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_MSGID));
++				cmd->addr = piano_rsc_rd32(piano_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_ADDR));
++				cmd->data = piano_rsc_rd32(piano_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_DATA));
++				cmd->status = piano_rsc_rd32(piano_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_STATUS));
++			}
++		}
++	}
++	edge->end = piano_counter();
++}
++
+ /* Only publish a completed wake. A contended reader cannot delay resume;
+  * check the suspend number. Formatting never runs in the frozen CPU loop. */
+ static _Atomic uint32_t piano_votes_busy;
+@@ -1018,6 +1119,42 @@
+ 	const size_t used = piano_rpmh_append_str(buf, len, 0, text);
+ 	os_atomic_store(&piano_votes_busy, 0u, release);
+ 	return used;
++}
++
++static void
++piano_trace_emit(size_t *used)
++{
++	static const char *const names[] = { "aosd", "cxsd", "ddr" };
++	char text[240];
++	const struct piano_trace_edge *a = &piano_trace[0], *b = &piano_trace[1];
++	(void)snprintf(text, sizeof(text), "boundary hz=%u entry=%llu,%llu wake=%llu,%llu",
++	    piano_trace_frequency, a->start, a->end, b->start, b->end);
++	piano_votes_append(used, text);
++	for (unsigned i = 0; i < PIANO_TRACE_COUNT; ++i) {
++		const char *name = i < PIANO_RPMH_STATS_DOMAIN_COUNT ? names[i] :
++		    piano_smem_subsystems[i - PIANO_RPMH_STATS_DOMAIN_COUNT].name;
++		const struct piano_raw_stat *x = &a->stat[i], *y = &b->stat[i];
++		if (piano_trace_offsets[i] == UINT32_MAX || piano_trace_location(i) != piano_trace_offsets[i] ||
++		    !x->valid || !y->valid || x->tag != y->tag) {
++			(void)snprintf(text, sizeof(text), "boundary %s unavailable", name);
++		} else {
++			(void)snprintf(text, sizeof(text), "boundary %s off=%#x entry=%u,%llu,%llu,%llu wake=%u,%llu,%llu,%llu",
++			    name, piano_trace_offsets[i], x->count, x->entered, x->exited, x->accumulated,
++			    y->count, y->entered, y->exited, y->accumulated);
++		}
++		piano_votes_append(used, text);
++	}
++	if (piano_rsc_drv2 == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < PIANO_TRACE_TCS; ++i) {
++		const struct piano_bank_delta delta = piano_bank_compare(&a->bank[i], &b->bank[i]);
++		(void)snprintf(text, sizeof(text),
++		    "edge tcs%u en=%#x/%#x comparable=%#x issued=%#x fresh=%#x retained=%#x unknown=%#x",
++		    PIANO_RPMH_SLEEP_TCS_BASE + i, a->bank[i].enable, b->bank[i].enable,
++		    delta.comparable, delta.issued, delta.complete, delta.retained, delta.uncertain);
++		piano_votes_append(used, text);
++	}
+ }
+ 
+ static void
+@@ -1039,6 +1176,7 @@
+ 		}
+ 	}
+ 	piano_votes_append(&used, piano_vote_loop);
++	piano_trace_emit(&used);
+ 	for (unsigned edge = 0; edge < 2; edge++) {
+ 		for (unsigned i = 0; i < PIANO_SMEM_SUBSYS_COUNT; i++) {
+ 			if (piano_vote_smem[edge][i][0]) {
+@@ -4301,6 +4439,7 @@
+ 		    (piano_sleep_max_s != 0u && piano_sleep_timer_s == piano_sleep_max_s) ? "piano-sleep-max" : "scheduled");
+ 	}
+ 	piano_rpmh_log("entry", n);
++	piano_trace_prepare();
+ 
+ 	uint64_t s_ent0[PIANO_IDLE_LEVELS];
+ 	for (int sl = 0; sl < PIANO_IDLE_LEVELS; sl++) {
+@@ -4443,6 +4582,7 @@
+ 	if (!pc->ready) {
+ 		piano_idle_cpu_setup(cdp, pc);
+ 	}
++	piano_trace_sample(false);
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = piano_counter();
+@@ -4454,6 +4594,7 @@
+ 	bool ipi = false;
+ 	int reason = piano_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
+ 	const uint64_t cnt1 = piano_counter();
++	piano_trace_sample(true);
+ 	const uint64_t lvl_ent = pc->entries[level] - lvl_ent0;
+ 	const uint64_t lvl_den = pc->denied[level] - lvl_den0;
+ 	const uint64_t lvl_rej = pc->rejected[level] - lvl_rej0;

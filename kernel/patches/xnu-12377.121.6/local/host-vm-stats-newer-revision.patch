@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:30:00 +0800
+Subject: [PATCH] vm: take macOS 27.3's HOST_VM_INFO64 count as a newer revision
+
+macOS 27.3's libraries (sysmond, top, vm_stat) ask host_statistics64(HOST_VM_INFO64) for 104 integer_t's, a revision of
+vm_statistics64 newer than this kernel's 62. That is the in/out count working as designed: the kernel fills the fields it
+has and returns its own count, as it does for older callers. The warning is meant for callers that pass a byte count; it
+now fires above the newest revision a 27.3 caller asks for instead of on every 27.3 caller.
+
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -828,17 +828,19 @@
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	/* The HOST_VM_INFO64 count of macOS 27.3's libraries: a newer revision, of which this kernel fills its own part. */
++	const mach_msg_type_number_t newest_user_count = 104;
++	if (*count > newest_user_count) {
+ 		vm_log_error("host_statistics64() count is larger than expected "
+-		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++		    "(actual:%u > %u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+ 		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+ 		    "used as shorthand.\n",
+-		    *count, HOST_VM_INFO64_COUNT,
++		    *count, newest_user_count,
+ 		    task_best_name(current_task()), task_pid(current_task()));
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+-		    uint, HOST_VM_INFO64_COUNT);
++		    uint, newest_user_count);
+ 	}
+ 
+ 	if (*count < HOST_VM_INFO64_REV0_COUNT) {

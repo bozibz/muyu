@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: sample DSPPM clients and SysMon bandwidth on muyu sleep
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_sleep_trace.h b/osfmk/arm64/piano_sleep_trace.h
+--- a/osfmk/arm64/piano_sleep_trace.h
++++ b/osfmk/arm64/piano_sleep_trace.h
+@@ -238,4 +238,101 @@
+ 	s->valid = true;
+ 	piano_channel_sample(s, rd, false);
+ }
++
++/*
++ * Cliffs ADSP telemetry exposed by the stock adsp_sleepmon driver. SMEM
++ * items are located by owner/number before parking, never by a fixed PA.
++ * DSPPM (624) lists active clients. SysMon (634) is a stream of sized
++ * features, including the clock and bandwidth event under feature 2.
++ */
++struct piano_dsp_map {
++	uint32_t clients, event, header;
++};
++
++struct piano_dsp_row {
++	uint64_t tick;
++	uint32_t active[13], q6[8];
++	bool active_valid, q6_valid;
++};
++
++static inline bool
++piano_dsp_item(const volatile uint32_t *ram, uint32_t size, uint32_t off, uint32_t bytes)
++{
++	return ram && off && !(off & 3u) && piano_smem_fits(off, bytes, size);
++}
++
++static inline uint32_t
++piano_dsp_event(const volatile uint32_t *ram, uint32_t size, uint32_t pos, uint32_t bytes,
++    uint32_t *header)
++{
++	*header = 0u;
++	if (!piano_dsp_item(ram, size, pos, bytes)) {
++		return 0u;
++	}
++	for (unsigned i = 0; i < 32u && bytes >= 4u; ++i) {
++		const uint32_t h = piano_smem_rd32(ram, pos);
++		const uint32_t len = (h >> 16) & 0xfffu;
++		if (len < 4u || (len & 3u) || len > bytes) {
++			return 0u;
++		}
++		if ((h >> 28) == 2u) {
++			if (len < 36u) {
++				return 0u;
++			}
++			*header = h;
++			return pos + 4u;
++		}
++		pos += len;
++		bytes -= len;
++	}
++	return 0u;
++}
++
++static inline struct piano_dsp_map
++piano_dsp_lookup(const volatile uint32_t *ram, uint32_t size)
++{
++	struct piano_dsp_map map = { 0 };
++	uint32_t off, bytes;
++	if (ram && piano_smem_lookup_item(ram, size, 2, 624, &off, &bytes) &&
++	    bytes >= 52u && piano_dsp_item(ram, size, off, bytes)) {
++		map.clients = off;
++	}
++	if (ram && piano_smem_lookup_item(ram, size, 2, 634, &off, &bytes)) {
++		map.event = piano_dsp_event(ram, size, off, bytes, &map.header);
++	}
++	return map;
++}
++
++/* No speculative wider accesses. Reject two different copies, including
++ * torn 64-bit counters. An absent record must not look like a zero vote. */
++static inline bool
++piano_dsp_stable(const volatile uint32_t *ram, uint32_t size, uint32_t off, uint32_t *dst, uint32_t words)
++{
++	if (!words || words > 13u || !piano_dsp_item(ram, size, off, words * 4u)) {
++		return false;
++	}
++	uint32_t all = UINT32_MAX;
++	for (unsigned i = 0; i < words; ++i) {
++		dst[i] = piano_smem_rd32(ram, off + i * 4u);
++		all &= dst[i];
++	}
++	for (unsigned i = 0; i < words; ++i) {
++		if (piano_smem_rd32(ram, off + i * 4u) != dst[i]) {
++			return false;
++		}
++	}
++	return all != UINT32_MAX;
++}
++
++static inline void
++piano_dsp_record(const volatile uint32_t *ram, uint32_t size, const struct piano_dsp_map *map,
++    struct piano_dsp_row *row, uint64_t tick)
++{
++	row->tick = tick;
++	row->active_valid = piano_dsp_stable(ram, size, map->clients, row->active, 13u);
++	row->q6_valid = map->event >= 4u && piano_dsp_item(ram, size, map->event, 32u) &&
++	    (map->header >> 28) == 2u && piano_smem_rd32(ram, map->event - 4u) == map->header &&
++	    piano_dsp_stable(ram, size, map->event, row->q6, 8u) &&
++	    piano_smem_rd32(ram, map->event - 4u) == map->header;
++}
+ #endif
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -432,6 +432,7 @@
+ static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static bool piano_sleep_dsp_trace;            /* muyu-adsp-trace=1, read-only SMEM */
+ static bool piano_sleep_mc0;                  /* muyu-rpmh-mc0-test=1, only suspend #2 */
+ static bool piano_sleep_aop7;                 /* muyu-aop-events=1, diagnostic only */
+ static bool piano_sleep_drv_trace;            /* muyu-rpmh-trace=1, requires piano-sleep-vx=1 */
+@@ -498,6 +499,10 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-rpmh-trace", &v, sizeof(v))) {
+ 		piano_sleep_drv_trace = piano_sleep_vx && v == 1u;
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-adsp-trace", &v, sizeof(v))) {
++		piano_sleep_dsp_trace = piano_sleep_drv_trace && v == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-aop-events", &v, sizeof(v))) {
+@@ -1165,6 +1170,27 @@
+ static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
+ static uint32_t piano_trace_frequency;
+ 
++/* One pair of edge samples plus at most fourteen existing CPU returns. */
++#define PIANO_DSP_ROWS 16u
++static struct piano_dsp_map piano_dsp_map;
++static struct piano_dsp_row piano_dsp_rows[PIANO_DSP_ROWS];
++static unsigned piano_dsp_nrows;
++
++static void
++piano_dsp_sample(bool edge)
++{
++	if (!piano_sleep_dsp_trace || piano_trace_frequency != 19200000u ||
++	    piano_dsp_nrows >= PIANO_DSP_ROWS - (edge ? 0u : 1u)) {
++		return;
++	}
++	const uint64_t now = piano_counter();
++	if (!edge && (!piano_dsp_nrows ||
++	    now - piano_dsp_rows[piano_dsp_nrows - 1u].tick < 4u * 19200000u)) {
++		return;
++	}
++	piano_dsp_record(piano_smem, PIANO_SMEM_SIZE, &piano_dsp_map, &piano_dsp_rows[piano_dsp_nrows++], now);
++}
++
+ /* OS4.0.4.0 AOP service log. XblRamdump.elf identifies MSGRAM7 as
+  * 0xc370000+0x400. The RV32 writer stores 59 timestamp/tag/value records,
+  * followed by unrelated state. Only report recognized power events. */
+@@ -1322,6 +1348,10 @@
+ 		return;
+ 	}
+ 	piano_trace_frequency = (uint32_t)__builtin_arm_rsr64("CNTFRQ_EL0");
++	if (piano_sleep_dsp_trace) {
++		piano_dsp_nrows = 0;
++		piano_dsp_map = piano_dsp_lookup(piano_smem, PIANO_SMEM_SIZE);
++	}
+ 	for (unsigned i = 0; i < PIANO_TRACE_COUNT; ++i) {
+ 		piano_trace_offsets[i] = piano_trace_location(i);
+ 	}
+@@ -1474,6 +1504,37 @@
+ }
+ 
+ static void
++piano_dsp_emit(size_t *used)
++{
++	char text[224];
++	(void)snprintf(text, sizeof(text), "dsp-power rows=%u clients=%#x event=%#x feature=%#x",
++	    piano_dsp_nrows, piano_dsp_map.clients, piano_dsp_map.event, piano_dsp_map.header);
++	piano_votes_append(used, text);
++	for (unsigned i = 0; i < piano_dsp_nrows; ++i) {
++		const struct piano_dsp_row *row = &piano_dsp_rows[i];
++		const uint32_t *p = row->active;
++		if (row->active_valid) {
++			(void)snprintf(text, sizeof(text),
++			    "dsppm %u t=%llu ver=%u lat=%u ts=%u pd=%u/%u,%u/%u,%u/%u,%u/%u,%u/%u", i,
++			    (unsigned long long)row->tick, p[0], p[1], p[2], p[3], p[4], p[5], p[6],
++			    p[7], p[8], p[9], p[10], p[11], p[12]);
++		} else {
++			(void)snprintf(text, sizeof(text), "dsppm %u t=%llu unavailable", i, (unsigned long long)row->tick);
++		}
++		piano_votes_append(used, text);
++		const uint32_t *q = row->q6;
++		if (row->q6_valid) {
++			(void)snprintf(text, sizeof(text), "q6-event %u clk=%u ab=%llu ib=%llu lat=%u ts=%llu",
++			    i, q[0], ((unsigned long long)q[2] << 32) | q[1],
++			    ((unsigned long long)q[4] << 32) | q[3], q[5], ((unsigned long long)q[7] << 32) | q[6]);
++		} else {
++			(void)snprintf(text, sizeof(text), "q6-event %u unavailable", i);
++		}
++		piano_votes_append(used, text);
++	}
++}
++
++static void
+ piano_channel_emit(size_t *used)
+ {
+ 	const struct piano_channel_trace *s = &piano_drv_trace;
+@@ -1564,6 +1625,9 @@
+ 	piano_trace_emit(&used);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_emit(&used);
++		if (piano_sleep_dsp_trace) {
++			piano_dsp_emit(&used);
++		}
+ 		if (piano_sleep_mc0) {
+ 			(void)snprintf(line, sizeof(line),
+ 			    "mc0-test staged=%u checked=%u restored=%u enable=%#x wake=%#x",
+@@ -4538,6 +4602,9 @@
+ 		}
+ 		if (piano_sleep_drv_trace) {
+ 			piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, false);
++			if (piano_sleep_dsp_trace) {
++				piano_dsp_sample(false);
++			}
+ 			if (piano_sleep_aop7) {
+ 				piano_aop_scan(false);
+ 			}
+@@ -4997,6 +5064,9 @@
+ 	piano_trace_sample(false);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_start(&piano_drv_trace, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
++		if (piano_sleep_dsp_trace) {
++			piano_dsp_sample(true);
++		}
+ 		if (piano_sleep_aop7) {
+ 			piano_aop_scan(true);
+ 		}
+@@ -5014,6 +5084,9 @@
+ 	const uint64_t cnt1 = piano_counter();
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, true);
++		if (piano_sleep_dsp_trace) {
++			piano_dsp_sample(true);
++		}
+ 		if (piano_sleep_aop7) {
+ 			piano_aop_scan(false);
+ 		}

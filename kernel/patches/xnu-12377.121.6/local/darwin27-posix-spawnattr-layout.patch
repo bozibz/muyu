@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:46:25 +0800
+Subject: [PATCH] bsd: align _posix_spawnattr to Darwin 27 8-byte ABI and
+ preserve BCM2837 kqworkloop no-op
+
+Clean-room APSL-2.0 fix for the Darwin 27 _posix_spawnattr binary layout.
+
+Darwin 27 (macOS 27.3 / 26C5035r) inserted two fields after psa_sec_flags
+(offset 0xaa) before psa_crash_count:
+  - uint32_t psa_task_security_policy at offset 0xac
+  - uint8_t  psa_use_sanitizers       at offset 0xb0 (+3 bytes alignment pad)
+
+This shifts psa_crash_count (0xac -> 0xb4), psa_throttle_timeout (0xb0 -> 0xb8),
+psa_kqworkloop_soft_limit (0xb4 -> 0xbc), psa_kqworkloop_hard_limit (0xb8 -> 0xc0),
+psa_conclave_mem_limit (0xbc -> 0xc4), and the copyin boundary psa_ports
+(0xc0 -> 0xc8).
+
+Stock Darwin 27.3 (mac17j 26C5035r) and Darwin 27.0 (VMAPPLE) compile with
+CONFIG_PROC_RESOURCE_LIMITS=0 and therefore never read px_sa+0xbc/0xc0 or call
+proc_set_kqworkloop_limits(). Because our BCM2837 kernel compiles with
+CONFIG_PROC_RESOURCE_LIMITS=1, removing droidvm/0011's #ifdef BCM2837 no-op
+caused Darwin 27 launchd values at 0xbc/0xc0 to trigger
+kqworkloop_check_limit_exceeded() -> fatal-port SIGKILL on system daemons
+(mDNSResponder, sshd, opendirectoryd, etc.).
+
+Changes:
+- Add psa_task_security_policy and psa_use_sanitizers to struct _posix_spawnattr
+  with compile-time _Static_assert checks on all shifted offsets.
+- Zero px_sa.psa_sec_flags after copyin() so XNU 12377 exec_config_sec() never
+  misreads unrelated Darwin 27 bytes at 0xaa as POSIX_SPAWN_SECFLAG_* flags.
+- Preserve droidvm/0011's #ifdef BCM2837 no-op (KQWL_LIMIT_SENTINEL) in
+  proc_set_kqworkloop_limits() to match stock macOS 26C5035r's
+  CONFIG_PROC_RESOURCE_LIMITS=0 behavior, and update its inline comment to
+  document why it remains required even after the 0xc8 layout fix.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index d240fcf..49afde2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4434,6 +4434,26 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 
+ 	struct exec_port_actions port_actions = { };
+ 	vm_size_t px_sa_offset = offsetof(struct _posix_spawnattr, psa_ports);
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_launch_type) == 0xa8,
++	    "Darwin 27 psa_launch_type offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_sec_flags) == 0xaa,
++	    "Darwin 27 psa_sec_flags offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_task_security_policy) == 0xac,
++	    "Darwin 27 psa_task_security_policy offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_use_sanitizers) == 0xb0,
++	    "Darwin 27 psa_use_sanitizers offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_crash_count) == 0xb4,
++	    "Darwin 27 psa_crash_count offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_throttle_timeout) == 0xb8,
++	    "Darwin 27 psa_throttle_timeout offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_kqworkloop_soft_limit) == 0xbc,
++	    "Darwin 27 psa_kqworkloop_soft_limit offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_kqworkloop_hard_limit) == 0xc0,
++	    "Darwin 27 psa_kqworkloop_hard_limit offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_conclave_mem_limit) == 0xc4,
++	    "Darwin 27 psa_conclave_mem_limit offset mismatch");
++	_Static_assert(offsetof(struct _posix_spawnattr, psa_ports) == 0xc8,
++	    "Darwin 27 psa_ports copyin size mismatch");
+ 	task_t old_task = current_task();
+ 	task_t new_task = NULL;
+ 	boolean_t should_release_proc_ref = FALSE;
+@@ -4531,6 +4551,13 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 				goto bad;
+ 			}
+ 
++			/*
++			 * Darwin 27 userspace does not populate XNU 12377 psa_sec_flags at
++			 * offset 0xaa; zero it so exec_config_sec() never misinterprets
++			 * unrelated Darwin 27 bytes at 0xaa as POSIX_SPAWN_SECFLAG_* bits.
++			 */
++			px_sa.psa_sec_flags = 0;
++
+ 			imgp->ip_px_sa = &px_sa;
+ 		}
+ 		if (px_args.file_actions_size != 0) {
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index ad9bee5..8f563b3 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -5461,7 +5461,15 @@ proc_set_kqworkloop_limits(proc_t p, int soft_limit, int hard_limit)
+ 	lck_mtx_lock_spin_always(&fdp->fd_kqhashlock);
+ 
+ #ifdef BCM2837
+-	/* port: launchd's kqworkloop limits (opendirectoryd: 3 soft, 10 hard) kill daemons that allocate a normal number of workloops: no limits */
++	/*
++	 * Preserve droidvm/0011's no-op even with the Darwin 27 0xc8
++	 * _posix_spawnattr layout fixed: stock Darwin 27.3 (26C5035r) and
++	 * VMAPPLE compile with CONFIG_PROC_RESOURCE_LIMITS=0 and never enforce
++	 * px_sa+0xbc/0xc0 kqworkloop limits, whereas BCM2837 compiles with
++	 * CONFIG_PROC_RESOURCE_LIMITS=1 and would otherwise SIGKILL system
++	 * daemons (mDNSResponder, sshd, opendirectoryd, etc.) on Darwin 27
++	 * launchd values at 0xbc/0xc0.
++	 */
+ 	(void)soft_limit;
+ 	(void)hard_limit;
+ 	fdp->kqwl_dyn_soft_limit = KQWL_LIMIT_SENTINEL;
+diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
+index 4586f29..38eb96d 100644
+--- a/bsd/sys/spawn_internal.h
++++ b/bsd/sys/spawn_internal.h
+@@ -250,7 +250,9 @@ typedef struct _posix_spawnattr {
+ 	int             psa_dataless_iopolicy;   /* materialize dataless iopolicy parameter */
+ 	uint64_t        psa_crash_behavior_deadline; /* crash behavior deadline */
+ 	uint8_t         psa_launch_type;         /* type of launch for launch constraint enforcement */
+-	uint16_t        psa_sec_flags;           /* flags for task_sec */
++	uint16_t        psa_sec_flags;           /* flags for task_sec (unused in Darwin 27; cleared on copyin) */
++	uint32_t        psa_task_security_policy; /* Darwin 27 task security policy (offset 0xac) */
++	uint8_t         psa_use_sanitizers;      /* Darwin 27 sanitizer selector (offset 0xb0, 3B trailing pad) */
+ 
+ 	/* For exponential backoff */
+ 	uint32_t        psa_crash_count;

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 09:31:33 +0800
+Subject: [PATCH] arm64: fix mixed16k ml_io_unmap/io_map rounding and
+ idle-compress subbatch
+
+Align addr/addr+sz in ml_io_unmap() to PAGE_SIZE (avoiding panics on
+4 KiB unmaps such as piano_pm.c under 16 KiB pages), advance
+virtual_space_start by alloc_size (round_page(size + start_offset)) in
+early io_map(), and define VM_IDLE_COMPRESS_SUBBATCH_PAGES by bytes
+(16 MiB / PAGE_SIZE) rather than hardcoded 4096 pages.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+index f81176e..720bbd4 100644
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -89,7 +89,7 @@ io_map(
+ 		virtual_space_start = round_page(virtual_space_start);
+ 
+ 		start = virtual_space_start;
+-		virtual_space_start += round_page(size);
++		virtual_space_start += alloc_size;
+ 
+ 		assert(flags == VM_WIMG_WCOMB || flags == VM_WIMG_IO);
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 6c0d70a..03572fa 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3390,8 +3390,13 @@ ml_io_map_wcomb(
+ void
+ ml_io_unmap(vm_offset_t addr, vm_size_t sz)
+ {
+-	pmap_remove(kernel_pmap, addr, addr + sz);
+-	kmem_free(kernel_map, addr, sz);
++	if (sz == 0) {
++		return;
++	}
++	vm_offset_t start = trunc_page(addr);
++	vm_offset_t end = round_page(addr + sz);
++	pmap_remove(kernel_pmap, start, end);
++	kmem_free(kernel_map, start, end - start);
+ }
+ 
+ vm_map_address_t
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 41c265d..f48d9e8 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -6021,7 +6021,7 @@ vm_pageout(void)
+  * Gated strictly default OFF via boot-arg vm-idle-compress=1 because this tree enables
+  * ENCRYPTED_SWAP=1; enable only for CP3 A/B evaluation.
+  */
+-#define VM_IDLE_COMPRESS_SUBBATCH_PAGES 4096u
++#define VM_IDLE_COMPRESS_SUBBATCH_PAGES ((16u * 1024u * 1024u) / PAGE_SIZE)
+ #define VM_IDLE_COMPRESS_BACKOFF_STREAK 12u
+ 
+ static uint32_t vm_idle_compress_enabled = 0;

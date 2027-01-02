@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:32:34 +0800
+Subject: [PATCH] ir3: Let shaders count to eight samples
+
+The driver takes images of eight samples from A7XX on, but NIR was told that
+no texture has more than four, and drops the code for what is beyond.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_compiler.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -177,7 +177,7 @@ static const nir_shader_compiler_options ir3_base_options = {
+    .force_indirect_unrolling_sampler = true,
+    .lower_uniforms_to_ubo = true,
+    .max_unroll_iterations = 32,
+-   .max_samples = 4,
++   .max_samples = 8,
+ 
+    /* Not actually supported but we want fmulz to be produced and then be
+     * lowered with the abs min pattern since we have free abs on min.

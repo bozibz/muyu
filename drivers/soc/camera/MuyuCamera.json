@@ -1,0 +1,30 @@
+{
+  "copyright": "Copyright © 2026 UniXNU contributors",
+  "name": "MuyuCamera",
+  "bundle": "com.unixnu.driver.MuyuCamera",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuCamera/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.driver.usb.AppleUSBCommon": "1.0",
+    "com.apple.iokit.IOUSBHostFamily": "1.2",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.unixnu.driver.MuyuGpu": "1.0.0"
+  },
+  "personalities": {
+    "MuyuCamera": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuCamera",
+      "IOClass": "MuyuCamera",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 50,
+      "IOMatchCategory": "MuyuCamera"
+    }
+  }
+}

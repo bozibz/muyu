@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 17:10:00 +0800
+Subject: [PATCH] iokit: disable IOALLOCDEBUG and IOMATCHDEBUG in Makefile.template
+
+Unconditionally setting -DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1 in
+iokit/conf/Makefile.template propagates into IOKit and all 29 C++ kexts
+(via IOPlatformExpert.cpo.json). Under IOALLOCDEBUG=1, every IOMalloc/IOFree/
+IOBufferMemoryDescriptor allocation executes OSAddAtomicLong on a single
+global debug_iomalloc_size cache line across all 8 cores, while IOMATCHDEBUG=1
+compiles 14 diagnostic blocks into IOService.cpp.
+
+Set -DIOMATCHDEBUG=0 -DIOALLOCDEBUG=0 while keeping the macro names defined
+so #ifdef IOALLOCDEBUG header guards remain intact and debug_iomalloc_size
+stays linked cleanly. Also guard the unguarded debugFlags verbose match log
+block in IOService::probeCandidates() with #if IOMATCHDEBUG so compilation
+succeeds cleanly with -DIOMATCHDEBUG=0.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 1111111..2222222 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -4157,6 +4157,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 		familyMatches = NULL;
+ 	}
+ 
++#if IOMATCHDEBUG
+ 	if ((debugFlags & kIOLogMatch) && iokit_print_verbose_match_logs && startDict != NULL) {
+ 		IOLog("%s(0x%qx): %u categories\n", getName(), getRegistryEntryID(), startList->getCount());
+ 		startDict->iterateObjects(^(const OSSymbol *key, OSObject *value) {
+@@ -4176,6 +4177,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 			return false;
+ 		});
+ 	}
++#endif
+ 
+ 	// start the best (until success) of each category
+ 
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 4b8c4e4..b9f2c10 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -17,7 +17,7 @@ include $(MakeInc_def)
+ # XXX: CFLAGS
+ #
+ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE		\
+-	-DIOKIT_KERNEL_PRIVATE -DDRIVERKIT_PRIVATE=1 -DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1 -DPRIVATE_WIFI_ONLY=1
++	-DIOKIT_KERNEL_PRIVATE -DDRIVERKIT_PRIVATE=1 -DIOMATCHDEBUG=0 -DIOALLOCDEBUG=0 -DPRIVATE_WIFI_ONLY=1
+ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 

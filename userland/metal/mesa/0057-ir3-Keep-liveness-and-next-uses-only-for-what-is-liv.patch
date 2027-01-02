@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:41:57 +0800
+Subject: [PATCH] ir3: Keep liveness and next uses only for what is live
+
+The two sets of live values of a block had a bit for every definition of the
+shader, and the spiller kept two distances of 32 bits for each: memory and
+time grew with the blocks times the definitions.  A shader of 300000
+instructions with 21000 blocks and 490000 definitions, of which 400 are live
+in a block, wanted 2.5 GB and 84 GB.
+
+The sets are sparse now, and only blocks that something new is live out of
+are gone through again.  The spiller keeps the distances of a block's live-ins
+alone, in the order of the set, and takes those at its end from the successors
+when it gets to the block.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_liveness.c      |  83 +++++++--------
+ src/freedreno/ir3/ir3_ra.c            |  16 ++-
+ src/freedreno/ir3/ir3_ra.h            |   5 +-
+ src/freedreno/ir3/ir3_ra_predicates.c |   4 +-
+ src/freedreno/ir3/ir3_shared_ra.c     |   4 +-
+ src/freedreno/ir3/ir3_spill.c         | 141 +++++++++++++-------------
+ 6 files changed, 119 insertions(+), 134 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_liveness.c b/src/freedreno/ir3/ir3_liveness.c
+index ac6afce..e963d3c 100644
+--- a/src/freedreno/ir3/ir3_liveness.c
++++ b/src/freedreno/ir3/ir3_liveness.c
+@@ -17,53 +17,51 @@
+  *   treated very differently by RA at the beginning of a block.
+  */
+ 
+-static bool
++/* "pending" gets the predecessors that something new is live out of. */
++static void
+ compute_block_liveness(struct ir3_liveness *live, struct ir3_block *block,
+-                       BITSET_WORD *tmp_live, unsigned bitset_words,
+-                       reg_filter_cb filter_src, reg_filter_cb filter_dst)
++                       BITSET_WORD *pending, reg_filter_cb filter_src,
++                       reg_filter_cb filter_dst)
+ {
+-   __bitset_copy(tmp_live, live->live_out[block->index], bitset_words);
++   struct u_sparse_bitset *live_in = &live->live_in[block->index];
++   u_sparse_bitset_free(live_in);
++   u_sparse_bitset_dup(live_in, &live->live_out[block->index]);
+ 
+    /* Process instructions */
+    foreach_instr_rev (instr, &block->instr_list) {
+       foreach_dst_if (dst, instr, filter_dst) {
+-         if (BITSET_TEST(tmp_live, dst->name))
++         if (u_sparse_bitset_test(live_in, dst->name))
+             dst->flags &= ~IR3_REG_UNUSED;
+          else
+             dst->flags |= IR3_REG_UNUSED;
+-         BITSET_CLEAR(tmp_live, dst->name);
++         u_sparse_bitset_clear(live_in, dst->name);
+       }
+ 
+       /* Phi node uses occur after the predecessor block */
+       if (instr->opc != OPC_META_PHI) {
+          foreach_src_if (src, instr, filter_src) {
+-            if (BITSET_TEST(tmp_live, src->def->name))
++            if (u_sparse_bitset_test(live_in, src->def->name))
+                src->flags &= ~IR3_REG_KILL;
+             else
+                src->flags |= IR3_REG_KILL;
+          }
+ 
+          foreach_src_if (src, instr, filter_src) {
+-            if (BITSET_TEST(tmp_live, src->def->name))
++            if (u_sparse_bitset_test(live_in, src->def->name))
+                src->flags &= ~IR3_REG_FIRST_KILL;
+             else
+                src->flags |= IR3_REG_FIRST_KILL;
+             assert(src->def->name != 0);
+-            BITSET_SET(tmp_live, src->def->name);
++            u_sparse_bitset_set(live_in, src->def->name);
+          }
+       }
+    }
+ 
+-   __bitset_copy(live->live_in[block->index], tmp_live, bitset_words);
+-
+-   bool progress = false;
+    for (unsigned i = 0; i < block->predecessors_count; i++) {
+       const struct ir3_block *pred = block->predecessors[i];
+-      for (unsigned j = 0; j < bitset_words; j++) {
+-         if (tmp_live[j] & ~live->live_out[pred->index][j])
+-            progress = true;
+-         live->live_out[pred->index][j] |= tmp_live[j];
+-      }
++      struct u_sparse_bitset *live_out = &live->live_out[pred->index];
++      if (u_sparse_bitset_merge(live_out, live_in))
++         BITSET_SET(pending, pred->index);
+ 
+       /* Process phi sources. */
+       foreach_instr (phi, &block->instr_list) {
+@@ -74,28 +72,26 @@ compute_block_liveness(struct ir3_liveness *live, struct ir3_block *block,
+          if (!filter_dst(phi->srcs[i]))
+             continue;
+          unsigned name = phi->srcs[i]->def->name;
+-         if (!BITSET_TEST(live->live_out[pred->index], name)) {
+-            progress = true;
+-            BITSET_SET(live->live_out[pred->index], name);
++         if (!u_sparse_bitset_test(live_out, name)) {
++            BITSET_SET(pending, pred->index);
++            u_sparse_bitset_set(live_out, name);
+          }
+       }
+    }
+ 
+    for (unsigned i = 0; i < block->physical_predecessors_count; i++) {
+       const struct ir3_block *pred = block->physical_predecessors[i];
+-      unsigned name;
+-      BITSET_FOREACH_SET (name, tmp_live, live->definitions_count) {
++      struct u_sparse_bitset *live_out = &live->live_out[pred->index];
++      U_SPARSE_BITSET_FOREACH_SET (live_in, name) {
+          struct ir3_register *reg = live->definitions[name];
+          if (!(reg->flags & IR3_REG_SHARED))
+             continue;
+-         if (!BITSET_TEST(live->live_out[pred->index], name)) {
+-            progress = true;
+-            BITSET_SET(live->live_out[pred->index], name);
++         if (!u_sparse_bitset_test(live_out, name)) {
++            BITSET_SET(pending, pred->index);
++            u_sparse_bitset_set(live_out, name);
+          }
+       }
+    }
+-
+-   return progress;
+ }
+ 
+ struct ir3_liveness *
+@@ -123,25 +119,22 @@ ir3_calc_liveness_for(void *mem_ctx, struct ir3 *ir, reg_filter_cb filter_src,
+ 
+    live->block_count = block_count;
+ 
+-   unsigned bitset_words = BITSET_WORDS(live->definitions_count);
+-   BITSET_WORD *tmp_live = ralloc_array(live, BITSET_WORD, bitset_words);
+-   live->live_in = ralloc_array(live, BITSET_WORD *, block_count);
+-   live->live_out = ralloc_array(live, BITSET_WORD *, block_count);
+-   unsigned i = 0;
+-   foreach_block (block, &ir->block_list) {
+-      block->index = i++;
+-      live->live_in[block->index] =
+-         rzalloc_array(live, BITSET_WORD, bitset_words);
+-      live->live_out[block->index] =
+-         rzalloc_array(live, BITSET_WORD, bitset_words);
++   live->live_in = ralloc_array(live, struct u_sparse_bitset, block_count);
++   live->live_out = ralloc_array(live, struct u_sparse_bitset, block_count);
++   for (unsigned i = 0; i < block_count; i++) {
++      u_sparse_bitset_init(&live->live_in[i], live->definitions_count, live);
++      u_sparse_bitset_init(&live->live_out[i], live->definitions_count, live);
+    }
+ 
+-   bool progress = true;
+-   while (progress) {
+-      progress = false;
++   BITSET_WORD *pending = BITSET_RZALLOC(live, block_count);
++   BITSET_SET_RANGE(pending, 0, block_count - 1);
++   while (!__bitset_is_empty(pending, BITSET_WORDS(block_count))) {
+       foreach_block_rev (block, &ir->block_list) {
+-         progress |= compute_block_liveness(live, block, tmp_live, bitset_words,
+-                                            filter_src, filter_dst);
++         if (BITSET_TEST(pending, block->index)) {
++            BITSET_CLEAR(pending, block->index);
++            compute_block_liveness(live, block, pending, filter_src,
++                                   filter_dst);
++         }
+       }
+    }
+ 
+@@ -156,14 +149,14 @@ ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
+                    struct ir3_instruction *instr)
+ {
+    /* If it's live out then it's definitely live at the instruction. */
+-   if (BITSET_TEST(live->live_out[instr->block->index], def->name))
++   if (u_sparse_bitset_test(&live->live_out[instr->block->index], def->name))
+       return true;
+ 
+    /* If it's not live in and not defined in the same block then the live
+     * range can't extend to the instruction.
+     */
+    if (def->instr->block != instr->block &&
+-       !BITSET_TEST(live->live_in[instr->block->index], def->name))
++       !u_sparse_bitset_test(&live->live_in[instr->block->index], def->name))
+       return false;
+ 
+    /* Ok, now comes the tricky case, where "def" is killed somewhere in
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index ebf481f..1eb31f8 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2256,14 +2256,15 @@ insert_live_in_move(struct ra_ctx *ctx, struct ra_interval *interval)
+ static void
+ insert_file_live_in_moves(struct ra_ctx *ctx, struct ra_file *file)
+ {
+-   BITSET_WORD *live_in = ctx->live->live_in[ctx->block->index];
++   struct u_sparse_bitset *live_in =
++      &ctx->live->live_in[ctx->block->index];
+    rb_tree_foreach (struct ra_interval, interval, &file->physreg_intervals,
+                     physreg_node) {
+       /* Skip phi nodes. This needs to happen after phi nodes are allocated,
+        * because we may have to move live-ins around to make space for phi
+        * nodes, but we shouldn't be handling phi nodes here.
+        */
+-      if (BITSET_TEST(live_in, interval->interval.reg->name))
++      if (u_sparse_bitset_test(live_in, interval->interval.reg->name))
+          insert_live_in_move(ctx, interval);
+    }
+ }
+@@ -2434,9 +2435,7 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+          break;
+    }
+ 
+-   unsigned name;
+-   BITSET_FOREACH_SET (name, ctx->live->live_in[block->index],
+-                       ctx->live->definitions_count) {
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[block->index], name) {
+       struct ir3_register *reg = ctx->live->definitions[name];
+       handle_live_in(ctx, reg);
+    }
+@@ -2533,8 +2532,7 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+ 
+    insert_live_out_moves(ctx);
+ 
+-   BITSET_FOREACH_SET (name, ctx->live->live_out[block->index],
+-                       ctx->live->definitions_count) {
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_out[block->index], name) {
+       struct ir3_register *reg = ctx->live->definitions[name];
+       handle_live_out(ctx, reg);
+    }
+@@ -2647,9 +2645,7 @@ calc_min_limit_pressure(struct ir3_shader_variant *v,
+    foreach_block (block, &v->ir->block_list) {
+       rb_tree_init(&ctx->intervals);
+ 
+-      unsigned name;
+-      BITSET_FOREACH_SET (name, live->live_in[block->index],
+-                          live->definitions_count) {
++      U_SPARSE_BITSET_FOREACH_SET (&live->live_in[block->index], name) {
+          struct ir3_register *reg = live->definitions[name];
+          ir3_reg_interval_init(&intervals[reg->name], reg);
+          ir3_reg_interval_insert(ctx, &intervals[reg->name]);
+diff --git a/src/freedreno/ir3/ir3_ra.h b/src/freedreno/ir3/ir3_ra.h
+index d55af1e..3529807 100644
+--- a/src/freedreno/ir3/ir3_ra.h
++++ b/src/freedreno/ir3/ir3_ra.h
+@@ -7,6 +7,7 @@
+ #define _IR3_RA_H
+ 
+ #include "util/rb_tree.h"
++#include "util/sparse_bitset.h"
+ #include "ir3.h"
+ #include "ir3_compiler.h"
+ 
+@@ -134,8 +135,8 @@ struct ir3_liveness {
+    unsigned block_count;
+    unsigned interval_offset;
+    DECLARE_ARRAY(struct ir3_register *, definitions);
+-   DECLARE_ARRAY(BITSET_WORD *, live_out);
+-   DECLARE_ARRAY(BITSET_WORD *, live_in);
++   struct u_sparse_bitset *live_out;
++   struct u_sparse_bitset *live_in;
+ };
+ 
+ typedef bool (*reg_filter_cb)(const struct ir3_register *);
+diff --git a/src/freedreno/ir3/ir3_ra_predicates.c b/src/freedreno/ir3/ir3_ra_predicates.c
+index b1c510a..e36e0f0 100644
+--- a/src/freedreno/ir3/ir3_ra_predicates.c
++++ b/src/freedreno/ir3/ir3_ra_predicates.c
+@@ -443,7 +443,7 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
+ {
+    struct block_liveness *live = &ctx->blocks_liveness[block->index];
+    live->live_defs = rzalloc_array(ctx, struct live_def, ctx->num_regs);
+-   BITSET_WORD *live_in = ctx->liveness->live_in[block->index];
++   struct u_sparse_bitset *live_in = &ctx->liveness->live_in[block->index];
+ 
+    for (unsigned i = 0; i < block->predecessors_count; ++i) {
+       struct ir3_block *pred = block->predecessors[i];
+@@ -467,7 +467,7 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
+             /* If the first predecessor has a def in reg, use it if it's live-in
+              * in this block.
+              */
+-            if (BITSET_TEST(live_in, pred_def->def->name))
++            if (u_sparse_bitset_test(live_in, pred_def->def->name))
+                *cur_def = *pred_def;
+          } else if (cur_def->def != pred_def->def ||
+                     cur_def->reloaded_def != pred_def->reloaded_def) {
+diff --git a/src/freedreno/ir3/ir3_shared_ra.c b/src/freedreno/ir3/ir3_shared_ra.c
+index 44bb363..cd78c8b 100644
+--- a/src/freedreno/ir3/ir3_shared_ra.c
++++ b/src/freedreno/ir3/ir3_shared_ra.c
+@@ -1311,9 +1311,7 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+ {
+    ra_ctx_reset_block(ctx);
+ 
+-   unsigned name;
+-   BITSET_FOREACH_SET (name, ctx->live->live_in[block->index],
+-                       ctx->live->definitions_count) {
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[block->index], name) {
+       struct ir3_register *def = ctx->live->definitions[name];
+       struct ra_interval *interval = &ctx->intervals[name];
+ 
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index b52e4ad..f18c6bb 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -67,7 +67,7 @@ struct ra_spill_interval {
+ };
+ 
+ struct ra_spill_block_state {
+-   unsigned *next_use_end;
++   /* For each live-in, in the order of their names. */
+    unsigned *next_use_start;
+ 
+    unsigned cycles;
+@@ -197,17 +197,55 @@ instr_cycles(struct ir3_instruction *instr)
+    return 1 + instr->repeat;
+ }
+ 
++/* "tmp_next_use" has UINT_MAX for every definition, before and after. */
+ static bool
+ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+                             unsigned *tmp_next_use)
+ {
+    struct ra_spill_block_state *state = &ctx->blocks[block->index];
+-   memcpy(tmp_next_use, state->next_use_end,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   bool progress = false;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
++      struct ir3_block *succ = block->successors[i];
++      if (!succ)
++         continue;
++
++      /* Add a large-enough distance in front of edges exiting the loop so that
++       * variables that are live-through the loop but not used inside it are
++       * prioritized for spilling, as per the paper. This just needs to be
++       * larger than the longest path through the loop.
++       */
++      bool loop_exit = block->loop_depth < succ->loop_depth;
++      unsigned block_distance = state->cycles + (loop_exit ? 100000 : 0);
++
++      const unsigned *next_use = ctx->blocks[succ->index].next_use_start;
++      U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[succ->index], name) {
++         if (*next_use < UINT_MAX) {
++            tmp_next_use[name] =
++               MIN2(tmp_next_use[name], *next_use + block_distance);
++         }
++         next_use++;
++      }
++
++      unsigned pred_idx = ir3_block_get_pred_index(succ, block);
++      foreach_instr (phi, &succ->instr_list) {
++         if (phi->opc != OPC_META_PHI)
++            break;
++         if (!phi->srcs[pred_idx]->def)
++            continue;
++         unsigned src = phi->srcs[pred_idx]->def->name;
++         if (phi->dsts[0]->next_use < UINT_MAX) {
++            tmp_next_use[src] = MIN2(tmp_next_use[src],
++                                     phi->dsts[0]->next_use + block_distance);
++         }
++      }
++   }
+ 
+    unsigned cycle = state->cycles;
+    foreach_instr_rev (instr, &block->instr_list) {
+       ra_foreach_dst (dst, instr) {
++         if (instr->opc == OPC_META_PHI)
++            progress |= dst->next_use != tmp_next_use[dst->name];
+          dst->next_use = tmp_next_use[dst->name];
+       }
+ 
+@@ -238,79 +276,43 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+       }
+    }
+ 
+-   memcpy(state->next_use_start, tmp_next_use,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
+-
+-   bool progress = false;
+-   for (unsigned i = 0; i < block->predecessors_count; i++) {
+-      const struct ir3_block *pred = block->predecessors[i];
+-      struct ra_spill_block_state *pred_state = &ctx->blocks[pred->index];
+-
+-      /* Add a large-enough distance in front of edges exiting the loop so that
+-       * variables that are live-through the loop but not used inside it are
+-       * prioritized for spilling, as per the paper. This just needs to be
+-       * larger than the longest path through the loop.
+-       */
+-      bool loop_exit = pred->loop_depth < block->loop_depth;
+-      unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
+-
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         if (state->next_use_start[j] < UINT_MAX &&
+-             state->next_use_start[j] + block_distance <
+-             pred_state->next_use_end[j]) {
+-            pred_state->next_use_end[j] = state->next_use_start[j] +
+-               block_distance;
+-            progress = true;
+-         }
+-      }
+-
+-      foreach_instr (phi, &block->instr_list) {
+-         if (phi->opc != OPC_META_PHI)
+-            break;
+-         if (!phi->srcs[i]->def)
+-            continue;
+-         unsigned src = phi->srcs[i]->def->name;
+-         if (phi->dsts[0]->next_use < UINT_MAX &&
+-             phi->dsts[0]->next_use + block_distance <
+-             pred_state->next_use_end[src]) {
+-            pred_state->next_use_end[src] = phi->dsts[0]->next_use +
+-               block_distance;
+-            progress = true;
+-         }
+-      }
++   unsigned *next_use = state->next_use_start;
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[block->index], name) {
++      progress |= *next_use != tmp_next_use[name];
++      *next_use++ = tmp_next_use[name];
++      tmp_next_use[name] = UINT_MAX;
+    }
+ 
+    return progress;
+ }
+ 
++static unsigned *
++alloc_next_use(struct ra_spill_ctx *ctx, unsigned count)
++{
++   unsigned *next_use = ralloc_array(ctx, unsigned, count);
++   for (unsigned i = 0; i < count; i++)
++      next_use[i] = UINT_MAX;
++   return next_use;
++}
++
+ static void
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
+-   for (unsigned i = 0; i < ctx->live->block_count; i++) {
+-      ctx->blocks[i].next_use_start =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-      ctx->blocks[i].next_use_end =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
+-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
+-      }
+-   }
+-
+    foreach_block (block, &ir->block_list) {
+       struct ra_spill_block_state *state = &ctx->blocks[block->index];
++      state->next_use_start = alloc_next_use(
++         ctx, u_sparse_bitset_count(&ctx->live->live_in[block->index]));
+       state->cycles = 0;
+       foreach_instr (instr, &block->instr_list) {
+          state->cycles += instr_cycles(instr);
+          foreach_dst (dst, instr) {
+             dst->spill_slot = ~0;
++            dst->next_use = UINT_MAX;
+          }
+       }
+    }
+ 
+-   unsigned *tmp_next_use =
+-      ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++   unsigned *tmp_next_use = alloc_next_use(ctx, ctx->live->definitions_count);
+ 
+    bool progress = true;
+    while (progress) {
+@@ -1339,15 +1341,12 @@ remove_input_phi(struct ra_spill_ctx *ctx, struct ir3_instruction *instr)
+ }
+ 
+ static void
+-handle_live_in(struct ra_spill_ctx *ctx, struct ir3_block *block,
+-               struct ir3_register *def)
++handle_live_in(struct ra_spill_ctx *ctx, struct ir3_register *def,
++               unsigned next_use_distance)
+ {
+    struct ra_spill_interval *interval = ctx->intervals[def->name];
+    ra_spill_interval_init(interval, def);
+-   if (ctx->spilling) {
+-      interval->next_use_distance =
+-         ctx->blocks[block->index].next_use_start[def->name];
+-   }
++   interval->next_use_distance = next_use_distance;
+ 
+    ra_spill_ctx_insert(ctx, interval);
+ }
+@@ -1661,8 +1660,8 @@ add_live_in_phis(struct ra_spill_ctx *ctx, struct ir3_block *block)
+ {
+    rb_tree_foreach (struct ra_spill_interval, interval, &ctx->reg_ctx.intervals,
+                     interval.node) {
+-      if (BITSET_TEST(ctx->live->live_in[block->index],
+-                      interval->interval.reg->name)) {
++      if (u_sparse_bitset_test(&ctx->live->live_in[block->index],
++                               interval->interval.reg->name)) {
+          add_live_in_phi(ctx, interval->interval.reg, NULL, block);
+       }
+    }
+@@ -1678,9 +1677,7 @@ static void
+ spill_single_pred_live_in(struct ra_spill_ctx *ctx,
+                           struct ir3_block *block)
+ {
+-   unsigned name;
+-   BITSET_FOREACH_SET (name, ctx->live->live_in[block->index],
+-                       ctx->live->definitions_count) {
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[block->index], name) {
+       struct ir3_register *reg = ctx->live->definitions[name];
+       struct ra_spill_interval *interval = ctx->intervals[reg->name];
+       struct reg_or_immed *val = read_live_in(ctx, reg, block, 0);
+@@ -1869,11 +1866,11 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+    rb_tree_init(&ctx->full_live_intervals);
+    rb_tree_init(&ctx->half_live_intervals);
+ 
+-   unsigned name;
+-   BITSET_FOREACH_SET (name, ctx->live->live_in[block->index],
+-                       ctx->live->definitions_count) {
++   const unsigned *next_use =
++      ctx->spilling ? ctx->blocks[block->index].next_use_start : NULL;
++   U_SPARSE_BITSET_FOREACH_SET (&ctx->live->live_in[block->index], name) {
+       struct ir3_register *reg = ctx->live->definitions[name];
+-      handle_live_in(ctx, block, reg);
++      handle_live_in(ctx, reg, next_use ? *next_use++ : 0);
+    }
+ 
+    foreach_instr (instr, &block->instr_list) {

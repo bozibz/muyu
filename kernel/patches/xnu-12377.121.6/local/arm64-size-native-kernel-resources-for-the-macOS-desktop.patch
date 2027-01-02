@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddMr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:31:22 +0800
+Subject: [PATCH] arm64: size native kernel resources for the macOS desktop
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 0c52cc6..793915e 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -13,7 +13,7 @@
+ #
+ #  BCM2837 (non-Apple ARMv8 SoC) configuration: MASTER.arm64.iPhoneOS of
+ #  this release without the Apple CPU counters (Apple PMU registers) and
+-#  without paravirtualization. It keeps the PPL-era pmap (config_pmap_ppl);
++#  without paravirtualization. Resource sizing follows arm64.MacOSX. It keeps the PPL-era pmap (config_pmap_ppl);
+ #  doconf is never given -sptm or -exclaves for this SoC.
+ #
+ ######################################################################
+@@ -22,7 +22,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]

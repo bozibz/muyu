@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: let ADSP confirm and invalidate the sleep vote handover
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -61,6 +61,7 @@
+ kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+ kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+ void piano_rpmh_adsp_handover(void);
++kern_return_t piano_rpmh_set_adsp_handover(bool ready);
+ kern_return_t piano_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
+ void piano_s2idle_set_display_quiesced(bool quiesced);
+ void piano_s2idle_set_video_quiesced(bool quiesced);
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -757,16 +757,34 @@
+ 	return piano_rpmh_write_batch(state, &cmd, 1u);
+ }
+ 
++/* The SMP2P worker must know whether the cache accepted this generation.
++ * It owns the ACTIVE proxy votes until their separate transaction succeeds. */
++kern_return_t
++piano_rpmh_set_adsp_handover(bool ready)
++{
++	piano_rpmh_ensure_init();
++	if (piano_rsc_drv2 == NULL) {
++		return KERN_FAILURE;
++	}
++	boolean_t istate = FALSE;
++	if (!piano_rpmh_lock_acquire(&istate)) {
++		return KERN_OPERATION_TIMED_OUT;
++	}
++	if (ready) {
++		piano_rpmh_mark_adsp_handover(&piano_rpmh_cache);
++	} else if (piano_rpmh_cache.adsp_handover_done) {
++		piano_rpmh_cache.adsp_handover_done = false;
++		piano_rpmh_cache.dirty = true;
++	}
++	piano_rpmh_lock_release(istate);
++	return KERN_SUCCESS;
++}
++
++/* Preserve the original entry point for older drivers. */
+ void
+ piano_rpmh_adsp_handover(void)
+ {
+-	piano_rpmh_ensure_init();
+-	boolean_t istate = FALSE;
+-	if (!piano_rpmh_lock_acquire(&istate)) {
+-		return;
+-	}
+-	piano_rpmh_mark_adsp_handover(&piano_rpmh_cache);
+-	piano_rpmh_lock_release(istate);
++	(void)piano_rpmh_set_adsp_handover(true);
+ }
+ 
+ /*
+@@ -904,11 +922,13 @@
+ static struct piano_vote_control piano_vote_controls[PIANO_RPMH_FAST_PATH_TCS_BASE];
+ static char piano_vote_smem[2][PIANO_SMEM_SUBSYS_COUNT][48];
+ static char piano_vote_loop[128];
++static bool piano_vote_adsp_accepted;
+ 
+ /* Read back APPS DRV2 SLEEP/WAKE slots with IRQs off. */
+ static void
+ piano_rpmh_capture_snap_irqs_off(void)
+ {
++	piano_vote_adsp_accepted = piano_rpmh_cache.adsp_handover_done;
+ 	piano_rpmh_snap.sleep_count = 0u;
+ 	piano_rpmh_snap.wake_count = 0u;
+ 	piano_rpmh_snap.fast_count = 0u;
+@@ -1175,6 +1195,7 @@
+ 			piano_votes_append(&used, line);
+ 		}
+ 	}
++	piano_votes_append(&used, piano_vote_adsp_accepted ? "adsp-at-park accepted=1" : "adsp-at-park accepted=0");
+ 	piano_votes_append(&used, piano_vote_loop);
+ 	piano_trace_emit(&used);
+ 	for (unsigned edge = 0; edge < 2; edge++) {
+@@ -5288,6 +5309,12 @@
+ 	return KERN_FAILURE;
+ }
+ 
++kern_return_t
++piano_rpmh_set_adsp_handover(bool ready __unused)
++{
++	return KERN_FAILURE;
++}
++
+ void
+ piano_rpmh_adsp_handover(void)
+ {

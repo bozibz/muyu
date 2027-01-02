@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 09:50:42 +0800
+Subject: [PATCH] arm64: dump DISP RSC status and TCSes on sleep entry
+
+Pre-map the display RSCC (0x0af20000) and its GCC/DISPCC AHB/reset gate registers at boot, check clock/reset accessibility with interrupts off during s2idle entry, and dump DISP RSC DRV status, TCS state, and cmd-db-decoded slots when powered (or log 'unpowered, not read' safely when gated).
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 1e44190..d7352d1 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -212,6 +212,9 @@ static const volatile uint32_t *piano_smem;
+ uint32_t sm8750_rpmh_drv2_owner = 0;
+ 
+ static volatile uint8_t *piano_rsc_drv2;
++static volatile uint8_t *piano_gcc_disp_ahb;
++static volatile uint8_t *piano_dispcc_gate;
++static volatile uint8_t *piano_disp_rsc;
+ static uint32_t piano_rpmh_ncpt = PIANO_RPMH_MAX_NCPT;
+ static struct piano_rpmh_cache piano_rpmh_cache;
+ static uint32_t piano_rpmh_init_state; /* 0: uninit, 1: initing, 2: ready */
+@@ -247,6 +250,24 @@ piano_rsc_wr32(uint32_t off, uint32_t val)
+ 	__builtin_arm_dsb(DSB_SY);
+ }
+ 
++static uint32_t
++piano_gcc_disp_ahb_rd32(void *ctx __unused, uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_gcc_disp_ahb + off);
++}
++
++static uint32_t
++piano_dispcc_gate_rd32(void *ctx __unused, uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_dispcc_gate + off);
++}
++
++static uint32_t
++piano_disp_rsc_rd32(void *ctx __unused, uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_disp_rsc + off);
++}
++
+ static inline uint32_t
+ piano_tcs_off(uint32_t tcs_id, uint32_t reg)
+ {
+@@ -295,6 +316,9 @@ piano_rpmh_ensure_init(void)
+ 			piano_rpmh_ncpt = ncpt;
+ 		}
+ 	}
++	piano_gcc_disp_ahb = (volatile uint8_t *)ml_io_map(PIANO_GCC_DISP_AHB_PA, PIANO_GCC_DISP_AHB_SIZE);
++	piano_dispcc_gate = (volatile uint8_t *)ml_io_map(PIANO_DISPCC_GATE_PA, PIANO_DISPCC_GATE_SIZE);
++	piano_disp_rsc = (volatile uint8_t *)ml_io_map(PIANO_DISP_RSC_PA, PIANO_DISP_RSC_SIZE);
+ 	/* Linux drivers/soc/qcom/cmd-db.c: MEMREMAP_WC on aop-cmd-db@81c60000; map RO unmappable once, then release. */
+ 	const void *cmddb = (const void *)io_map(PIANO_CMD_DB_PA, PIANO_CMD_DB_SIZE, VM_WIMG_WCOMB, VM_PROT_READ, true);
+ 	if (cmddb != NULL) {
+@@ -543,6 +567,7 @@ piano_rpmh_flush_irqs_off(void)
+ }
+ 
+ static struct piano_rpmh_suspend_snap piano_rpmh_snap;
++static struct piano_disp_rsc_snap piano_disp_rsc_snap;
+ static bool piano_smem_absent_logged;
+ 
+ /* Read back actual APPS DRV2 SLEEP/WAKE TCS slots (sm8750.dtsi apps_rsc@16500000 drv-2) with IRQs off. */
+@@ -582,6 +607,12 @@ piano_rpmh_capture_snap_irqs_off(void)
+ 			    (struct piano_rpmh_cache_snap){ e->addr, e->wake_val, e->sleep_val };
+ 		}
+ 	}
++	if (piano_gcc_disp_ahb != NULL && piano_dispcc_gate != NULL && piano_disp_rsc != NULL) {
++		piano_disp_rsc_capture(piano_gcc_disp_ahb_rd32, piano_dispcc_gate_rd32,
++		    piano_disp_rsc_rd32, NULL, &piano_disp_rsc_snap);
++	} else {
++		piano_disp_rsc_capture(NULL, NULL, NULL, NULL, &piano_disp_rsc_snap);
++	}
+ }
+ 
+ static void
+@@ -594,6 +625,7 @@ static void
+ piano_rpmh_log_tcs_snap(uint32_t n)
+ {
+ 	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, n, piano_rpmh_emit_printf, NULL);
++	piano_disp_rsc_format_snap(&piano_rpmh_cache, &piano_disp_rsc_snap, n, piano_rpmh_emit_printf, NULL);
+ }
+ 
+ static inline void
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index ebf45b6..3ea1432 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -1254,4 +1254,246 @@ piano_rpmh_amc_send_chunk(const struct piano_rpmh_io *io, bool stuck[PIANO_RPMH_
+ 	return done ? KERN_SUCCESS : KERN_OPERATION_TIMED_OUT;
+ }
+ 
++/*
++ * Stock DT disp_rsc@af20000 (qcom,rpmh-rsc / qcom,sde-cesta) and power/clock gate:
++ * - GCC_DISP_AHB_CBCR (0x00127004): must be accessible (CLK_OFF == 0 or CLK_ENABLE && HW_CTL)
++ *   before touching dispcc@0xaf00000.
++ * - DISP_CC_MDSS_RSCC_BCR (0x0af0c000) & DISP_CC_MDSS_RSCC_AHB_CLK (0x0af0c00c): non-GDSC
++ *   RSCC block reset/AHB branch (Linux drivers/clk/qcom/dispcc-sm8750.c:1871,1890); must be
++ *   deasserted and accessible before reading disp_rsc@0x0af20000.
++ * - disp_rsc@0x0af20000: drv-0, tcs-offset 0x520, tcs-distance 0x150, tcs-config <SLEEP=1, WAKE=1>.
++ */
++#define PIANO_GCC_DISP_AHB_PA           0x00127000ULL
++#define PIANO_GCC_DISP_AHB_SIZE         0x1000u
++#define PIANO_GCC_DISP_AHB_OFF          0x004u
++#define PIANO_DISPCC_GATE_PA            0x0AF08000ULL
++#define PIANO_DISPCC_GATE_SIZE          0x5000u
++#define PIANO_DISPCC_MDSS_GDSC_OFF      0x1000u /* 0x0af09000 relative to 0x0af08000 */
++#define PIANO_DISPCC_RSCC_BCR_OFF       0x4000u /* 0x0af0c000 */
++#define PIANO_DISPCC_NON_GDSC_AHB_OFF   0x4004u /* 0x0af0c004 */
++#define PIANO_DISPCC_RSCC_AHB_OFF       0x400Cu /* 0x0af0c00c */
++
++#define PIANO_DISP_RSC_PA               0x0AF20000ULL
++#define PIANO_DISP_RSC_SIZE             0x1000u
++#define PIANO_DISP_RSC_TCS_OFFSET       0x520u
++#define PIANO_DISP_RSC_TCS_STRIDE       0x150u
++#define PIANO_DISP_RSC_MAX_TCS          8u
++#define PIANO_DISP_RSC_MAX_NCPT         16u
++#define PIANO_DISP_RSC_MAX_SLOTS        (PIANO_DISP_RSC_MAX_TCS * PIANO_DISP_RSC_MAX_NCPT)
++
++struct piano_disp_rsc_tcs_state {
++	uint32_t control;
++	uint32_t status;
++	uint32_t cmd_enable;
++};
++
++struct piano_disp_rsc_snap {
++	bool     mapped;
++	bool     powered;
++	uint32_t gcc_disp_ahb;
++	uint32_t mdss_gdsc;
++	uint32_t rscc_bcr;
++	uint32_t non_gdsc_ahb;
++	uint32_t rscc_ahb;
++	uint32_t rsc_id;
++	uint32_t solver_cfg;
++	uint32_t prnt_chld_cfg;
++	uint32_t irq_enable;
++	uint32_t irq_status;
++	uint8_t  ver_major;
++	uint8_t  ver_minor;
++	uint8_t  tcs_count;
++	uint8_t  ncpt;
++	struct piano_disp_rsc_tcs_state tcs[PIANO_DISP_RSC_MAX_TCS];
++	struct piano_rpmh_tcs_slot_snap slots[PIANO_DISP_RSC_MAX_SLOTS];
++	uint32_t slot_count;
++};
++
++static inline bool
++piano_clk_branch_accessible(uint32_t cbcr)
++{
++	/* Linux clk_branch2_ops / DpuSurvey.h: CLK_OFF clear (bit31==0) or enabled + HW_CTL (bits[1:0]==3). */
++	return ((cbcr & (1u << 31)) == 0u) || ((cbcr & 3u) == 3u);
++}
++
++static inline void
++piano_disp_rsc_capture(
++    uint32_t (*gcc_rd)(void *ctx, uint32_t off),
++    uint32_t (*dispcc_rd)(void *ctx, uint32_t off),
++    uint32_t (*rsc_rd)(void *ctx, uint32_t off),
++    void *ctx,
++    struct piano_disp_rsc_snap *out)
++{
++	if (out == NULL) {
++		return;
++	}
++	*out = (struct piano_disp_rsc_snap){ 0 };
++	if (gcc_rd == NULL || dispcc_rd == NULL || rsc_rd == NULL) {
++		return;
++	}
++	out->mapped = true;
++	out->gcc_disp_ahb = gcc_rd(ctx, PIANO_GCC_DISP_AHB_OFF);
++	if (!piano_clk_branch_accessible(out->gcc_disp_ahb)) {
++		return;
++	}
++	out->mdss_gdsc = dispcc_rd(ctx, PIANO_DISPCC_MDSS_GDSC_OFF);
++	out->rscc_bcr = dispcc_rd(ctx, PIANO_DISPCC_RSCC_BCR_OFF);
++	out->non_gdsc_ahb = dispcc_rd(ctx, PIANO_DISPCC_NON_GDSC_AHB_OFF);
++	out->rscc_ahb = dispcc_rd(ctx, PIANO_DISPCC_RSCC_AHB_OFF);
++	if ((out->rscc_bcr & 1u) != 0u || !piano_clk_branch_accessible(out->rscc_ahb)) {
++		return;
++	}
++
++	out->powered = true;
++	out->rsc_id = rsc_rd(ctx, 0x00u);
++	out->solver_cfg = rsc_rd(ctx, 0x04u);
++	out->prnt_chld_cfg = rsc_rd(ctx, 0x0Cu);
++	out->irq_enable = rsc_rd(ctx, PIANO_DISP_RSC_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE);
++	out->irq_status = rsc_rd(ctx, PIANO_DISP_RSC_TCS_OFFSET + PIANO_RSC_IRQ_STATUS);
++	out->ver_major = (uint8_t)((out->rsc_id >> 16) & 0xFFu);
++	out->ver_minor = (uint8_t)((out->rsc_id >> 8) & 0xFFu);
++
++	const bool ver3 = (out->ver_major == 0u || out->ver_major >= 3u);
++	const uint32_t reg_ctrl = ver3 ? 0x24u : 0x14u;
++	const uint32_t reg_st   = ver3 ? 0x28u : 0x18u;
++	const uint32_t reg_en   = ver3 ? 0x2Cu : 0x1Cu;
++	const uint32_t reg_addr = ver3 ? 0x38u : 0x34u;
++	const uint32_t reg_data = ver3 ? 0x3Cu : 0x38u;
++	const uint32_t cmd_stride = ver3 ? 24u : 20u;
++
++	uint32_t cfg_tcs = out->prnt_chld_cfg & 0x3Fu;
++	if (cfg_tcs == 0u) {
++		cfg_tcs = 2u; /* stock DT disp_rsc qcom,tcs-config: 1 SLEEP + 1 WAKE */
++	}
++	if (cfg_tcs > PIANO_DISP_RSC_MAX_TCS) {
++		cfg_tcs = PIANO_DISP_RSC_MAX_TCS;
++	}
++	while (cfg_tcs > 0u &&
++	    (PIANO_DISP_RSC_TCS_OFFSET + cfg_tcs * PIANO_DISP_RSC_TCS_STRIDE) > PIANO_DISP_RSC_SIZE) {
++		cfg_tcs--;
++	}
++
++	uint32_t cfg_ncpt = (out->prnt_chld_cfg >> PIANO_RSC_NCPT_SHIFT) & PIANO_RSC_NCPT_MASK;
++	if (cfg_ncpt == 0u || cfg_ncpt > PIANO_DISP_RSC_MAX_NCPT) {
++		cfg_ncpt = 8u;
++	}
++	while (cfg_ncpt > 0u &&
++	    (reg_data + (cfg_ncpt - 1u) * cmd_stride + 4u) > PIANO_DISP_RSC_TCS_STRIDE) {
++		cfg_ncpt--;
++	}
++
++	out->tcs_count = (uint8_t)cfg_tcs;
++	out->ncpt = (uint8_t)cfg_ncpt;
++
++	for (uint32_t t = 0u; t < cfg_tcs; t++) {
++		const uint32_t tb = PIANO_DISP_RSC_TCS_OFFSET + PIANO_DISP_RSC_TCS_STRIDE * t;
++		const uint32_t ctrl = rsc_rd(ctx, tb + reg_ctrl);
++		const uint32_t st = rsc_rd(ctx, tb + reg_st);
++		const uint32_t en = rsc_rd(ctx, tb + reg_en);
++		out->tcs[t] = (struct piano_disp_rsc_tcs_state){ ctrl, st, en };
++		if (en == 0u) {
++			continue;
++		}
++		for (uint32_t c = 0u; c < cfg_ncpt; c++) {
++			if ((en & (1u << c)) == 0u) {
++				continue;
++			}
++			if (out->slot_count >= PIANO_DISP_RSC_MAX_SLOTS) {
++				break;
++			}
++			const uint32_t cb = tb + cmd_stride * c;
++			out->slots[out->slot_count++] = (struct piano_rpmh_tcs_slot_snap){
++				(uint8_t)t,
++				(uint8_t)c,
++				rsc_rd(ctx, cb + reg_addr),
++				rsc_rd(ctx, cb + reg_data),
++			};
++		}
++	}
++}
++
++static inline void
++piano_disp_rsc_format_snap(const struct piano_rpmh_cache *c, const struct piano_disp_rsc_snap *snap,
++    uint32_t n, piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	if (snap == NULL || !snap->mapped) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, "piano-rpmh: suspend ");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, n);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, " disp-rsc: not mapped");
++		emit(ctx, line);
++		return;
++	}
++	if (!snap->powered) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, "piano-rpmh: suspend ");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, n);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " disp-rsc: unpowered, not read (gcc=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->gcc_disp_ahb);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " gdsc=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->mdss_gdsc);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " bcr=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->rscc_bcr);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " rscc_ahb=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->rscc_ahb);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " ng=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->non_gdsc_ahb);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, ")");
++		emit(ctx, line);
++		return;
++	}
++
++	{
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, "piano-rpmh: suspend ");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, n);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " disp-rsc drv: id=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->rsc_id);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " ver=");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, snap->ver_major);
++		p = piano_rpmh_append_str(line, sizeof(line), p, ".");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, snap->ver_minor);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " cfg=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->prnt_chld_cfg);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " (tcs=");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, snap->tcs_count);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " ncpt=");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, snap->ncpt);
++		p = piano_rpmh_append_str(line, sizeof(line), p, ") irq=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->irq_enable);
++		p = piano_rpmh_append_str(line, sizeof(line), p, "/");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->irq_status);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " gdsc=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->mdss_gdsc);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " ahb=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, snap->rscc_ahb);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, "");
++		emit(ctx, line);
++	}
++
++	{
++		struct piano_line_packer packer;
++		piano_line_packer_init_numbered(&packer, "piano-rpmh: suspend ", n, "disp-rsc-tcs", snap->tcs_count, emit, ctx);
++		for (uint32_t t = 0u; t < snap->tcs_count && t < PIANO_DISP_RSC_MAX_TCS; t++) {
++			char item[64];
++			size_t p = piano_rpmh_append_str(item, sizeof(item), 0u, "tcs");
++			p = piano_rpmh_append_u32(item, sizeof(item), p, t);
++			p = piano_rpmh_append_str(item, sizeof(item), p, "(c=");
++			p = piano_rpmh_append_hex(item, sizeof(item), p, snap->tcs[t].control);
++			p = piano_rpmh_append_str(item, sizeof(item), p, " s=");
++			p = piano_rpmh_append_hex(item, sizeof(item), p, snap->tcs[t].status);
++			p = piano_rpmh_append_str(item, sizeof(item), p, " e=");
++			p = piano_rpmh_append_hex(item, sizeof(item), p, snap->tcs[t].cmd_enable);
++			(void)piano_rpmh_append_str(item, sizeof(item), p, ")");
++			piano_line_packer_add(&packer, item, ", ");
++		}
++		piano_line_packer_finish(&packer);
++	}
++
++	piano_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
++}
++
+ #endif /* _ARM64_PIANO_RPMH_H_ */

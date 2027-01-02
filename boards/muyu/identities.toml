@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Model identity presets for Xiaomi Pad 7 Pro (muyu, SM8635 cliffs, flat P3 LCD).
+# Modeled after Snapdragon-Hackintosh's build_x1e_adt.py IDENTITIES switcher, keeping
+# truthful tablet hardware metadata (no fake OLED, notch, burn-in, or Apple regulatory IDs).
+#
+# Select a preset at build time with:
+#   python3 tools/build boot --model-identity Mac16,1 ...
+# Or render a standalone board config for tools/boot/boot-build-kc.py --board-config:
+#   python3 tools/muyu-identity.py render --identity Mac16,1 --output /tmp/board-mac16-1.toml
+#
+# Note: changing model / compatible may affect CoreTypes icons, MobileGestalt lookups,
+# and third-party hardware gates (e.g. Geekbench Browser blocks pre-release identifiers).
+# Default remains Mac17,11 to preserve compatibility with macOS 27.3 and existing Data volumes.
+
+default = "Mac17,11"
+
+[identities."Mac17,11"]
+description = "MacBook Pro (14-inch PROLED XDR Display) — native macOS 27.3 (26C5035r) identity"
+root_model = "Mac17,11"
+target_type = "K114c"
+target_sub_type = "K114cAP"
+compatible = ["K114cAP", "Mac17,11"]
+unique_model = "K114cAP"
+fdr_product_type = "Mac17,11"
+sub_product_type = "Mac17,11"
+compatible_device_fallback = "Mac17,7"
+compatible_app_variant = "MacFamily20,1"
+app_macho_architecture = "arm64"
+artwork_device_idiom = "mac"
+artwork_scale_factor = 2
+graphics_featureset_class = "APPLE10"
+graphics_featureset_fallbacks = "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+mobiledevice_min_ver = "1857"
+udid_version = 2
+product_name = "Xiaomi Pad 7 Pro"
+product_description = "Xiaomi Pad 7 Pro (Mac17,11)"
+product_soc_name = "Snapdragon 8s Gen 3"
+
+[identities."Mac16,1"]
+description = "MacBook Pro (14-inch, Nov 2024) — released hardware identity"
+root_model = "Mac16,1"
+compatible = ["Mac16,1"]
+unique_model = "Mac16,1"
+fdr_product_type = "Mac16,1"
+sub_product_type = "Mac16,1"
+compatible_app_variant = "MacFamily20,1"
+app_macho_architecture = "arm64"
+artwork_device_idiom = "mac"
+artwork_scale_factor = 2
+udid_version = 2
+product_name = "Xiaomi Pad 7 Pro"
+product_description = "Xiaomi Pad 7 Pro (Mac16,1)"
+product_soc_name = "Snapdragon 8s Gen 3"
+
+[identities."Mac17,9"]
+description = "MacBook Pro (14-inch, M5 Pro) — alternate Mac17 identity"
+root_model = "Mac17,9"
+compatible = ["Mac17,9"]
+unique_model = "Mac17,9"
+fdr_product_type = "Mac17,9"
+sub_product_type = "Mac17,9"
+compatible_app_variant = "MacFamily20,1"
+app_macho_architecture = "arm64"
+artwork_device_idiom = "mac"
+artwork_scale_factor = 2
+udid_version = 2
+product_name = "Xiaomi Pad 7 Pro"
+product_description = "Xiaomi Pad 7 Pro (Mac17,9)"
+product_soc_name = "Snapdragon 8s Gen 3"

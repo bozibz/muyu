@@ -1,0 +1,50 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors; UniXNU / onepluspad-2pro-macos contributors",
+  "name": "MuyuTouch",
+  "bundle": "com.unixnu.driver.MuyuTouch",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuTouch/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "MuyuTouch": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuTouch",
+      "IOClass": "MuyuTouchHID",
+      "IOProviderClass": "IOResources",
+      "IOProbeScore": 500,
+      "IOMatchCategory": "MuyuTouch",
+      "IOResourceMatch": "IOBSD"
+    },
+    "MuyuTouchScreenEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 21587,
+      "IOProbeScore": 3000,
+      "DigitizerCollectionDispatch": true,
+      "DisplayIntegrated": true
+    }
+  },
+  "vtable": [
+    {
+      "class": "MuyuTouchScreenHID",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ]
+}

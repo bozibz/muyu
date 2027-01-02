@@ -1,0 +1,22 @@
+name: Build problem · 构建问题
+description: Report a reproducible build or test failure · 构建或测试失败
+labels: [build]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove private paths, identifiers and credentials. Do not attach firmware or Apple input files.
+        请隐藏私有路径、设备标识和凭据。请勿上传固件或 Apple 构建输入。
+  - type: input
+    id: revision
+    attributes: {label: Git revision · 提交版本}
+    validations: {required: true}
+  - type: input
+    id: host
+    attributes: {label: Host OS and architecture · 主机系统与架构}
+    validations: {required: true}
+  - type: textarea
+    id: command
+    attributes: {label: Command and first relevant error with sensitive data removed · 脱敏后的命令和首个相关错误}
+    validations: {required: true}
+

@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Ported from mccding/UniXNU-xiaomipad6spro patches/board/08-board-storage-appex.patch
+# (commit 242116d15b6a59a606b51a2c4f05ef2c7b4d0ddd).
+#
+# System Settings -> Storage (Storage.appex) fixups for macOS 27.3 (26C5035r).
+# Whole-disk APFS physical stores lack MBR/GPT partitionChildren, causing
+# DisksController.fetchDisks() to omit userVolume and overwrite the valid
+# /System/Volumes/Data placeholder. Each patch replaces a `bl` call (opcode
+# 0x94xxxxxx) on a didUpdateDisks exit with `mov x0, #0` (little-endian 000080d2).
+#
+# Verify against the user's own extracted Storage.appex (26C5035r) before
+# enabling in any image build. No Apple binary is included in this repository.
+
+[target]
+name = "Storage"
+macos_version = "27.3"
+build = "26C5035r"
+format = "macho-fat-arm64e"
+bundle_path = "System/Library/ExtensionKit/Extensions/Storage.appex/Contents/MacOS/Storage"
+
+[[fixups]]
+slice = "arm64e-cpusub-2"
+offset = 0x13b760
+original = "3e230194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 1"
+
+[[fixups]]
+slice = "arm64e-cpusub-2"
+offset = 0x13bef8
+original = "58210194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 2"
+
+[[fixups]]
+slice = "arm64e-cpusub-2"
+offset = 0x13ce40
+original = "861d0194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 3"
+
+[[fixups]]
+slice = "arm64e-cpusub-2"
+offset = 0x13dc90
+original = "f2190194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 4"
+
+[[fixups]]
+slice = "arm64e-cpusub-0xc"
+offset = 0x2348c0
+original = "24190194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 1"
+
+[[fixups]]
+slice = "arm64e-cpusub-0xc"
+offset = 0x23500c
+original = "51170194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 2"
+
+[[fixups]]
+slice = "arm64e-cpusub-0xc"
+offset = 0x235ee4
+original = "9b130194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 3"
+
+[[fixups]]
+slice = "arm64e-cpusub-0xc"
+offset = 0x236cc4
+original = "23100194"
+replacement = "000080d2"
+note = "didUpdateDisks exit 4"

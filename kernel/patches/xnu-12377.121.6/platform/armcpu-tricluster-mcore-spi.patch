@@ -1,0 +1,45 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -422,7 +422,7 @@
+ static uint8_t gCoreClusterType[ARMCPU_SMP_SLOTS];
+ static volatile uint32_t gCoreOnlineMask = 0;
+ static uint32_t gExpectedOnlineMask = 0;
+-static int32_t gSpiCpuArg = -1;            // -1: auto P-core RR (excl. prime); 0: keep CPU0; 1..15: pin logical CPU
++static int32_t gSpiCpuArg = -1;            // -1: auto M-core (tri-cluster) or P-core (excl. prime) RR; 0: keep CPU0; 1..15: pin logical CPU
+ static volatile uint32_t gSmpSpiReady = 0;
+ static volatile uint32_t gSpiSleepPendingRestore = 0;
+ static uint32_t gSpiRrCursor = 0;
+@@ -449,17 +449,28 @@
+     if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
+     return gBootAffinity;
+   }
+-  // Auto mode: collect online non-boot P-cores; when >= 2 exist, drop the highest-numbered P-core (Prime core, e.g. X3).
++  // Auto mode: on tri-cluster HAS_MCORE topologies (E + M + P, e.g. SM8635 3E+4M+1P),
++  // collect online non-boot M-cores (Performance cluster) so the lone Prime P-core stays
++  // completely free of peripheral SPIs. On 2-cluster boards without M-cores, collect online
++  // non-boot P-cores and drop the highest-numbered P-core when >= 2 exist.
+   uint32_t targets[ARMCPU_SMP_SLOTS];
+   unsigned count = 0;
+   for (uint32_t c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+     if (c == gBootLogicalId || (online & (1U << c)) == 0) { continue; }
+-    if (gCoreClusterType[c] == static_cast<uint8_t> (CLUSTER_TYPE_P)) {
++    if (gCoreClusterType[c] == static_cast<uint8_t> (CLUSTER_TYPE_M)) {
+       targets[count++] = c;
+     }
+   }
+-  if (count >= 2) { --count; }
+   if (count == 0) {
++    for (uint32_t c = 0; c < ARMCPU_SMP_SLOTS; c++) {
++      if (c == gBootLogicalId || (online & (1U << c)) == 0) { continue; }
++      if (gCoreClusterType[c] == static_cast<uint8_t> (CLUSTER_TYPE_P)) {
++        targets[count++] = c;
++      }
++    }
++    if (count >= 2) { --count; }
++  }
++  if (count == 0) {
+     if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
+     return gBootAffinity;
+   }

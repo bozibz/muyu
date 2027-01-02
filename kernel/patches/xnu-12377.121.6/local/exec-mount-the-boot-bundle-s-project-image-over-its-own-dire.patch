@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:38:42 +0800
+Subject: [PATCH] exec: mount the boot bundle's project image over its own
+ directories
+
+SPDX-License-Identifier: APSL-2.0
+
+The project's own userland lived in the Data volume, which a boot bundle
+update does not rewrite, while the bundle's trust cache only names the code
+of its own build. With project-image=1 the kernel mounts the read-only APFS
+volume that the bundle carries next to the kernel collection and shows each
+directory listed in its /.project-mounts over the directory of the same
+path, read-only, before launchd starts: the sealed system's launchd job
+directories as a union view, the project's own directories of the Data
+volume replaced outright, so copies an earlier version left there stay
+hidden. Directories that the user or other software installs into are not
+covered, because the view makes the directory itself read-only.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5d02523..37d567f 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8432,6 +8432,165 @@ native_owner_firmlinks_prepare(void)
+ 	}
+ }
+ 
++/* The project image: the board project's own userland (GPU plugin, services, tools, firmware files) in a read-only APFS volume that the
++ * boot bundle carries next to the kernel collection and the trust cache that names its code, so the three always change together and
++ * a new bundle never depends on files an earlier one left in the Data volume. Only with boot-arg project-image=1, which the image
++ * builder sets when the bundle has one. The volume (found by its UUID, as the SystemOS one) is mounted read-only below the Data
++ * volume's private/var/db, and each directory its /.project-mounts names (one path per line) is shown read-only over the directory of
++ * the same path: below "/" for a path that begins with System/ (the sealed system's launchd job directories, which nothing writes), as
++ * a union view that adds the image's names to the system's; below the Data volume's root for every other, replacing it outright. The
++ * view makes the directory itself read-only (bindfs refuses a create), so the image lists only directories that
++ * are its own or the sealed system's, never one the user or other software installs into. A missing directory of the Data volume is
++ * made first, so a Data volume of any age takes any image. Mounted after the Data mount and before launchd starts. Never panics: a
++ * failure records its status and leaves the covered directories as they are. */
++#define NATIVE_PROJECT_VOLUME_UUID "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3"
++#define NATIVE_PROJECT_POINT NATIVE_OWNER_DATA_POINT "/private/var/db/project-image"
++#define NATIVE_PROJECT_LIST_BYTES 4096
++volatile int native_project_stage = 0;
++volatile int native_project_status = -1;
++volatile int native_project_views = 0;
++volatile int native_project_refused = 0;
++static int
++native_project_mkdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct mkdir_args request = {.path = scratch + 0x420, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	return error == EEXIST ? 0 : error;
++}
++static int
++native_project_view(proc_t p, user_addr_t scratch, const char *relative)
++{
++	char source[320], point[320];
++	struct mount_args request = {.type = scratch + 0x400, .path = scratch + 0x420,
++		                     .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x600};
++	int32_t result = 0;
++	int error = 0;
++	size_t length = strlen(relative);
++	if (!length || length > 200 || relative[0] == '/' || relative[length - 1] == '/' || strnstr(relative, "..", length) ||
++	    strnstr(relative, "//", length)) {
++		return EINVAL;
++	}
++	bool system = !strncmp(relative, "System/", 7);
++	/* Only the system's job directories are merged. A project directory replaces the Data volume's: a union lists a name from both
++	 * layers, and an earlier version's copy left in the Data volume beside the image's made a bundle with two of every file. */
++	if (!system) {
++		request.flags = MNT_RDONLY;
++	}
++	snprintf(source, sizeof(source), NATIVE_PROJECT_POINT "/%s", relative);
++	snprintf(point, sizeof(point), "%s/%s", system ? "" : NATIVE_OWNER_DATA_POINT, relative);
++	/* each ancestor of the directory in the Data volume, then the directory */
++	for (char *slash = point + sizeof(NATIVE_OWNER_DATA_POINT); !system && !error && (slash = strchr(slash, '/')) != NULL; slash++) {
++		*slash = 0;
++		error = native_project_mkdir(p, scratch, point);
++		*slash = '/';
++	}
++	if (!system && !error) {
++		error = native_project_mkdir(p, scratch, point);
++	}
++	if (error || (error = copyout("bindfs", request.type, 7)) || (error = copyout(point, request.path, strlen(point) + 1)) ||
++	    (error = copyout(source, request.data, strlen(source) + 1))) {
++		return error;
++	}
++	native_bindfs_boot_mount = 1;
++	error = mount(p, &request, &result);
++	native_bindfs_boot_mount = 0;
++	return error;
++}
++static void
++native_project_prepare(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	char device_path[64] = {0};
++	char *list = NULL;
++	dev_t device = NODEV;
++	vnode_t file = NULLVP;
++	vfs_context_t context = vfs_context_current();
++	int error, resid = 0;
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint64_t mount_flags = MNT_RDONLY;
++	uint16_t mode = 1;
++	uint32_t anonymous_owner = 99;
++	/* not a volume for the Finder: its directories appear in their usual places */
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120, .flags = MNT_RDONLY | MNT_DONTBROWSE,
++		                     .data = scratch + 0x200};
++	int32_t result = 0;
++	if (!PE_parse_boot_argn("project-image", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	native_project_stage = 1;
++	if (!native_verified_block_volume_device(NATIVE_PROJECT_VOLUME_UUID, &device, device_path, sizeof(device_path))) {
++		error = ENOENT;
++		goto done;
++	}
++	if ((error = native_project_mkdir(p, scratch, NATIVE_PROJECT_POINT)) != 0) {
++		goto done;
++	}
++	native_project_stage = 2;
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 8, &mount_flags, sizeof(mount_flags));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout("apfs", request.type, 5)) ||
++	    (error = copyout(NATIVE_PROJECT_POINT, request.path, sizeof(NATIVE_PROJECT_POINT))) ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
++	    (error = copyout(payload, request.data, sizeof(payload))) ||
++	    (error = mount(p, &request, &result))) {
++		goto done;
++	}
++	native_project_stage = 3;
++	list = kalloc_data(NATIVE_PROJECT_LIST_BYTES, Z_WAITOK | Z_ZERO);
++	if (list == NULL) {
++		error = ENOMEM;
++		goto done;
++	}
++	if ((error = vnode_open(NATIVE_PROJECT_POINT "/.project-mounts", FREAD, 0, 0, &file, context)) != 0) {
++		goto done;
++	}
++	error = vn_rdwr(UIO_READ, file, list, NATIVE_PROJECT_LIST_BYTES - 1, 0, UIO_SYSSPACE, 0, vfs_context_ucred(context), &resid, p);
++	vnode_close(file, FREAD, context);
++	if (error) {
++		goto done;
++	}
++	if (resid == 0) {
++		error = EFBIG;   /* the list did not fit: no partial set of views */
++		goto done;
++	}
++	native_project_stage = 4;
++	for (char *line = list, *next; line && *line; line = next) {
++		next = strchr(line, '\n');
++		if (next) {
++			*next++ = 0;
++		}
++		if (!*line) {
++			continue;
++		}
++		int refused = native_project_view(p, scratch, line);
++		if (refused) {
++			native_project_refused++;
++			error = refused;
++		} else {
++			native_project_views++;
++		}
++		printf("project image: %s: %d\n", line, refused);
++	}
++	if (!error) {
++		native_project_stage = 5;
++	}
++done:
++	if (list) {
++		kfree_data(list, NATIVE_PROJECT_LIST_BYTES);
++	}
++	native_project_status = error;
++	printf("project image: %s, stage %d, %d views, %d refused, status %d\n", device_path, native_project_stage, native_project_views,
++	    native_project_refused, error);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8493,6 +8652,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
+ 	if (!error) native_owner_firmlinks_prepare();
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) native_project_prepare(p, scratch);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

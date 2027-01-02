@@ -1,0 +1,308 @@
+From 02fc132dcb6ab6ce813c73458a977c2ba5243990 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 15 Dec 2026 21:58:17 +0800
+Subject: [PATCH] sfi/sched/piano_pm: Wave 22 SFI background throttling,
+ equal-pri/spill IPI tuning, and AST attribution
+
+---
+ osfmk/arm64/piano_pm.c        | 22 +++++++++++++++++
+ osfmk/kern/sched_amp_common.c | 46 +++++++++++++++++++++++++++++++++++
+ osfmk/kern/sched_prim.c       | 43 +++++++++++++++++++++++++++++++-
+ osfmk/kern/sfi.c              | 39 +++++++++++++++++++++++++++++
+ 4 files changed, 149 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 74ad94e..6516f07 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1456,6 +1456,24 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	uint64_t cur_rs = os_atomic_load(&piano_amp_rebal_skipped, relaxed);
+ 	uint64_t d_rs = cur_rs - seen_rebal_skip;
+ 	seen_rebal_skip = cur_rs;
++	extern uint64_t piano_amp_spill_skipped;
++	static uint64_t seen_spill_skip;
++	uint64_t cur_ss = os_atomic_load(&piano_amp_spill_skipped, relaxed);
++	uint64_t d_ss = cur_ss - seen_spill_skip;
++	seen_spill_skip = cur_ss;
++	extern uint64_t piano_eqpri_ipi_skipped;
++	static uint64_t seen_eq_skip;
++	uint64_t cur_es = os_atomic_load(&piano_eqpri_ipi_skipped, relaxed);
++	uint64_t d_es = cur_es - seen_eq_skip;
++	seen_eq_skip = cur_es;
++	extern uint64_t piano_ast_src_stats[5];
++	static uint64_t seen_ast_src[5];
++	uint64_t ast_d[5] = {0};
++	for (int ai = 0; ai < 5; ai++) {
++		uint64_t cur_a = os_atomic_load(&piano_ast_src_stats[ai], relaxed);
++		ast_d[ai] = cur_a - seen_ast_src[ai];
++		seen_ast_src[ai] = cur_a;
++	}
+ 	extern uint64_t k27_deny_exec_hits;
+ 	uint64_t deny_tot = os_atomic_load(&k27_deny_exec_hits, relaxed);
+ 	printf("piano-cpuidle: wakeups c0..7(t/i/sw): %s\n", wbuf);
+@@ -1463,6 +1481,10 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	    (unsigned long long)sigp_d[0], (unsigned long long)sigp_d[1], (unsigned long long)sigp_d[2],
+ 	    (unsigned long long)sigp_d[3], (unsigned long long)sigp_d[4], (unsigned long long)sigp_d[5],
+ 	    (unsigned long long)d_rs, (unsigned long long)deny_tot);
++	printf("piano-cpuidle: ast_src=%llu/%llu/%llu/%llu/%llu eq_skip=%llu sp_skip=%llu\n",
++	    (unsigned long long)ast_d[0], (unsigned long long)ast_d[1], (unsigned long long)ast_d[2],
++	    (unsigned long long)ast_d[3], (unsigned long long)ast_d[4],
++	    (unsigned long long)d_es, (unsigned long long)d_ss);
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-cpuidle: RPMh sleep %s\n", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index 2c9d3cd..2774bcb 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -61,7 +61,9 @@
+ int sched_amp_spill_deferred_ipi = 1;
+ TUNABLE_WRITEABLE(int, sched_amp_pcores_preempt_immediate_ipi, "muyu-amp-pcore-imm-ipi", 1);
+ static TUNABLE(uint32_t, muyu_amp_rebal_us, "muyu-amp-rebal-us", 0);
++static TUNABLE(uint32_t, muyu_amp_spill_us, "muyu-amp-spill-us", 0);
+ uint64_t piano_amp_rebal_skipped = 0;
++uint64_t piano_amp_spill_skipped = 0;
+ 
+ #if !CONFIG_SCHED_EDGE
+ 
+@@ -170,6 +172,25 @@ pset_signal_spill(processor_set_t pset, int spilled_thread_priority)
+ 	processor_t ast_processor = NULL;
+ 	ast_t preempt = AST_NONE;
+ 	uint64_t running_map = pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_RUNNING];
++	static uint64_t spill_cd_abs = 0;
++	static uint64_t last_spill_abs = 0;
++	if (muyu_amp_spill_us > 0 && running_map != 0) {
++		uint64_t cd = os_atomic_load(&spill_cd_abs, relaxed);
++		if (cd == 0) {
++			nanoseconds_to_absolutetime((uint64_t)muyu_amp_spill_us * NSEC_PER_USEC, &cd);
++			if (cd == 0) {
++				cd = 1;
++			}
++			os_atomic_store(&spill_cd_abs, cd, relaxed);
++		}
++		uint64_t now = mach_absolute_time();
++		uint64_t prev = os_atomic_load(&last_spill_abs, relaxed);
++		if (prev != 0 && now >= prev && (now - prev) < cd) {
++			os_atomic_inc(&piano_amp_spill_skipped, relaxed);
++			pset_unlock(pset);
++			return;
++		}
++	}
+ 	for (int cpuid = lsb_first(running_map); cpuid >= 0; cpuid = lsb_next(running_map, cpuid)) {
+ 		processor = processor_array[cpuid];
+ 		if (processor->current_recommended_pset_type == PSET_AMP_P) {
+@@ -200,6 +221,9 @@ pset_signal_spill(processor_set_t pset, int spilled_thread_priority)
+ 
+ 	pset_unlock(pset);
+ 	sched_ipi_perform(ast_processor, ipi_type);
++	if (ast_processor != NULL && muyu_amp_spill_us > 0) {
++		os_atomic_store(&last_spill_abs, mach_absolute_time(), relaxed);
++	}
+ 
+ 	if (preempt != AST_NONE) {
+ 		ast_t new_preempt = update_pending_nonurgent_preemption(processor, preempt);
+@@ -416,6 +440,24 @@ sched_amp_bounce_thread_group_from_ecores(processor_set_t pset, struct thread_gr
+ 	}
+ 
+ 	assert(pset->pset_type == PSET_AMP_E);
++	static uint64_t bounce_cd_abs = 0;
++	static uint64_t last_bounce_abs = 0;
++	if (muyu_amp_rebal_us > 0) {
++		uint64_t cd = os_atomic_load(&bounce_cd_abs, relaxed);
++		if (cd == 0) {
++			nanoseconds_to_absolutetime((uint64_t)muyu_amp_rebal_us * NSEC_PER_USEC, &cd);
++			if (cd == 0) {
++				cd = 1;
++			}
++			os_atomic_store(&bounce_cd_abs, cd, relaxed);
++		}
++		uint64_t now = mach_absolute_time();
++		uint64_t prev = os_atomic_load(&last_bounce_abs, relaxed);
++		if (prev != 0 && now >= prev && (now - prev) < cd) {
++			os_atomic_inc(&piano_amp_rebal_skipped, relaxed);
++			return;
++		}
++	}
+ 	uint64_t ast_processor_map = 0;
+ 	sched_ipi_type_t ipi_type[MAX_CPUS] = {SCHED_IPI_NONE};
+ 
+@@ -445,6 +487,10 @@ sched_amp_bounce_thread_group_from_ecores(processor_set_t pset, struct thread_gr
+ 		sched_ipi_perform(ast_processor, ipi_type[cpuid]);
+ 	}
+ 
++	if (ast_processor_map != 0 && muyu_amp_rebal_us > 0) {
++		os_atomic_store(&last_bounce_abs, mach_absolute_time(), relaxed);
++	}
++
+ 	splx(s);
+ }
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..032195b 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -132,10 +132,15 @@
+ #include <os/atomic_private.h>
+ #include <os/log.h>
+ 
++static TUNABLE(uint32_t, piano_ipi_stats_en, "piano-ipi-stats", 0);
+ 
+ struct sched_statistics PERCPU_DATA(sched_stats);
+ bool sched_stats_active;
+ 
++static TUNABLE(uint32_t, muyu_ipi_no_eqpri, "muyu-ipi-no-eqpri", 0);
++uint64_t piano_ast_src_stats[5] = {0};
++uint64_t piano_eqpri_ipi_skipped = 0;
++
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
+ TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 50); /* microseconds */
+@@ -1550,6 +1555,9 @@ thread_stop(
+ 			assert(thread->state & TH_RUN);
+ 			processor_t processor = thread->chosen_processor;
+ 			assert(processor != PROCESSOR_NULL);
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
+ 			cause_ast_check(processor);
+ 		}
+ 
+@@ -1658,6 +1666,9 @@ thread_wait(
+ 		if (oncpu) {
+ 			assert(thread->state & TH_RUN);
+ 			processor = thread->chosen_processor;
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
+ 			cause_ast_check(processor);
+ 		}
+ 
+@@ -4445,6 +4456,30 @@ sched_ipi_action(processor_t dst, thread_t thread, sched_ipi_event_t event)
+ 	default:
+ 		processor_set_pending_AST_URGENT(pset, dst, thread, SCHED_AST_URGENT_SET_REASON_IPI_DEFAULT);
+ 		atomic_bit_set(&pset->pending_AST_PREEMPT_cpu_mask, dst->cpu_id, memory_order_relaxed);
++#if !SCHED_TEST_HARNESS
++		if (__improbable(piano_ipi_stats_en) && ipi_type == SCHED_IPI_IMMEDIATE) {
++			unsigned ast_bkt = 4;
++			switch (event) {
++			case SCHED_IPI_EVENT_PREEMPT:
++				ast_bkt = 0;
++				break;
++			case SCHED_IPI_EVENT_REBALANCE:
++			case SCHED_IPI_EVENT_SMT_REBAL:
++				ast_bkt = 1;
++				break;
++			case SCHED_IPI_EVENT_SPILL:
++				ast_bkt = 2;
++				break;
++			case SCHED_IPI_EVENT_RT_PREEMPT:
++			case SCHED_IPI_EVENT_BOUND_THR:
++				ast_bkt = 3;
++				break;
++			default:
++				break;
++			}
++			os_atomic_inc(&piano_ast_src_stats[ast_bkt], relaxed);
++		}
++#endif
+ 		break;
+ 	}
+ 	return ipi_type;
+@@ -4594,7 +4629,16 @@ processor_setrun(
+ 			processor_set_pending_AST_URGENT(pset, processor, thread, SCHED_AST_URGENT_SET_REASON_SETRUN_PREEMPT);
+ 		} else if (processor->state == PROCESSOR_RUNNING &&
+ 		    (thread->sched_pri >= processor->current_pri)) {
+-			ipi_action = eInterruptRunning;
++			if (muyu_ipi_no_eqpri &&
++			    processor != current_processor() &&
++			    thread->sched_pri == processor->current_pri &&
++			    thread->sched_pri <= BASEPRI_DEFAULT &&
++			    (preempt & AST_URGENT) == 0 &&
++			    (options & (SCHED_REBALANCE | SCHED_STIR_POT)) == 0) {
++				os_atomic_inc(&piano_eqpri_ipi_skipped, relaxed);
++			} else {
++				ipi_action = eInterruptRunning;
++			}
+ 		}
+ 	} else {
+ 		/*
+@@ -6095,6 +6139,9 @@ set_sched_pri(
+ 		    processor != PROCESSOR_NULL &&
+ 		    processor != current_processor() &&
+ 		    processor->active_thread == thread) {
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
+ 			cause_ast_check(processor);
+ 		}
+ 	}
+@@ -7136,6 +7183,9 @@ thread_set_eager_preempt(thread_t thread)
+ 		if (last_processor != PROCESSOR_NULL &&
+ 		    last_processor->state == PROCESSOR_RUNNING &&
+ 		    last_processor->active_thread == thread) {
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
+ 			cause_ast_check(last_processor);
+ 		}
+ 
+diff --git a/osfmk/kern/sfi.c b/osfmk/kern/sfi.c
+index 33ac8f3..ad26de2 100644
+--- a/osfmk/kern/sfi.c
++++ b/osfmk/kern/sfi.c
+@@ -204,6 +204,25 @@ static void sfi_timer_per_class_on(
+ 	timer_call_param_t      param0,
+ 	timer_call_param_t      param1);
+ 
++static uint32_t muyu_sfi_bg_pct_cfg = 0;
++static thread_call_t muyu_sfi_arm_call = NULL;
++
++static void
++muyu_sfi_arm_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint32_t pct = muyu_sfi_bg_pct_cfg;
++	if (pct < 10 || pct > 95) {
++		return;
++	}
++	const uint64_t win_us = 50000ULL;
++	const uint64_t off_us = (win_us * (100ULL - pct)) / 100ULL;
++	kern_return_t kr0 = sfi_set_window(win_us);
++	kern_return_t kr1 = sfi_set_class_offtime(SFI_CLASS_DARWIN_BG, off_us);
++	kern_return_t kr2 = sfi_set_class_offtime(SFI_CLASS_MAINTENANCE, off_us);
++	printf("muyu-sfi: armed bg_pct=%u%% win=%lluus off=%lluus kr=%d/%d/%d\n",
++	    pct, (unsigned long long)win_us, (unsigned long long)off_us, kr0, kr1, kr2);
++}
++
+ /* Called early in boot, when kernel is single-threaded */
+ __startup_func
+ static void
+@@ -253,6 +272,26 @@ sfi_init(void)
+ 	}
+ }
+ 
++static void
++muyu_sfi_startup(void)
++{
++	uint32_t bg_pct = 0;
++	uint32_t delay_s = 45;
++	PE_parse_boot_argn("muyu-sfi-bg-pct", &bg_pct, sizeof(bg_pct));
++	PE_parse_boot_argn("muyu-sfi-delay-s", &delay_s, sizeof(delay_s));
++	if (bg_pct >= 10 && bg_pct <= 95) {
++		muyu_sfi_bg_pct_cfg = bg_pct;
++		muyu_sfi_arm_call = thread_call_allocate_with_options(
++		    muyu_sfi_arm_cb, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++		if (muyu_sfi_arm_call != NULL) {
++			uint64_t deadline = 0;
++			clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
++			thread_call_enter_delayed(muyu_sfi_arm_call, deadline);
++		}
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, muyu_sfi_startup);
++
+ /* Can be called before sfi_init() by task initialization, but after sfi_early_init() */
+ const char *
+ sfi_class_ledger_name(sfi_class_id_t class_id)
+-- 
+2.50.1 (Apple Git-155)
+

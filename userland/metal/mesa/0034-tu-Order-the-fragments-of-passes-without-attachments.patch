@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:35:21 +0800
+Subject: [PATCH] tu: Order the fragments of passes without attachments
+
+The flag that asks for rasterization order was ignored for a pipeline without
+colour attachments, as Vulkan has it. A driver built on Turnip also asks for it
+on behalf of shaders that read and write buffers and images in order.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_pipeline.cc | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -4594,6 +4594,15 @@ tu_pipeline_builder_parse_rasterization_order(
+    if (fs && fs->fs.dynamic_input_attachments_used)
+       pipeline->output.raster_order_attachment_access = true;
+ 
++   /* The order of overlapping fragments is worth something to shaders which
++    * write other memory, too, and then nothing need be attached.
++    */
++   const VkPipelineColorBlendStateCreateInfo *blend_info =
++      builder->create_info->pColorBlendState;
++   if (blend_info && (blend_info->flags &
++       VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT))
++      pipeline->output.raster_order_attachment_access = true;
++
+    bool raster_order_attachment_access =
+       pipeline->output.raster_order_attachment_access ||
+       pipeline->ds.raster_order_attachment_access ||

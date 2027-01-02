@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Apple headers kept byte-for-byte as published, trailing spaces included.
+*.h -text -whitespace

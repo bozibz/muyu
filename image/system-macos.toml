@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Native SystemOS inputs used by volume staging and installer compatibility.
+[apfs]
+format_ownership = ["-U", "0", "-G", "0"]
+read_mount = "nobrowse,owners,rdonly"
+write_mount = "nobrowse,owners,noatime"
+cleanup = [".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100"]
+
+[archive]
+# bsdtar copies decompressed data and xattrs. The copier transfers policy flags separately.
+metadata = ["-p", "--no-mac-metadata", "--xattrs", "--no-fflags"]
+# APFS_ARCHIVE_MASK in patches/linux-apfs-rw-archive-flags.patch:
+# SF_RESTRICTED | SF_NOUNLINK | UF_HIDDEN | UF_DATAVAULT | UF_NODUMP
+flags_mask = 0x00188081
+
+[cryptex]
+exclude = ["System/Library/dyld/dyld_shared_cache_x86_64*", "System/Library/dyld/aot_shared_cache*"]
+app = "System/Volumes/Preboot/Cryptexes/App"
+os_link = "System/Volumes/Preboot/Cryptexes/OS"
+os_target = "/"
+
+[system]
+template = "System/Library/Templates/Data"
+copy = [
+    "System/Library/Assets", "System/Library/AssetsV2", "System/Library/PreinstalledAssets",
+    "System/Library/PreinstalledAssetsV2", "System/Library/Speech",
+    "System/Library/CoreServices/CoreTypes.bundle/Contents/Library", "usr/libexec/cups", "usr/share/snmp",
+]
+data_root = "System/Library/DroidVMData"
+data_copy = ["Library/Apple", "Library/Application Support/Apple", "Library/Documentation", "Library/WebServer"]
+directories = [
+    "Library", "Users", "Applications", "Volumes", "cores", "opt", "pkg", "usr/local",
+    "System/Library/Caches", "System/Volumes/Hardware", "System/Volumes/Data",
+    "System/Volumes/Preboot/com.apple.security.cryptexd/Cryptexes", "sbin",
+]
+mount = "sbin/mount"
+stock_mount = "sbin/mount.real"
+wrapper_mode = 0o755
+
+[system.private_links]
+var = "private/var"
+etc = "private/etc"
+tmp = "private/tmp"
+
+[system.wrappers]
+"sbin/fsck" = '''#!/bin/sh
+exit 0
+'''
+"sbin/mount" = '''#!/bin/sh
+case "$1" in -P) exit 0 ;; esac
+exec /sbin/mount.real "$@"
+'''

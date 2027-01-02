@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 21 Dec 2026 19:30:00 +0800
+Subject: [PATCH] arm64: fix SM8635 s2idle addresses and add isolation gates
+
+Replace remaining SM8750 physical addresses and offsets verified wrong
+against SM8635 muyu-stock-abl.dtb, refuse PDC wakeup writes for GPIO 97,
+and add default-off opt-in isolation gates for winZ13 bringup:
+
+- PDC spi_cfg (osfmk/arm64/piano_pdc.h): fix PIANO_PDC_SPI_CFG_PAGE_PA
+  from SM8750 0x16440000 to SM8635 0x17400000 (+0xf0, size 0x64) per
+  muyu-stock-abl.dtb pdc@b220000.
+- PDC ranges & SPMI INTID (osfmk/arm64/piano_pdc.h): replace SM8750
+  qcom,pdc-ranges with SM8635 ranges ({0,480,94}, {94,609,31},
+  {125,63,1}, {126,716,12}, {138,251,5}, {143,244,4}), updating
+  PIANO_PDC_SPMI_INTID from 778 to 513 (spmi0_bus pin 1).
+- Hall GPIO 97 refusal (osfmk/arm64/piano_pdc.h, piano_pm.c): live winZ11
+  readback showed GPIO 97 INTR_CFG=0x702 (WAKEUP_PRESENT=0). Refuse
+  GPIO 97 unconditionally via piano_pdc_gpio_wakeup_allowed() and return 0
+  from piano_tlmm_gpio_to_pdc_pin() until SM8635 pin mappings are verified.
+- DISP_RSC (osfmk/arm64/piano_rpmh.h): update PIANO_DISP_RSC_SIZE from
+  0x1000 to 0x10000 and PIANO_DISP_RSC_TCS_OFFSET from 0x520 to 0x1c00 per
+  muyu-stock-abl.dtb disp_rsc@af20000. Record SM8635 sram@c3f0000 size
+  0x400 with compile-time bounds assertions for RPMH and DDR stats.
+- Opt-in isolation gates (osfmk/arm64/piano_s2idle_policy.h, piano_pm.c):
+  add default-0 boot-args piano-sleep-pdc=0/1, piano-sleep-disp-rsc=0/1,
+  and piano-sleep-rpmh-flush=0/1 parsed via piano_s2idle_gates_parse()
+  before mapping DISP_RSC/DISPCC or PDC, and report exact gate states
+  (pdc= / disp_rsc= / rpmh_flush=) in machdep.piano_sleep.
+
+License: APSL-2.0
+---
+ osfmk/arm64/piano_pdc.h           | 63 ++++++++++++++++-----------
+ osfmk/arm64/piano_pm.c            | 91 ++++++++++++++++++++++++++++-----------
+ osfmk/arm64/piano_rpmh.h          | 36 +++++++++-------
+ osfmk/arm64/piano_s2idle_policy.h | 34 +++++++++++++++
+ 4 files changed, 157 insertions(+), 67 deletions(-)
+---
+diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
+index 14e2a60..3db3f65 100644
+--- a/osfmk/arm64/piano_pdc.h
++++ b/osfmk/arm64/piano_pdc.h
+@@ -2,11 +2,12 @@
+  * SPDX-License-Identifier: APSL-2.0
+  * Copyright (c) 2026 yzddmr6.
+  *
+- * Pure inline C helpers and SM8750/PMK8550 hardware register models for unified PDC wakeup
+- * (Hall GPIO 97, PMK8550 RTC alarm, PMK8550 PON power key) over ArmCpu SPIs and SPMI PIC v7.
+- * Sources (Linux erhai-v1.0.2):
+- *   - drivers/irqchip/qcom-pdc.c & arch/arm64/boot/dts/qcom/sm8750.dtsi (pdc@b220000, spi_cfg@164400f0)
+- *   - drivers/pinctrl/qcom/pinctrl-sm8750.c & pinctrl-msm.c (TLMM INTR_CFG wakeup_enable_bit)
++ * Pure inline C helpers and SM8635/PMK8550 hardware register models for unified PDC wakeup
++ * (PMK8550 RTC alarm, PMK8550 PON power key; Hall GPIO 97 explicitly refused) over ArmCpu SPIs and SPMI PIC v7.
++ * Sources:
++ *   - SM8635 muyu-stock-abl.dtb: pdc@b220000 reg = <0xb220000 0x10000 0x174000f0 0x64>, qcom,pdc-ranges
++ *   - SM8635 muyu-stock-abl.dtb: spmi0_bus@c42d000 interrupts-extended = <pdc 1 IRQ_TYPE_LEVEL_HIGH>
++ *   - drivers/irqchip/qcom-pdc.c (pdc_v3_2), drivers/pinctrl/qcom/pinctrl-msm.c (INTR_CFG wakeup_enable_bit)
+  *   - drivers/spmi/spmi-pmic-arb.c (pmic_arb_v7 PIC OWNER_ACC_STATUS / CHNLS / qpnpint)
+  *   - drivers/rtc/rtc-pm8xxx.c (pmk8350_regs) & drivers/input/misc/pm8941-pwrkey.c
+  */
+@@ -18,10 +19,10 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-/* SM8750 PDC v3.2 (sm8750.dtsi pdc@b220000, drivers/irqchip/qcom-pdc.c pdc_v3_2) */
++/* SM8635 PDC v3.2 (muyu-stock-abl.dtb pdc@b220000 reg = <0xb220000 0x10000 0x174000f0 0x64>) */
+ #define PIANO_PDC_BASE_PA           0x0B220000ULL
+ #define PIANO_PDC_SIZE              0x10000u
+-#define PIANO_PDC_SPI_CFG_PAGE_PA   0x16440000ULL /* page containing 0x164400f0 (+0xf0..+0x154) */
++#define PIANO_PDC_SPI_CFG_PAGE_PA   0x17400000ULL /* page containing SM8635 0x174000f0 (+0xf0..+0x154) */
+ #define PIANO_PDC_SPI_CFG_PAGE_OFF  0xF0u
+ #define PIANO_PDC_SPI_CFG_SIZE      0x64u
+ 
+@@ -35,13 +36,13 @@
+ #define PIANO_PDC_GPIO_MASK         (1u << 4)     /* pdc_cfg_v3_2.gpio_irq_mask */
+ #define PIANO_PDC_GPIO_STS          (1u << 5)     /* pdc_cfg_v3_2.gpio_irq_sts */
+ 
+-#define PIANO_PDC_SPMI_PIN          1u            /* sm8750.dtsi spmi@c400000 <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
+-#define PIANO_PDC_SPMI_INTID        778u          /* qcom,pdc-ranges <0 745 51>: 745 + 1 + 32 = 778 */
+-#define PIANO_PDC_HALL_GPIO         97u           /* sm8750-erhai.dts switch-lid gpio97 */
+-#define PIANO_PDC_HALL_PIN          100u          /* pinctrl-sm8750.c { 97, 100 } */
+-#define PIANO_PDC_HALL_INTID        643u          /* qcom,pdc-ranges <98 609 32>: 609 + (100 - 98) + 32 = 643 */
++#define PIANO_PDC_SPMI_PIN          1u            /* SM8635 muyu-stock-abl.dtb spmi0_bus <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
++#define PIANO_PDC_SPMI_INTID        513u          /* SM8635 qcom,pdc-ranges <0 480 94>: 480 + 1 + 32 = 513 */
++#define PIANO_PDC_HALL_GPIO         97u           /* SM8635 winZ11 INTR_CFG=0x702 (WAKEUP_PRESENT=0): NOT Hall wake, refused */
++#define PIANO_PDC_HALL_PIN          0u            /* unverified on SM8635; refused */
++#define PIANO_PDC_HALL_INTID        0u            /* unverified on SM8635; refused */
+ #define PIANO_PDC_KBD_GPIO          96u
+-#define PIANO_PDC_KBD_PIN           129u          /* pinctrl-sm8750.c { 96, 129 } */
++#define PIANO_PDC_KBD_PIN           0u            /* SM8750 mapping unverified on SM8635; refused */
+ 
+ /* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c) */
+ #define PIANO_HALL_DEBOUNCE_US      5000u
+@@ -98,17 +99,17 @@ struct piano_pdc_range {
+ 	uint32_t count;
+ };
+ 
+-/* sm8750.dtsi qcom,pdc-ranges -> GIC INTID (SPI + 32) */
++/* SM8635 muyu-stock-abl.dtb qcom,pdc-ranges -> GIC INTID (SPI + 32) */
+ static inline uint32_t
+ piano_pdc_pin_to_intid(uint32_t pin)
+ {
+ 	static const struct piano_pdc_range ranges[] = {
+-		{ 0u,   745u, 51u },
+-		{ 51u,  527u, 47u },
+-		{ 98u,  609u, 32u },
+-		{ 130u, 717u, 12u },
+-		{ 142u, 251u,  5u },
+-		{ 147u, 796u, 16u },
++		{ 0u,   480u, 94u },
++		{ 94u,  609u, 31u },
++		{ 125u,  63u,  1u },
++		{ 126u, 716u, 12u },
++		{ 138u, 251u,  5u },
++		{ 143u, 244u,  4u },
+ 	};
+ 	for (uint32_t i = 0; i < (uint32_t)(sizeof(ranges) / sizeof(ranges[0])); i++) {
+ 		if (pin >= ranges[i].pin_base && pin - ranges[i].pin_base < ranges[i].count) {
+@@ -118,15 +119,25 @@ piano_pdc_pin_to_intid(uint32_t pin)
+ 	return 0u;
+ }
+ 
+-static inline uint32_t
+-piano_tlmm_gpio_to_pdc_pin(uint32_t gpio)
++/*
++ * Guard against writing PDC/TLMM wakeup configuration for non-wakeup GPIOs.
++ * Live readback on winZ11 proved GPIO 97 has INTR_CFG=0x702 (WAKEUP_PRESENT=0)
++ * and is NOT the SM8635 Hall wake pin; refuse it unconditionally.
++ */
++static inline bool
++piano_pdc_gpio_wakeup_allowed(uint32_t gpio, uint32_t intr_cfg)
+ {
+ 	if (gpio == PIANO_PDC_HALL_GPIO) {
+-		return PIANO_PDC_HALL_PIN;
+-	}
+-	if (gpio == PIANO_PDC_KBD_GPIO) {
+-		return PIANO_PDC_KBD_PIN;
++		return false;
+ 	}
++	return (intr_cfg & PIANO_TLMM_WAKEUP_PRESENT) != 0u;
++}
++
++static inline uint32_t
++piano_tlmm_gpio_to_pdc_pin(uint32_t gpio)
++{
++	/* SM8635 GPIO->PDC pin mappings are not yet verified; GPIO 97 is explicitly refused. */
++	(void)gpio;
+ 	return 0u;
+ }
+ 
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 57613d6..4c8ef35 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -270,9 +270,11 @@ static int64_t piano_psci_version = -1, piano_psci_suspend_features = -1, piano_
+  * u64 last exited, u64 accumulated}, the times in 19.2 MHz ticks. cxsd and ddr accumulating as fast as the time asleep is
+  * what CX collapse and DDR self-refresh look like (Ubuntu's pass criterion).
+  */
+-#define PIANO_RPMH_STATS        0x0C3F0000ULL
++#define PIANO_RPMH_STATS        0x0C3F0000ULL /* SM8635 muyu-stock-abl.dtb: sram@c3f0000 size 0x400 */
+ #define PIANO_RPMH_RECORDS      0x48
+ #define PIANO_APPS_RSC_DRV2     0x17A20000ULL
++_Static_assert(PIANO_RPMH_RECORDS + 3u * 32u <= PIANO_RPMH_STATS_SIZE,
++    "RPMh stats records must fit within SM8635 sram@c3f0000 (0x400)");
+ 
+ static volatile uint32_t *piano_rpmh_stats;
+ static const volatile uint32_t *piano_smem;
+@@ -363,6 +365,27 @@ piano_tcs_wr32_sync(uint32_t off, uint32_t val)
+ 	}
+ }
+ 
++static uint32_t piano_sleep_pdc;                  /* piano-sleep-pdc=0/1: opt-in PDC mapping & arming (default 0) */
++static uint32_t piano_sleep_disp_rsc;             /* piano-sleep-disp-rsc=0/1: opt-in DISP_RSC/DISPCC MMIO dump (default 0) */
++static uint32_t piano_sleep_rpmh_flush;           /* piano-sleep-rpmh-flush=0/1: opt-in RPMh SLEEP/WAKE TCS flush (default 0) */
++
++static void
++piano_s2idle_gates_parse(void)
++{
++	uint32_t v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-pdc", &v, sizeof(v))) {
++		piano_sleep_pdc = piano_s2idle_gate_norm(v);
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-disp-rsc", &v, sizeof(v))) {
++		piano_sleep_disp_rsc = piano_s2idle_gate_norm(v);
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-rpmh-flush", &v, sizeof(v))) {
++		piano_sleep_rpmh_flush = piano_s2idle_gate_norm(v);
++	}
++}
++
+ static void
+ piano_rpmh_ensure_init(void)
+ {
+@@ -377,6 +400,7 @@ piano_rpmh_ensure_init(void)
+ 		}
+ 		return;
+ 	}
++	piano_s2idle_gates_parse();
+ 	volatile uint8_t *drv2 = (volatile uint8_t *)ml_io_map(PIANO_RPMH_DRV2_PA, PIANO_RPMH_DRV2_SIZE);
+ 	if (drv2 != NULL) {
+ 		piano_rsc_drv2 = drv2;
+@@ -386,9 +410,11 @@ piano_rpmh_ensure_init(void)
+ 			piano_rpmh_ncpt = ncpt;
+ 		}
+ 	}
+-	piano_gcc_disp_ahb = (volatile uint8_t *)ml_io_map(PIANO_GCC_DISP_AHB_PA, PIANO_GCC_DISP_AHB_SIZE);
+-	piano_dispcc_gate = (volatile uint8_t *)ml_io_map(PIANO_DISPCC_GATE_PA, PIANO_DISPCC_GATE_SIZE);
+-	piano_disp_rsc = (volatile uint8_t *)ml_io_map(PIANO_DISP_RSC_PA, PIANO_DISP_RSC_SIZE);
++	if (piano_sleep_disp_rsc == 1u) {
++		piano_gcc_disp_ahb = (volatile uint8_t *)ml_io_map(PIANO_GCC_DISP_AHB_PA, PIANO_GCC_DISP_AHB_SIZE);
++		piano_dispcc_gate = (volatile uint8_t *)ml_io_map(PIANO_DISPCC_GATE_PA, PIANO_DISPCC_GATE_SIZE);
++		piano_disp_rsc = (volatile uint8_t *)ml_io_map(PIANO_DISP_RSC_PA, PIANO_DISP_RSC_SIZE);
++	}
+ 	/* Linux drivers/soc/qcom/cmd-db.c: MEMREMAP_WC on aop-cmd-db@81c60000; map RO unmappable once, then release. */
+ 	const void *cmddb = (const void *)io_map(PIANO_CMD_DB_PA, PIANO_CMD_DB_SIZE, VM_WIMG_WCOMB, VM_PROT_READ, true);
+ 	if (cmddb != NULL) {
+@@ -607,7 +633,7 @@ piano_rpmh_write_ctrl_tcs(uint32_t tcs_id, const struct piano_rpmh_tcs_batch *b)
+ static void
+ piano_rpmh_flush_irqs_off(void)
+ {
+-	if (piano_rsc_drv2 == NULL || !piano_rpmh_cache.dirty) {
++	if (!piano_s2idle_rpmh_flush_allowed(piano_sleep_rpmh_flush, piano_rsc_drv2 != NULL, piano_rpmh_cache.dirty)) {
+ 		return;
+ 	}
+ 	if (__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
+@@ -685,7 +711,8 @@ piano_rpmh_capture_snap_irqs_off(void)
+ 			    (struct piano_rpmh_cache_snap){ e->addr, e->wake_val, e->sleep_val };
+ 		}
+ 	}
+-	if (piano_gcc_disp_ahb != NULL && piano_dispcc_gate != NULL && piano_disp_rsc != NULL) {
++	if (piano_s2idle_disp_rsc_allowed(piano_sleep_disp_rsc,
++	    piano_gcc_disp_ahb != NULL && piano_dispcc_gate != NULL && piano_disp_rsc != NULL)) {
+ 		piano_disp_rsc_capture(piano_gcc_disp_ahb_rd32, piano_dispcc_gate_rd32,
+ 		    piano_disp_rsc_rd32, NULL, &piano_disp_rsc_snap);
+ 	} else {
+@@ -2388,18 +2415,23 @@ piano_sleep_hw_setup(void)
+ 	}
+ 	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + (uint64_t)piano_gpio_hall * 0x1000ULL, 0x1000);
+ 	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + (uint64_t)piano_gpio_kbd_status * 0x1000ULL, 0x1000);
+-	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
+-	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
++	if (piano_sleep_pdc == 1u) {
++		piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
++		piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
++	}
+ 	piano_spmi_intr = (volatile uint32_t *)ml_io_map(PIANO_SPMI_INTR_PA, 0x1000);
+ 	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);
+-	if (piano_pdc_base != NULL) {
++	if (piano_sleep_pdc == 1u && piano_pdc_base != NULL) {
+ 		piano_pdc_version = piano_pdc_rd32(PIANO_PDC_VERSION_REG);
+ 		piano_pdc_ok = piano_pdc_version != 0xffffffffu && piano_pdc_version >= PIANO_PDC_MIN_VERSION &&
+ 		    piano_pdc_spicfg != NULL;
+ 	}
+-	if (piano_pdc_ok) {
++	if (piano_s2idle_pdc_allowed(piano_sleep_pdc, piano_pdc_ok)) {
+ 		uint32_t hall_pin = piano_tlmm_gpio_to_pdc_pin(piano_gpio_hall);
+-		if (hall_pin != 0u && piano_pdc_pin_to_intid(hall_pin) == PIANO_PDC_HALL_INTID && piano_hall != NULL) {
++		uint32_t hall_cfg = piano_hall != NULL ? piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] : 0u;
++		if (hall_pin != 0u && piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, hall_cfg) &&
++		    PIANO_PDC_HALL_INTID != 0u && piano_pdc_pin_to_intid(hall_pin) == PIANO_PDC_HALL_INTID &&
++		    piano_hall != NULL) {
+ 			if (armcpu_spi_attach(PIANO_PDC_HALL_INTID, true, piano_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
+ 				(void)armcpu_spi_set_enabled(PIANO_PDC_HALL_INTID, false);
+ 				piano_pdc_hall_attached = true;
+@@ -2429,22 +2461,24 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
+ 	piano_pdc_hall_armed = false;
+ 	piano_pdc_pon_armed = false;
+ 	piano_pdc_rtc_armed = false;
+-	if (!piano_pdc_ok) {
++	if (!piano_s2idle_pdc_allowed(piano_sleep_pdc, piano_pdc_ok)) {
+ 		return;
+ 	}
+ 	if ((b->src & PIANO_SRC_LID) != 0u && piano_pdc_hall_attached && piano_hall != NULL) {
+-		piano_pdc_hall_rising = true; /* piano_pm_wake_arm keeps PIANO_SRC_LID only when closed (0). */
+ 		uint32_t cfg = piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2];
+-		piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] = piano_tlmm_intr_cfg_arm(cfg, piano_pdc_hall_rising);
+-		piano_hall[PIANO_TLMM_INTR_STS_OFF >> 2] = 1u;
+-		__builtin_arm_dsb(DSB_SY);
+ 		uint32_t pin = piano_tlmm_gpio_to_pdc_pin(piano_gpio_hall);
+-		uint32_t pcfg = piano_pdc_rd32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin);
+-		piano_pdc_wr32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin,
+-		    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_RISING, true));
+-		piano_pdc_set_spi_level(PIANO_PDC_HALL_INTID, false);
+-		if (armcpu_spi_set_enabled(PIANO_PDC_HALL_INTID, true) == KERN_SUCCESS) {
+-			piano_pdc_hall_armed = true;
++		if (pin != 0u && piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, cfg) && PIANO_PDC_HALL_INTID != 0u) {
++			piano_pdc_hall_rising = true; /* piano_pm_wake_arm keeps PIANO_SRC_LID only when closed (0). */
++			piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] = piano_tlmm_intr_cfg_arm(cfg, piano_pdc_hall_rising);
++			piano_hall[PIANO_TLMM_INTR_STS_OFF >> 2] = 1u;
++			__builtin_arm_dsb(DSB_SY);
++			uint32_t pcfg = piano_pdc_rd32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin);
++			piano_pdc_wr32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin,
++			    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_RISING, true));
++			piano_pdc_set_spi_level(PIANO_PDC_HALL_INTID, false);
++			if (armcpu_spi_set_enabled(PIANO_PDC_HALL_INTID, true) == KERN_SUCCESS) {
++				piano_pdc_hall_armed = true;
++			}
+ 		}
+ 	}
+ 	if (piano_pdc_spmi_attached) {
+@@ -2862,7 +2896,9 @@ piano_handle_hall_irq(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ 	}
+ 	uint32_t pin = piano_tlmm_gpio_to_pdc_pin(piano_gpio_hall);
+-	if (piano_pdc_ok && pin != 0u) {
++	uint32_t hall_cfg = piano_hall != NULL ? piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] : 0u;
++	if (piano_s2idle_pdc_allowed(piano_sleep_pdc, piano_pdc_ok) && pin != 0u &&
++	    piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, hall_cfg)) {
+ 		uint32_t pcfg = piano_pdc_rd32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin);
+ 		piano_pdc_wr32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin,
+ 		    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_RISING, true));
+@@ -3686,8 +3722,9 @@ piano_sleep_system_up(void (*request_sleep)(void))
+ size_t
+ piano_sleep_format(char *buf, size_t len)
+ {
+-	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
++	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, pdc=%u, disp_rsc=%u, rpmh_flush=%u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
+ 	    "last %llu ms by %s, total %llu ms; wakes:", piano_sleep_on ? "on" : "off", piano_sleep_state, piano_sleep_pd,
++	    piano_sleep_pdc, piano_sleep_disp_rsc, piano_sleep_rpmh_flush,
+ 	    piano_sleep_poll_ms, piano_sleep_wake, piano_sleep_max_s, piano_sleep_count, piano_sleep_aborts, piano_sleep_last_ms,
+ 	    piano_s2idle_reason_name(piano_sleep_last_reason), piano_sleep_total_ms);
+ 	for (int r = 2; r < (int)(sizeof(piano_wake_names) / sizeof(piano_wake_names[0])) && n < len; r++) {
+@@ -3787,6 +3824,7 @@ piano_sleep_init(void)
+ 		printf("piano-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
+ 		return;
+ 	}
++	piano_s2idle_gates_parse();
+ 	piano_rpmh_ensure_init();
+ 	PE_parse_boot_argn("piano-sleep-state", &piano_sleep_state, sizeof(piano_sleep_state));
+ 	PE_parse_boot_argn("piano-sleep-pd", &piano_sleep_pd, sizeof(piano_sleep_pd));
+@@ -3837,9 +3875,10 @@ piano_sleep_init(void)
+ 	piano_wdt_call = thread_call_allocate_with_options(piano_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	piano_sleep_on = true;
+-	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s (pd=%u) while suspended (%s), wake mask %#x (1 power key, "
++	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s (pd=%u pdc=%u disp_rsc=%u rpmh_flush=%u) while suspended (%s), wake mask %#x (1 power key, "
+ 	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms, max %u s%s\n", piano_idle_e[level].name,
+-	    piano_sleep_pd, piano_osi ? "OS-initiated" : "platform-coordinated", piano_sleep_wake, piano_sleep_poll_ms,
++	    piano_sleep_pd, piano_sleep_pdc, piano_sleep_disp_rsc, piano_sleep_rpmh_flush,
++	    piano_osi ? "OS-initiated" : "platform-coordinated", piano_sleep_wake, piano_sleep_poll_ms,
+ 	    piano_sleep_max_s, piano_sleep_test_s ? ", test sleeps (piano-sleep-test)" : "");
+ 	if (piano_llcc_live && piano_sleep_state >= 3 && level < 3) {
+ 		printf("piano-sleep: ss3 while suspended once the LLCC island reads reserved at a suspend's entry (piano-llcc-island-live=1)\n");
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 0ed6c1e..4bc35c3 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -66,15 +66,15 @@ void piano_rpmh_adsp_handover(void);
+ /* sm8635 (cliffs / muyu) apps_rsc@17a00000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+ #define PIANO_RPMH_DRV2_PA          0x17A20000ULL
+ #define PIANO_RPMH_DRV2_SIZE        0x10000u
+-#define PIANO_RPMH_TCS_OFFSET       0xD00u /* sm8750.dtsi: qcom,tcs-offset = <0xd00> */
++#define PIANO_RPMH_TCS_OFFSET       0xD00u /* muyu-stock-abl.dtb: qcom,tcs-offset = <0xd00> */
+ #define PIANO_CMD_DB_PA             0x81C60000ULL
+ #define PIANO_CMD_DB_SIZE           0x20000u
+ 
+-/* sm8750.dtsi: qcom,tcs-config = <ACTIVE_TCS 3>, <SLEEP_TCS 2>, <WAKE_TCS 2>, <CONTROL_TCS 0> */
++/* muyu-stock-abl.dtb: qcom,tcs-config = <ACTIVE_TCS 3>, <SLEEP_TCS 2>, <WAKE_TCS 2>, <CONTROL_TCS 0> */
+ #define PIANO_RPMH_ACTIVE_TCS_BASE  0u
+ #define PIANO_RPMH_ACTIVE_TCS_CNT   3u
+ #define PIANO_RPMH_SLEEP_TCS_BASE   3u
+-/* sm8750.dtsi: qcom,tcs-config SLEEP_TCS count = 2 */
++/* muyu-stock-abl.dtb: qcom,tcs-config SLEEP_TCS count = 2 */
+ #define PIANO_RPMH_SLEEP_TCS_CNT    2u
+ #define PIANO_RPMH_WAKE_TCS_BASE    5u
+ #define PIANO_RPMH_WAKE_TCS_CNT     2u
+@@ -1280,13 +1280,15 @@ piano_rpmh_amc_send_chunk(const struct piano_rpmh_io *io, bool stuck[PIANO_RPMH_
+ }
+ 
+ /*
+- * Stock DT disp_rsc@af20000 (qcom,rpmh-rsc / qcom,sde-cesta) and power/clock gate:
+- * - GCC_DISP_AHB_CBCR (0x00127004): must be accessible (CLK_OFF == 0 or CLK_ENABLE && HW_CTL)
+- *   before touching dispcc@0xaf00000.
+- * - DISP_CC_MDSS_RSCC_BCR (0x0af0c000) & DISP_CC_MDSS_RSCC_AHB_CLK (0x0af0c00c): non-GDSC
+- *   RSCC block reset/AHB branch (Linux drivers/clk/qcom/dispcc-sm8750.c:1871,1890); must be
+- *   deasserted and accessible before reading disp_rsc@0x0af20000.
+- * - disp_rsc@0x0af20000: drv-0, tcs-offset 0x520, tcs-distance 0x150, tcs-config <SLEEP=1, WAKE=1>.
++ * SM8635 muyu-stock-abl.dtb disp_rsc@af20000 (qcom,rpmh-rsc / qcom,sde-rsc) and power/clock gate:
++ * - GCC_DISP_AHB_CBCR (0x00127004): verified in gcc-cliffs.ko (DpuSurvey.h kGcc + kGccDispAhb);
++ *   must be accessible (CLK_OFF == 0 or CLK_ENABLE && HW_CTL) before touching dispcc@0xaf00000.
++ * - DISP_CC_MDSS_CORE_GDSC (0x0af09000): verified in muyu-stock-abl.dtb (qcom,gdsc@af09000) & DpuHw.h.
++ * - DISP_CC_MDSS_NON_GDSC_AHB (0x0af0c004): verified in DpuSurvey.h (kCcNonGdscAhb = 0xc004).
++ * - DISP_CC_MDSS_RSCC_BCR (0x0af0c000), DISP_CC_MDSS_RSCC_AHB_CLK (0x0af0c00c), and TCS stride
++ *   (0x150) are not independently listed in muyu-stock-abl.dtb; reads stay gated behind opt-in
++ *   piano-sleep-disp-rsc=1 (default 0).
++ * - disp_rsc@0x0af20000: reg size 0x10000, drv-0, tcs-offset 0x1c00, tcs-config <SLEEP=1, WAKE=1>.
+  */
+ #define PIANO_GCC_DISP_AHB_PA           0x00127000ULL
+ #define PIANO_GCC_DISP_AHB_SIZE         0x1000u
+@@ -1294,14 +1296,14 @@ piano_rpmh_amc_send_chunk(const struct piano_rpmh_io *io, bool stuck[PIANO_RPMH_
+ #define PIANO_DISPCC_GATE_PA            0x0AF08000ULL
+ #define PIANO_DISPCC_GATE_SIZE          0x5000u
+ #define PIANO_DISPCC_MDSS_GDSC_OFF      0x1000u /* 0x0af09000 relative to 0x0af08000 */
+-#define PIANO_DISPCC_RSCC_BCR_OFF       0x4000u /* 0x0af0c000 */
++#define PIANO_DISPCC_RSCC_BCR_OFF       0x4000u /* 0x0af0c000 (unverified in DTB; gated) */
+ #define PIANO_DISPCC_NON_GDSC_AHB_OFF   0x4004u /* 0x0af0c004 */
+-#define PIANO_DISPCC_RSCC_AHB_OFF       0x400Cu /* 0x0af0c00c */
++#define PIANO_DISPCC_RSCC_AHB_OFF       0x400Cu /* 0x0af0c00c (unverified in DTB; gated) */
+ 
+ #define PIANO_DISP_RSC_PA               0x0AF20000ULL
+-#define PIANO_DISP_RSC_SIZE             0x1000u
+-#define PIANO_DISP_RSC_TCS_OFFSET       0x520u
+-#define PIANO_DISP_RSC_TCS_STRIDE       0x150u
++#define PIANO_DISP_RSC_SIZE             0x10000u /* muyu-stock-abl.dtb: reg = <0xaf20000 0x10000> */
++#define PIANO_DISP_RSC_TCS_OFFSET       0x1C00u  /* muyu-stock-abl.dtb: qcom,tcs-offset = <0x1c00> */
++#define PIANO_DISP_RSC_TCS_STRIDE       0x150u   /* unverified in DTB; gated by piano-sleep-disp-rsc */
+ #define PIANO_DISP_RSC_MAX_TCS          8u
+ #define PIANO_DISP_RSC_MAX_NCPT         16u
+ #define PIANO_DISP_RSC_MAX_SLOTS        (PIANO_DISP_RSC_MAX_TCS * PIANO_DISP_RSC_MAX_NCPT)
+@@ -1541,12 +1543,16 @@ piano_rpmh_preserve_mmcx_sleep(struct piano_rpmh_cache *c)
+ 	c->dirty = true;
+ }
+ 
++/* SM8635 muyu-stock-abl.dtb: sram@c3f0000 (qcom,rpmh-stats-v4) reg = <0xc3f0000 0x400>. */
++#define PIANO_RPMH_STATS_SIZE      0x400u
+ /* Linux drivers/soc/qcom/qcom_stats.c rpmh_data.ddr_stats_offset = 0xb8 (PIANO_RPMH_STATS + 0xb8). */
+ #define PIANO_DDR_STATS_OFF        0xB8u
+ #define PIANO_DDR_STATS_MAGIC      0xA1157A75u
+ #define PIANO_DDR_STATS_MAX_MODES  20u
+ #define PIANO_DDR_STATS_TYPE_LPM   0u
+ #define PIANO_DDR_STATS_TYPE_FREQ  1u
++_Static_assert(PIANO_DDR_STATS_OFF + 8u + PIANO_DDR_STATS_MAX_MODES * 16u <= PIANO_RPMH_STATS_SIZE,
++    "DDR stats window must fit within SM8635 sram@c3f0000 (0x400)");
+ 
+ struct piano_ddr_stats_entry {
+ 	uint32_t name;
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index d22d9b9..b5fa477 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -401,4 +401,38 @@ piano_s2idle_pd_probe_verdict(int from_reset, int64_t psci_ret,
+ 	return from_reset != 0 ? "resumed" : "returned";
+ }
+ 
++/* ---- 5. SM8635 s2idle hardware isolation gates (default safe / explicit opt-in) ---- */
++
++struct piano_s2idle_gates {
++	uint32_t pdc;        /* piano-sleep-pdc=0/1: PDC mapping & s2idle arming (default 0) */
++	uint32_t disp_rsc;   /* piano-sleep-disp-rsc=0/1: DISP_RSC/DISPCC dump MMIO reads (default 0) */
++	uint32_t rpmh_flush; /* piano-sleep-rpmh-flush=0/1: RPMh SLEEP/WAKE TCS flush writes (default 0) */
++};
++
++#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u }
++
++static inline uint32_t
++piano_s2idle_gate_norm(uint32_t val)
++{
++	return (val == 1u) ? 1u : 0u;
++}
++
++static inline bool
++piano_s2idle_pdc_allowed(uint32_t pdc_gate, bool pdc_ok)
++{
++	return pdc_gate == 1u && pdc_ok;
++}
++
++static inline bool
++piano_s2idle_disp_rsc_allowed(uint32_t disp_rsc_gate, bool mapped)
++{
++	return disp_rsc_gate == 1u && mapped;
++}
++
++static inline bool
++piano_s2idle_rpmh_flush_allowed(uint32_t rpmh_flush_gate, bool drv2_mapped, bool dirty)
++{
++	return rpmh_flush_gate == 1u && drv2_mapped && dirty;
++}
++
+ #endif /* PIANO_S2IDLE_POLICY_H */

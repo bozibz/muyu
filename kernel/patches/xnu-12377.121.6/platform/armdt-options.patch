@@ -1,0 +1,13 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/drivers/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/drivers/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -53,7 +53,7 @@
+ 
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
+ }
+ 
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)

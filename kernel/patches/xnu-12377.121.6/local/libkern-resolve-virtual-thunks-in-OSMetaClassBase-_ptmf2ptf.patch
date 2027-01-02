@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:13:47 +0800
+Subject: [PATCH] libkern: resolve virtual thunks in OSMetaClassBase::_ptmf2ptf
+
+
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index e8e8de3..45d5426 100644
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -707,14 +707,6 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
+ 	}
+-#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination)
+-	/*
+-	 * Not with this compiler: without Apple clang's __builtin_load_member_function_pointer, OSMemberFunctionCast of a
+-	 * virtual function is its virtual thunk, the same for every object, so every event source compared passive and an
+-	 * IOInterruptEventSource never ran (IOMobileFramebufferLegacy's power state changes). Polling a passive source is
+-	 * harmless (IOEventSource::checkForWork does nothing), so all are active unless marked kPassive.
+-	 */
+-#else
+ 	else if (controlG) {
+ 		void *  ptr1;
+ 		void *  ptr2;
+@@ -726,7 +718,6 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 			result = false;
+ 		}
+ 	}
+-#endif
+ 
+ 	return result;
+ }
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+index b7ce8ca..cf0f758 100644
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -197,7 +197,8 @@ OSMetaClassBase::_RESERVEDOSMetaClassBase6()
+ 
+ OSMetaClassBase::_ptf_t
+ #if defined(HAS_APPLE_PAC) && \
+-        __has_feature(ptrauth_member_function_pointer_type_discrimination)
++        __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++        __has_builtin(__builtin_load_member_function_pointer)
+ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self __attribute__((unused)),
+     void (OSMetaClassBase::*func)(void))
+ #else
+@@ -230,6 +231,55 @@ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self,
+ 		    ptrauth_key_function_pointer,
+ 		    ptrauth_function_pointer_type_discriminator(_ptf_t));
+ 	}
++#if !__has_builtin(__builtin_load_member_function_pointer)
++	/*
++	 * Without __builtin_load_member_function_pointer, a virtual member
++	 * function pointer carries a shared compiler-emitted vfpthunk rather
++	 * than a per-instance slot pointer, making override checks such as
++	 * IOServicePM fPCDFunctionOverride compare equal across subclasses.
++	 * Resolve self's vtable entry when pfn matches the arm64e vfpthunk.
++	 */
++	if (self && pfn) {
++		const uint32_t *insns = (const uint32_t *)ptrauth_strip(
++			(const void *)pfn, ptrauth_key_function_pointer);
++		if (insns[0] == 0xf9400010u &&
++		    insns[1] == 0xaa0003f1u &&
++		    (insns[2] & 0xffe0001fu) == 0xf2e00011u &&
++		    insns[3] == 0xdac11a30u &&
++		    insns[4] == 0xaa1003f1u &&
++		    insns[5] == 0xdac147f1u &&
++		    insns[6] == 0xeb11021fu &&
++		    insns[7] == 0x54000040u &&
++		    insns[8] == 0xd4388e40u &&
++		    (insns[9] & 0xff8003e0u) == 0x91000200u &&
++		    (insns[10] & 0xffc003e0u) == 0xf9400200u) {
++			uint32_t reg_a = insns[9] & 0x1fu;
++			uint32_t reg_b = insns[10] & 0x1fu;
++			size_t off_add = (size_t)(((insns[9] >> 10) & 0xfffu) <<
++			    (((insns[9] >> 22) & 1u) ? 12 : 0));
++			size_t off_ldr = (size_t)(((insns[10] >> 10) & 0xfffu) * 8u);
++			if (off_add == off_ldr &&
++			    insns[11] == (0xaa0003f0u | (reg_a << 16)) &&
++			    (insns[12] & 0xffe0001fu) == 0xf2e00010u &&
++			    insns[13] == (0xd71f0810u | (reg_b << 5))) {
++				uint16_t vptr_disc = (uint16_t)((insns[2] >> 5) & 0xffffu);
++				uint16_t entity_hash = (uint16_t)((insns[12] >> 5) & 0xffffu);
++				const void *raw_vptr = *(const void *const *)self;
++				const void *vtable = ptrauth_auth_data(raw_vptr,
++				    ptrauth_key_cxx_vtable_pointer,
++				    ptrauth_blend_discriminator(self, vptr_disc));
++				const _ptf_t *vtentryp =
++				    (const _ptf_t *)((uintptr_t)vtable + off_ldr);
++				uintptr_t auth_data =
++				    ptrauth_blend_discriminator(vtentryp, entity_hash);
++				pfn = ptrauth_auth_and_resign(*vtentryp,
++				    ptrauth_key_function_pointer, auth_data,
++				    ptrauth_key_function_pointer,
++				    ptrauth_function_pointer_type_discriminator(_ptf_t));
++			}
++		}
++	}
++#endif
+ 	return pfn;
+ #else
+ 	if (map.pTMF.delta & 1) {

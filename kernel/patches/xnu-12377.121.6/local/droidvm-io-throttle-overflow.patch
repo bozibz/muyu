@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:47:40 +0800
+Subject: [PATCH] bsd/specfs: avoid 32-bit signed overflow in I/O throttle
+ timer delay past 24.9 days
+
+Ported from Droid-VM-UniXNU/UniXNU-droidvm@53e656318e314a8c1cd25918008299ad4e3da63d
+(ipados27/patches/xnu-12377/droidvm-io-throttle-overflow.patch, BSD-2-Clause-Patent).
+
+An unused throttle level has period start 0, so (min_target - now) equals
+-uptime. Between 24.9 and 49.7 days uptime, casting elapsed milliseconds to
+signed 32-bit int wraps positive and schedules the throttle wake timer days in
+the future, stalling throttled I/O threads behind logd. Clamp negative
+elapsed.tv_sec to 0 before the int cast.
+
+diff --git a/bsd/miscfs/specfs/spec_vnops.c b/bsd/miscfs/specfs/spec_vnops.c
+index cff3a9a..2b61602 100644
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -1261,7 +1261,11 @@ throttle_timer_start(struct _throttle_io_info_t *info, boolean_t update_io_count
+ 			}
+ 			elapsed = min_target;
+ 			timevalsub(&elapsed, &now);
+-			target_msecs = (int)(elapsed.tv_sec * 1000 + elapsed.tv_usec / 1000);
++			/*
++			 * A level nothing has been issued at yet has its period start at 0: the target is then the whole
++			 * uptime in the past, which past 2^31 ms (24.9 days) came out positive here, a timer days away.
++			 */
++			target_msecs = elapsed.tv_sec < 0 ? 0 : (int)(elapsed.tv_sec * 1000 + elapsed.tv_usec / 1000);
+ 
+ 			if (target_msecs <= 0) {
+ 				/*

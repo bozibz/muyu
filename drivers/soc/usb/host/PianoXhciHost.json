@@ -1,0 +1,34 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang",
+  "name": "PianoXhciHost",
+  "bundle": "com.unixnu.driver.PianoXhciHost",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoXhciHost/objects.json",
+  "start": "_piano_xhcihost_start",
+  "stop": "_piano_xhcihost_stop",
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.driver.usb.AppleUSBXHCI": "1.2"
+  },
+  "personalities": {
+    "PianoXhciHost on PianoUsbHostNub": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoXhciHost",
+      "IOClass": "PianoXhciHost",
+      "IOProviderClass": "PianoUsbHostNub",
+      "IONameMatch": "usb-host0",
+      "IOProbeScore": 1000,
+      "UsbHostControllerUSB2LPMPolicy": 0
+    }
+  },
+  "vtable": {
+    "class": "PianoXhciHost",
+    "base": "AppleUSBXHCI",
+    "base_kext": "com.apple.driver.usb.AppleUSBXHCI",
+    "slots": 427,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "SoftwareAES",
+  "bundle": "com.unixnu.driver.SoftwareAES",
+  "copyright": "Copyright © 2026 ArmVirtPlatform contributors",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/SoftwareAES/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOCryptoAcceleratorFamily": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "NativeAES": {
+      "CFBundleIdentifier": "com.unixnu.driver.SoftwareAES",
+      "IOClass": "NativeAES",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "NativeAES"
+    }
+  },
+  "vtable": {
+    "class": "NativeAES",
+    "base": "IOAESAccelerator",
+    "base_kext": "com.apple.iokit.IOCryptoAcceleratorFamily",
+    "slots": 285,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

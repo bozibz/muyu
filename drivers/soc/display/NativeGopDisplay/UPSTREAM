@@ -1,0 +1,74 @@
+macOS-DroidVM (github.com/Droid-VM/macOS-DroidVM) 11ac316b789d81fc9f734e15645456f536c05141
+(branch el1/native-variant; the file is as committed in a1e3f4e), BSD-2-Clause-Patent (SPDX header of the file):
+overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp (sha256 2f89789f3d9d77c49307bd7bc535f379a94a57ae20440df177bec55ef0cd0b5d).
+Taken: stage 1 (the CPU copy of the swap's main IOSurface into the boot framebuffer, BGRA / RGhA / b3a8, on its own thread), the
+IOMobileFramebufferLegacy hooks as AppleParavirtDisplay implements them, the macOS 27.0.1 offsets, the display attributes, timing and
+colour elements, the power states and the swap info notifications.
+Removed: the virtio-gpu scanout (stage 2), the waits for the virtio GPU's 3D work, ParavirtDisplayPrefs and the
+AppleParavirtDisplay registry name. The AppleParavirtGPU nub is this package's own (the end of NativeGopDisplay.cpp), so the source
+kext is not linked natively.
+Changed: class and registry name NativeGopDisplay; probe() gate (the ADT marker native-gop-display, boot-arg native-gop-display=0/1
+over it, never with /arm-io/virtio-gpu); piano defaults (239x163 mm, 60 Hz) and the ADT's panel-*/refresh-hz/framebuffer-* properties; integer dot pitch;
+"NativeGopDisplay: ..." logs at every init step; optional colour bars (native-gop-display-bars=1); product attributes.
+
+IOMobileFramebufferABI.h is not copied: tooling/k27/build-native-gop-display.sh generates it at build time with the k27 tree's
+scripts/gen-iomfb-abi.py from the collection the KC is built from (out/kc/kc27.bin, 27.0.1 26A434); the result is byte-identical to
+overlay/kext/DroidVMDisplay/IOMobileFramebufferABI.h at 11ac316 (sha256 78fd62697802cc576612f6367700bc1e0b9b861727c23c16932880839137d36b).
+
+Read, not copied: UniXNU GopFramebuffer d711e8c9de58825c9a758907cb15c409a804a537 (BSD-2-Clause-Patent). Its macOS display attributes
+are the same as the source file's (its README), and its macOS build binds IOMobileFramebufferLegacy through UniXNU's XnuPrelink ABI fixtures of
+the 27.3 (26C5035r) collection, not the 27.0.1 collection this KC uses. Its DPU direct-flip path (dpu-scanout=2) is the later step.
+
+UniXNU-piano (2026-11-11): the PianoDpu callouts, new code, each off without its boot argument:
+piano-dpu-pcc (swap_set_color_matrix / set_gamma_table logged and handed to PianoDpuColorMatrix / PianoDpuGammaTable; without it both
+stay the stubs AppleParavirtDisplay has), piano-dpu-panel (each display power change to PianoDpuPanel), piano-dpu-refresh=auto (each
+frame shown to PianoDpuSwap). The service is found by class, as PianoBacklight's.
+
+UniXNU-piano (2026-11-11): PianoDp's D6 probe, new code, off without its boot arguments (piano-dp=1
+with piano-dp-fake=S or piano-dp-fake-boot=1; package/PianoDp/DpFake.h, included): a second instance of the class on the same nub
+(the personality NativeGopDisplayExternal, its own match category, NativeGopDisplayRole "piano-dp-fake"; the nub's DisplayPortCount
+2), backed by a RAM surface instead of the boot framebuffer, with its own timing, size, IOMFBUUID and product attributes, none of the
+panel's callouts, starting disconnected (hotPlug_notify(0)) and hot-plugged by a work-loop timer on the schedule DpFake.h computes;
+its VBL timer stops while it is disconnected. Every log line names its instance (GOPLOG: "NativeGopDisplay: " for the panel, unchanged,
+"NativeGopDisplay-ext: " for the second display). Without the arguments the second personality's probe refuses silently and the panel's
+behaviour and lines are as before.
+
+UniXNU-piano (2026-11-12): the composition (new code, GopCompose.h, host-tested in tests/gop_host.cpp
+§5a), on by default. Every layer of a swap goes into the copy: layer 0 the frame as before, layer 1 (WindowServer's cursor, 'BGRA'
+premultiplied) blended over it at its origin, clipped at the panel's edges; a cursor-only swap redraws the cursor's old and new
+rectangles only; layers 2 and 3 are logged once per kind, not composed. The two layer-1 origin words (+97, +101) and the use of
+IOSurface::getImageOriginAndExtents were read from AppleParavirtDisplay's code in the same collection the earlier offsets came from
+(program_hardware_gated(bool) and program_hardware_cursor_gated(IOSurface *, int, int), kc27.bin, the k27 tree's scripts/kc-disasm.py),
+the addresses recorded at kSwapLayer1X/Y. The copy race closed: a swap completes once its own job is done (native-gop-display-defer=2;
+1 waits only while a read is in the way, 0 the old behaviour), and a refresh copy in a swap's way stops at its next row; the copy
+thread's request is a job (a snapshot of the layers) in one slot (newest state wins, a refresh never displaces a swap's job). The fence
+rule: a job is drawn only once the GPU retired its swap's fence (before: 50 ms, then copied anyway); native-gop-display-gpu-fence-ms
+(1000) is the hang guard, after which the job is left undrawn and the ticks retry; refresh copies after fence-covered frames only the
+last by default (native-gop-display-refresh=1; 2 the old default), and fence-checked. Flip mode offers a frame to PianoDpu only while
+no cursor is on the panel. native-gop-display-cursor=0 leaves layer 1 undrawn as before.
+
+UniXNU-piano (2026-11-12): damage copies and the idle tick (new code, GopCompose.h, host-tested
+§5c), on by default, native-gop-display-damage=0 the behaviour before. The swap's dirty region (16 bytes at +417 of the swap request,
+valid when +552 bit 0 is set) and the layers' source and destination rectangles (+17 + 16 i, +81 + 16 i) were read from the family's
+own code in the same collection (IOMobileFramebufferLegacy::swap_submit, which copies them from the client's IOMFBSwapRec +664 / +716 /
++172 / +268, and getCurrentDirtyRegion_gated(); kc27.bin, the k27 tree's scripts/kc-disasm.py), the addresses recorded at
+kSwapDirtyRegion. A fence-covered frame with a region recomposes only it and the cursor's rectangles; points outside it are compared
+with the panel after each such frame (one that differs turns damage off for the boot); the whole panel at least every
+native-gop-display-damage-full seconds. The VBL tick stops while the display is on and nothing moves (native-gop-display-vbl=2, flip
+mode's rule; the family calls swap_begin_gated when a swap becomes ready, swap_queue_finalize_gated); the periodic lines are timed by
+the clock instead of by tick counts.
+
+UniXNU-piano (2026-12-22): protection_bits() override returning 0 (GopCompose.h kProtectionBits), adapted from UniXNU
+GopFramebuffer PR #18 (53f49cd506aa8e07adcfda22a620a2c70671e5b6, BSD-2-Clause-Patent). Upstream overrides
+uint64_t protectionBits() in its wrapper ABI; NativeGopDisplay binds generated IOMobileFramebufferABI.h slot 367 directly as
+uint32_t protection_bits() override.
+
+UniXNU-muyu (2026-12-25): per-surface scanout sync + 120 Hz anti-60Hz-latchup / pre-row-0 late GPU fence relatch:
+- 64-frame elastic PeriodEstimator (`observe`), Darwin 26/27 2-frame 60 Hz latch-up breaker (`EscapeLatchup`), and `lagBin()` in
+  GopRefresh.h / NativeGopDisplay.cpp, adapted from UniXNU/GopFramebuffer (`379eaa8`, BSD-2-Clause-Patent, NativeTimedPresent.h)
+  with boot-arg escape hatches (`native-gop-display-period-est`, `native-gop-display-timed-present`, `native-gop-display-anti-latchup`).
+- Pre-row-0 late GPU fence relatch state machine in GopRelatch.h / NativeGopDisplay.cpp, adapted from Snapintosh/SnapAdreno
+  (`a2d43d0`, MIT, `src/AdrenoDisplayRelatch.h`) with boot-arg escape hatches (`native-gop-display-relatch`,
+  `native-gop-display-relatch-poll-us`, `native-gop-display-relatch-guard-us`).
+- Per-surface scanout sync via MuyuGpu `"native-adreno-surface-fences"` platform function (`native-gop-display-surface-sync`),
+  replacing coarse client-wide DisplayHold fence waits when per-surface manifest proof succeeds.

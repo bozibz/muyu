@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 09:30:56 +0800
+Subject: [PATCH] arm64: enable __ARM_RANGE_TLBI__ on BCM2837 (SM8635)
+
+Align BCM2837.h with VMAPPLE.h by defining __ARM_RANGE_TLBI__ 1. SM8635
+(Cortex-X4/A720/A520) natively implements ARMv8.4 range TLBI
+(RVAE1IS/RVALE1IS), turning 128-leaf pmap_remove_options batches from
+128 per-page TLBI broadcasts into a single ranged invalidation and
+enabling pmap_clear_refmod_range_options().
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index ed49357..1e507e7 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -33,6 +33,7 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++#define __ARM_RANGE_TLBI__        1
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ /*
+  * k27 0075: per-pmap page-table attributes (osfmk/arm/pmap): every user pmap takes the 4 KiB, level-0-rooted, 47-bit geometry

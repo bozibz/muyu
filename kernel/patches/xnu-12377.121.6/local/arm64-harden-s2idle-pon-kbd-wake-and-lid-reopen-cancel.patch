@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:25:00 +0800
+Subject: [PATCH] arm64: harden s2idle PON/keyboard wake and lid reopen cancel
+
+Keep PMK8550 PON wake sources armed until a valid baseline sample arrives,
+clear SM8750 TLMM keyboard wake INTR_STATUS latches before suspend entry
+instead of disarming keyboard wake, tag AC lid demand sleep via bit 19,
+and cancel lid-triggered sleep attempts on debounced cover reopen or an
+open raw Hall baseline even when optional driver vetoes are disabled.
+
+Based on lenzhang/UniXNU-xiaomipad8pro e6b67916.
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+---
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 381c057..55a81e2 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -266,7 +266,7 @@ extern "C" bool piano_sleep_enabled(void);
+ extern "C" int piano_s2idle_enter(void (*quiesce)(void), void (*active)(void));
+ extern "C" const char *piano_s2idle_reason_name(int reason);
+ /* k27 0064: a driver's cancel of this suspend (osfmk/arm64/piano_pm.c), its window and piano-sleep-cancel-test */
+-extern "C" void piano_s2idle_cancel_window(bool fresh);
++extern "C" void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ extern "C" bool piano_s2idle_cancel_test_due(void);
+ 
+ static void
+@@ -285,7 +285,7 @@ static void
+ piano_sleep_kernel(IOPMrootDomain *rootDomain)
+ {
+ 	printf("IOCPUSleepKernel enter (piano: suspend-to-idle)\n");
+-	piano_s2idle_cancel_window(false);   /* k27 0064: the drivers' PreSleep may cancel (a cancel from their kOff stays) */
++	piano_s2idle_cancel_window(false, false);   /* k27 0064: the drivers' PreSleep may cancel (a cancel from their kOff stays) */
+ 	rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
+ 	IOPlatformActionsPreSleep();
+ 	if (piano_s2idle_cancel_test_due()) {
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 885b969..16fa218 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -538,7 +538,8 @@ extern "C" const char *piano_s2idle_reason_name(int reason);
+ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
+ /* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+-extern "C" void piano_s2idle_cancel_window(bool fresh);
++extern "C" void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
++extern "C" void piano_s2idle_lid_opened(void);
+ 
+ /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
+ static void
+@@ -4554,7 +4555,10 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ 	if (SLEEP_STATE == newPowerState) {
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+ 		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
+-		piano_s2idle_cancel_window(true);
++		piano_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
++		if (!clamshellClosed) {
++			piano_s2idle_lid_opened();
++		}
+ #endif
+ 		notifierThread = current_thread();
+ 
+@@ -8958,7 +8962,14 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 	 * Sleep Now!
+ 	 */
+ 	if (msg & kIOPMSleepNow) {
+-		privateSleepSystem(kIOPMSleepReasonSoftware);
++		uint32_t reason = kIOPMSleepReasonSoftware;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/* PianoPolicy::kLidSleepNow (bit 19) tags AC lid demand sleep without altering reported AC state. */
++		if (piano_sleep_enabled() && (msg & (1u << 19))) {
++			reason = kIOPMSleepReasonClamshell;
++		}
++#endif
++		privateSleepSystem(reason);
+ 	}
+ 
+ 	/*
+@@ -8999,6 +9010,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 		// Update our internal state and tell general interest clients
+ 		clamshellClosed = false;
+ 		clamshellExists = true;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		piano_s2idle_lid_opened();
++#endif
+ 
+ 		// Don't issue a hid tickle when lid is open and polled on wake
+ 		if (msg & kIOPMSetValue) {
+@@ -9333,6 +9347,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+ 
+ 	case kStimulusDemandSystemSleep:
+ 		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/* The lid can reopen while the demand-sleep stimulus is in the PM queue. */
++		if (arg == kIOPMSleepReasonClamshell && piano_sleep_enabled() && !clamshellClosed) {
++			break;
++		}
++#endif
+ 		displayIdleForDemandSleep = true;
+ 		if (wrangler && wranglerIdleSettings) {
+ 			// Request wrangler idle only when demand sleep is triggered
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index cd41575..ee1a57e 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1963,9 +1963,13 @@ piano_wake_baseline(struct piano_pm_wake *b)
+ 	uint8_t pon = 0, misc = 0;
+ 	bool pon_ok = piano_pon_apid >= 0 && piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
+ 	bool usb_ok = piano_typec_apid >= 0 && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
+-	piano_pm_wake_arm(b, piano_sleep_wake, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
+-	    piano_kbd_status != NULL, piano_kbd_status ? piano_kbd_status[2] : 0, piano_kbd_status ? piano_kbd_status[3] : 0,
+-	    usb_ok, misc);
++	piano_pm_wake_arm(b, piano_sleep_wake, piano_pon_apid >= 0, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
++	    piano_kbd_status != NULL, piano_kbd_status ? piano_kbd_status[2] : 0, usb_ok, misc);
++	if (piano_kbd_status != NULL && (b->src & PIANO_SRC_KEYBOARD) != 0u) {
++		/* SM8750 TLMM INTR_STATUS (+0x0c) clears on writing 0 (Linux pinctrl-msm.c / pinctrl-sm8750.c). */
++		piano_kbd_status[3] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	}
+ }
+ 
+ /* One look at the armed sources, interrupts masked (only those not armed in PDC are polled): a PIANO_WAKE_* reason, or 0. */
+@@ -2529,13 +2533,24 @@ piano_cancel_lock_drop(boolean_t istate)
+ }
+ 
+ void
+-piano_s2idle_cancel_window(bool fresh)
++piano_s2idle_cancel_window(bool fresh, bool lid_sleep)
++{
++	if (!piano_sleep_on) {
++		return;
++	}
++	boolean_t istate = piano_cancel_lock_take();
++	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh, lid_sleep && (piano_sleep_wake & PIANO_SRC_LID));
++	piano_cancel_lock_drop(istate);
++}
++
++void
++piano_s2idle_lid_opened(void)
+ {
+ 	if (!piano_sleep_on) {
+ 		return;
+ 	}
+ 	boolean_t istate = piano_cancel_lock_take();
+-	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh);
++	piano_cancel_lid_opened(&piano_cancel);
+ 	piano_cancel_lock_drop(istate);
+ }
+ 
+@@ -2576,13 +2591,22 @@ piano_s2idle_cancel(const char *who, const char *why)
+ 	return r;
+ }
+ 
+-/* The suspend's own look at the window: SHUT also shuts it (the freeze, or a return before it). True when it is cancelled;
+- * then the first caller's name and reason in WHO / WHY. */
++/* The park wait polls without consuming the veto. The abort path consumes it at the freeze boundary. */
+ static bool
+-piano_cancel_take(bool shut, char *who, char *why)
++piano_cancel_is_pending(void)
+ {
+ 	boolean_t istate = piano_cancel_lock_take();
+-	const bool cancelled = shut ? piano_cancel_shut(&piano_cancel) : piano_cancel_pending(&piano_cancel);
++	const bool pending = piano_cancel_pending(&piano_cancel);
++	piano_cancel_lock_drop(istate);
++	return pending;
++}
++
++/* Consume a veto and copy the first caller's name and reason. At FREEZE, shut the window even without a veto. */
++static bool
++piano_cancel_take(bool freeze, char *who, char *why)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	const bool cancelled = piano_cancel_consume(&piano_cancel, freeze);
+ 	if (cancelled) {
+ 		memcpy(who, piano_cancel.who, PIANO_CANCEL_WHO);
+ 		memcpy(why, piano_cancel.why, PIANO_CANCEL_WHY);
+@@ -2655,9 +2679,9 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	const int boot = cpu_number();
+ 	const uint32_t n = ++piano_sleep_count;
+-	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
++	/* k27 0064: consume any kOff or PreSleep veto. Otherwise leave the window open for the park. */
+ 	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
+-	if (piano_cancel_take(true, cancel_who, cancel_why)) {
++	if (piano_cancel_take(false, cancel_who, cancel_why)) {
+ 		piano_sleep_last_ms = 0;
+ 		piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
+ 		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
+@@ -2685,6 +2709,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	struct piano_pm_wake base;
+ 	piano_wake_baseline(&base);
++	/* An open raw Hall baseline can precede the debounced notification.
++	 * After a closed baseline, the normal lid wake detector stays armed. */
++	if (piano_hall != NULL && !(base.src & PIANO_SRC_LID)) {
++		piano_s2idle_lid_opened();
++	}
+ 	piano_wdt_arm();
+ 	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+@@ -2717,7 +2746,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+ 	while ((os_atomic_load(&piano_parked, acquire) & want) != want) {
+-		if (piano_cancel_take(false, cancel_who, cancel_why)) {   /* k27 0064: a driver's cancel while the others park */
++		if (piano_cancel_is_pending()) {   /* k27 0064: a driver's cancel while the others park */
+ 			abort_why = "cancelled";
+ 			break;
+ 		}
+@@ -2768,6 +2797,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 			piano_sleep_aborts++;
+ 			printf("piano-sleep: suspend %u aborted: CPUs %#x %s\n", n, missing, abort_why);
+ 		}
++		piano_sleep_last_ms = 0;
+ 		piano_sleep_last_reason = why;
+ 		piano_sleep_reasons[why]++;
+ 		piano_cancel_end();
+@@ -3130,7 +3160,12 @@ piano_s2idle_cancel(const char *who __unused, const char *why __unused)
+ }
+ 
+ void
+-piano_s2idle_cancel_window(bool fresh __unused)
++piano_s2idle_cancel_window(bool fresh __unused, bool lid_sleep __unused)
++{
++}
++
++void
++piano_s2idle_lid_opened(void)
+ {
+ }
+ 
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 624c067..2c57a8b 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -56,7 +56,9 @@ void piano_sleep_system_up(void (*request_sleep)(void));
+  */
+ int piano_s2idle_cancel(const char *who, const char *why);
+ /* IOPMrootDomain (FRESH: the drivers about to go down) and IOCPUSleepKernel (before PreSleep): the window for the next suspend. */
+-void piano_s2idle_cancel_window(bool fresh);
++void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
++/* The root domain received a lid-open notification during the current attempt. */
++void piano_s2idle_lid_opened(void);
+ /* IOCPUSleepKernel: piano-sleep-cancel-test names the suspend about to happen. */
+ bool piano_s2idle_cancel_test_due(void);
+ 
+@@ -97,6 +99,6 @@ __END_DECLS
+ #define PIANO_WAKE_TIMER        6   /* piano-sleep-max */
+ #define PIANO_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
+ #define PIANO_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
+-#define PIANO_WAKE_CANCELLED    9   /* k27 0064: a driver cancelled it (piano-sleep-cancel=1): nothing was suspended */
++#define PIANO_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
+ 
+ #endif /* _ARM64_PIANO_PM_H_ */
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index 0815693..d8fac84 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -108,30 +108,31 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ /* What each source read before the suspend. */
+ struct piano_pm_wake {
+ 	uint32_t src;                   /* the sources armed */
+-	bool     power_down, volume_down, usb_attached;
++	bool     pon_known, power_down, volume_down, usb_attached;
+ 	uint32_t open_samples;
+ };
+ 
+ /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover wakes by opening only
+  * (armed when it reads closed: the hall line low); the keyboard's status line only with the cover open and its owner latching
+- * rising edges (raw status) with nothing latched yet; USB on any attach change. */
++ * rising edges (raw status), after clearing the previous epoch's latch; USB on any attach change. */
+ static inline void
+-piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+-    bool kbd_ok, uint32_t kbd_cfg, uint32_t kbd_status, bool usb_ok, uint8_t typec_misc)
++piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
++    bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+ {
+ 	b->src = wanted;
+ 	b->open_samples = 0;
++	b->pon_known = pon_ok;
+ 	b->power_down = pon_ok && (pon & PIANO_PON_KPDPWR) != 0;
+ 	b->volume_down = pon_ok && (pon & PIANO_PON_RESIN) != 0;
+ 	b->usb_attached = usb_ok && (typec_misc & 1) != 0;
+-	if (!pon_ok) {
++	if (!pon_present) {
+ 		b->src &= ~(uint32_t)(PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN);
+ 	}
+ 	bool closed = hall_ok && (hall_io & 1) == 0;
+ 	if (!closed) {
+ 		b->src &= ~(uint32_t)PIANO_SRC_LID;
+ 	}
+-	if (!hall_ok || closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0 || (kbd_status & 1) != 0) {
++	if (!hall_ok || closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0) {
+ 		b->src &= ~(uint32_t)PIANO_SRC_KEYBOARD;
+ 	}
+ 	if (!usb_ok) {
+@@ -154,11 +155,12 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t
+ 	if ((b->src & (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN)) && pon_ok) {
+ 		bool power = (pon & PIANO_PON_KPDPWR) != 0, volume = (pon & PIANO_PON_RESIN) != 0;
+ 		int r = 0;
+-		if ((b->src & PIANO_SRC_POWER) && power && !b->power_down) {
++		if (b->pon_known && (b->src & PIANO_SRC_POWER) && power && !b->power_down) {
+ 			r = PIANO_PM_WAKE_POWER_KEY;
+-		} else if ((b->src & PIANO_SRC_VOLUME_DOWN) && volume && !b->volume_down) {
++		} else if (b->pon_known && (b->src & PIANO_SRC_VOLUME_DOWN) && volume && !b->volume_down) {
+ 			r = PIANO_PM_WAKE_VOLUME_DOWN;
+ 		}
++		b->pon_known = true;
+ 		b->power_down = power;
+ 		b->volume_down = volume;
+ 		if (r != 0) {
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index 943de85..d990f91 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -68,7 +68,7 @@ piano_llcc_live_due(int seen, int *said)
+ 
+ #define PIANO_WINDOW_CLOSED     0   /* no system sleep in progress */
+ #define PIANO_WINDOW_OPEN       1   /* the drivers' kOff, the platform sleep actions, the park */
+-#define PIANO_WINDOW_SHUT       2   /* the freeze: nothing else runs any more */
++#define PIANO_WINDOW_SHUT       2   /* freeze committed or a cancellation is unwinding */
+ 
+ /* A request's answer (piano_s2idle_cancel; IOPMrootDomain's "piano-sleep-cancel" maps them to IOReturns). */
+ #define PIANO_CANCEL_TAKEN      0   /* this suspend will not happen (asked now or by an earlier caller) */
+@@ -79,6 +79,7 @@ piano_llcc_live_due(int seen, int *said)
+ struct piano_cancel {
+ 	uint32_t window;                /* PIANO_WINDOW_* */
+ 	uint32_t attempt;               /* the suspend the window is for (its number in machdep.piano_sleep) */
++	bool     lid_sleep;             /* this attempt was requested by closing the lid */
+ 	bool     cancelled;
+ 	uint32_t callers;               /* the requests taken in this window */
+ 	char     who[PIANO_CANCEL_WHO]; /* the first caller's, printable, always terminated */
+@@ -106,13 +107,14 @@ piano_cancel_copy(char *dst, size_t n, const char *src)
+  * forgotten. Not FRESH (IOCPUSleepKernel, before PreSleep): opened only when not open yet, so a cancel asked in a driver's kOff
+  * stays. */
+ static inline void
+-piano_cancel_open(struct piano_cancel *c, uint32_t attempt, bool fresh)
++piano_cancel_open(struct piano_cancel *c, uint32_t attempt, bool fresh, bool lid_sleep)
+ {
+ 	if (!fresh && c->window == PIANO_WINDOW_OPEN) {
+ 		return;
+ 	}
+ 	c->window = PIANO_WINDOW_OPEN;
+ 	c->attempt = attempt;
++	c->lid_sleep = lid_sleep;
+ 	c->cancelled = false;
+ 	c->callers = 0;
+ 	c->who[0] = '\0';
+@@ -140,6 +142,15 @@ piano_cancel_request(struct piano_cancel *c, bool enabled, const char *who, cons
+ 	return PIANO_CANCEL_TAKEN;
+ }
+ 
++/* A reopen invalidates a lid-triggered attempt even with optional driver vetoes disabled. */
++static inline void
++piano_cancel_lid_opened(struct piano_cancel *c)
++{
++	if (c->lid_sleep && c->window == PIANO_WINDOW_OPEN && !c->cancelled) {
++		(void)piano_cancel_request(c, true, "lid", "cover reopened before lid sleep");
++	}
++}
++
+ /* Whether the suspend in progress is cancelled (the entry, the park's wait). */
+ static inline bool
+ piano_cancel_pending(const struct piano_cancel *c)
+@@ -147,12 +158,14 @@ piano_cancel_pending(const struct piano_cancel *c)
+ 	return c->window == PIANO_WINDOW_OPEN && c->cancelled;
+ }
+ 
+-/* The freeze, or the suspend's return before it: the window shuts; true when the suspend is cancelled (counted once). */
++/* Under the cancel lock: consume a pending veto and shut the window. At freeze, shut it even without a veto. */
+ static inline bool
+-piano_cancel_shut(struct piano_cancel *c)
++piano_cancel_consume(struct piano_cancel *c, bool freeze)
+ {
+ 	bool cancelled = piano_cancel_pending(c);
+-	c->window = PIANO_WINDOW_SHUT;
++	if (freeze || cancelled) {
++		c->window = PIANO_WINDOW_SHUT;
++	}
+ 	if (cancelled) {
+ 		c->total++;
+ 	}

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Extract the pinned Apple SDKs into an inputs directory on Linux, from the official archives.
+
+An Xcode .xip and an installer .pkg are both xar archives. The member holding the files (Content in a
+.xip, Payload in a .pkg) is a pbzx stream: 16 MiB pieces of an odc cpio archive, each XZ-compressed or
+stored. The pieces are decompressed in parallel and read directly so hardlinks whose first entry lies
+outside the SDK directories (e.g. DriverKit.sdk) keep their content instead of the NULLcanary filler in
+later entries. As in the build, an SDK is accepted by the SHA-256 of its SDKSettings.json
+(pins/kernel-build.lock.toml); one that does not match is reported and discarded.
+
+  tools/apple-sdk --inputs /path/to/inputs Xcode_26.5_Apple_silicon.xip Xcode_26.1_Apple_silicon.xip
+"""
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+import tempfile
+import tomllib
+from xml.etree import ElementTree
+import zlib
+
+REPO = Path(__file__).resolve().parents[1]
+PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+SDKS = [('sdk', 'Xcode 26.5'), ('mac_sdk', 'Xcode 26.1')]
+
+
+def settings_digest(sdk):
+    with (sdk / 'SDKSettings.json').open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def streams(stream, path):
+    """(offset, length) of each pbzx member of a xar archive."""
+    head = stream.read(28)
+    if head[:4] != b'xar!':
+        sys.exit(f'{path}: not a xar archive (.xip or .pkg)')
+    size, _, packed, _, _ = struct.unpack('>HHQQI', head[4:28])
+    stream.seek(size)
+    toc = ElementTree.fromstring(zlib.decompress(stream.read(packed)))
+    heap = size + packed
+    found = []
+    for entry in toc.iter('file'):
+        data = entry.find('data')
+        if entry.findtext('name') not in ('Content', 'Payload') or data is None:
+            continue
+        style = data.find('encoding').get('style')
+        if style != 'application/octet-stream':
+            sys.exit(f'{path}: {entry.findtext("name")} is stored as {style}, expected a pbzx stream')
+        found.append((heap + int(data.findtext('offset')), int(data.findtext('length'))))
+    if not found:
+        sys.exit(f'{path}: no Content or Payload member')
+    return found
+
+
+def pieces(stream, offset, length):
+    stream.seek(offset)
+    if stream.read(4) != b'pbzx':
+        raise SystemExit('Expected a pbzx stream inside the archive')
+    stream.read(8)
+    remaining = length - 12
+    while remaining > 0:
+        _, size = struct.unpack('>QQ', stream.read(16))
+        data = stream.read(size)
+        if len(data) != size:
+            raise SystemExit('The archive is truncated')
+        remaining -= 16 + size
+        yield data
+
+
+def inflate(data):
+    return lzma.decompress(data) if data.startswith(b'\xfd7zXZ\x00') else data
+
+
+NULL_CANARY = b'NULLcanary\x00'
+
+
+class Stream:
+    """Exact-size reads over an iterator of byte chunks."""
+
+    def __init__(self, chunks, archive):
+        self.chunks, self.archive, self.buf, self.pos = chunks, archive, b'', 0
+
+    def _slices(self, size):
+        while size:
+            while self.pos == len(self.buf):
+                chunk = next(self.chunks, None)
+                if chunk is None:
+                    raise SystemExit(f'{self.archive}: truncated cpio archive')
+                self.buf, self.pos = chunk, 0
+            take = min(size, len(self.buf) - self.pos)
+            start = self.pos
+            self.pos += take
+            size -= take
+            yield memoryview(self.buf)[start:self.pos]
+
+    def read(self, size):
+        return b''.join(self._slices(size))
+
+    def copy(self, size, target, prefix=b''):
+        with target.open('wb') as out:
+            if prefix:
+                out.write(prefix)
+            for part in self._slices(size):
+                out.write(part)
+
+    def skip(self, size):
+        deque(self._slices(size), maxlen=0)
+
+
+def wanted_sdk_path(parts, platforms):
+    return any(part == 'SDKs' and parts[i + 1].endswith('.sdk') and parts[i + 1].startswith(platforms)
+               for i, part in enumerate(parts[:-1]))
+
+
+def ensure_dir(root, parts, archive, name):
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            sys.exit(f'{archive}: refusing to traverse symlink: {name}')
+        if cur.exists() and not cur.is_dir():
+            sys.exit(f'{archive}: non-directory blocks directory: {name}')
+        cur.mkdir(exist_ok=True)
+    return cur
+
+
+def prepare_file(root, parts, archive, name):
+    parent = ensure_dir(root, parts[:-1], archive, name)
+    dest = parent / parts[-1]
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        sys.exit(f'{archive}: directory blocks file: {name}')
+    return dest
+
+
+def extract_cpio(stream, platforms, directory, archive):
+    """Extract only matching SDK trees from an odc cpio stream while resolving cross-directory hardlinks.
+
+    In POSIX.1-1988 odc (070707) cpio archives packed by Xcode .xip, hardlinked regular files share
+    (dev, ino) with nlink > 1; only the first entry carries the file bytes and later entries carry
+    NULLcanary filler.
+    """
+    root = Path(directory)
+    links = {}
+    with tempfile.TemporaryDirectory(dir=root, prefix='.links-') as link_tmp:
+        link_dir = Path(link_tmp)
+        while True:
+            header = stream.read(76)
+            if header[:6] != b'070707' or any(b < 48 or b > 55 for b in header[6:]):
+                sys.exit(f'{archive}: invalid odc cpio header')
+            dev, ino, mode = int(header[6:12], 8), int(header[12:18], 8), int(header[18:24], 8)
+            nlink = int(header[36:42], 8)
+            name_size, file_size = int(header[59:65], 8), int(header[65:76], 8)
+            if name_size < 2:
+                sys.exit(f'{archive}: invalid cpio name length')
+            raw_name = stream.read(name_size)
+            if raw_name[-1:] != b'\x00' or b'\x00' in raw_name[:-1]:
+                sys.exit(f'{archive}: invalid cpio filename')
+            name = raw_name[:-1].decode('utf-8', 'surrogateescape')
+            if name == 'TRAILER!!!':
+                return
+            parts = tuple(p for p in name.split('/') if p not in ('', '.'))
+            if '..' in parts:
+                sys.exit(f'{archive}: path escapes extraction directory: {name}')
+            want = wanted_sdk_path(parts, platforms)
+            if stat.S_ISREG(mode):
+                if nlink > 1:
+                    key = (dev, ino)
+                    if key in links:
+                        backing, expected_size, expected_nlink, expected_mode, remaining = links[key]
+                        if file_size != expected_size or nlink != expected_nlink or mode != expected_mode:
+                            sys.exit(f'{archive}: hardlink metadata mismatch for {name}')
+                        stream.skip(file_size)
+                        if want:
+                            os.link(backing, prepare_file(root, parts, archive, name))
+                        remaining -= 1
+                        if remaining == 0:
+                            backing.unlink()
+                            del links[key]
+                        else:
+                            links[key] = (backing, expected_size, expected_nlink, expected_mode, remaining)
+                    else:
+                        head = stream.read(min(file_size, len(NULL_CANARY)))
+                        if head == NULL_CANARY:
+                            sys.exit(f'{archive}: first hardlink entry carries NULLcanary filler: {name}')
+                        backing = link_dir / f'{dev}_{ino}'
+                        stream.copy(file_size - len(head), backing, prefix=head)
+                        os.chmod(backing, mode & 0o777)
+                        if want:
+                            os.link(backing, prepare_file(root, parts, archive, name))
+                        links[key] = (backing, file_size, nlink, mode, nlink - 1)
+                elif want:
+                    dest = prepare_file(root, parts, archive, name)
+                    stream.copy(file_size, dest)
+                    os.chmod(dest, mode & 0o777)
+                else:
+                    stream.skip(file_size)
+            elif stat.S_ISLNK(mode):
+                if want:
+                    if nlink > 1:
+                        sys.exit(f'{archive}: unsupported hardlinked symlink: {name}')
+                    raw_target = stream.read(file_size)
+                    if not raw_target or b'\x00' in raw_target:
+                        sys.exit(f'{archive}: invalid symlink target: {name}')
+                    os.symlink(raw_target.decode('utf-8', 'surrogateescape'),
+                               prepare_file(root, parts, archive, name))
+                else:
+                    stream.skip(file_size)
+            elif stat.S_ISDIR(mode):
+                stream.skip(file_size)
+                if want:
+                    ensure_dir(root, parts, archive, name)
+            else:
+                if want:
+                    sys.exit(f'{archive}: unsupported file type {oct(stat.S_IFMT(mode))}: {name}')
+                stream.skip(file_size)
+
+
+def decompressed(stream, offset, length, pool, workers):
+    window = deque()
+    for data in pieces(stream, offset, length):
+        window.append(pool.submit(inflate, data))
+        if len(window) > workers + 2:
+            yield window.popleft().result()
+    while window:
+        yield window.popleft().result()
+
+
+def extract(archive, platforms, directory):
+    workers = os.cpu_count() or 4
+    with archive.open('rb') as stream, ThreadPoolExecutor(workers) as pool:
+        for offset, length in streams(stream, archive):
+            chunks = decompressed(stream, offset, length, pool, workers)
+            extract_cpio(Stream(chunks, archive), platforms, directory, archive)
+
+
+def describe(sdk):
+    try:
+        return json.loads((sdk / 'SDKSettings.json').read_text()).get('DisplayName', sdk.name)
+    except (OSError, ValueError):
+        return sdk.name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--inputs', type=Path, required=True, help='inputs directory of tools/build')
+    parser.add_argument('archives', type=Path, nargs='*', help='Xcode .xip or Command Line Tools .pkg')
+    args = parser.parse_args()
+    inputs = args.inputs.resolve()
+    inputs.mkdir(parents=True, exist_ok=True)
+    wanted = {}
+    for key, xcode in SDKS:
+        pin = PIN[key]
+        target = inputs / pin['directory']
+        if (target / 'SDKSettings.json').is_file():
+            if settings_digest(target) == pin['settings_sha256']:
+                print(f'{target}: already present', flush=True)
+                continue
+            sys.exit(f'{target} holds another SDK ({describe(target)}); move it away first')
+        if target.is_symlink() or target.exists():
+            sys.exit(f'{target} exists but is not an SDK; move it away first')
+        wanted[key] = xcode
+    for archive in args.archives:
+        if not wanted:
+            break
+        platforms = tuple(sorted({re.match(r'[A-Za-z]+', PIN[key]['directory']).group() for key in wanted}))
+        print(f'{archive}: reading', ', '.join(platforms), 'SDKs', flush=True)
+        with tempfile.TemporaryDirectory(dir=inputs, prefix='.apple-sdk-') as temporary:
+            extract(archive.resolve(), platforms, temporary)
+            for sdk in sorted(Path(temporary).glob('**/SDKs/*.sdk')):
+                if sdk.is_symlink() or not (sdk / 'SDKSettings.json').is_file():
+                    continue
+                checksum = settings_digest(sdk)
+                key = next((k for k in wanted if PIN[k]['settings_sha256'] == checksum), None)
+                if key is None:
+                    print(f'  {sdk.name} ({describe(sdk)}): not a pinned SDK, discarded', flush=True)
+                    continue
+                target = inputs / PIN[key]['directory']
+                sdk.rename(target)
+                print(f'  {describe(target)}: {target}', flush=True)
+                del wanted[key]
+    for key, xcode in wanted.items():
+        print(f'Still missing {PIN[key]["directory"]}: download {xcode} from {PIN[key]["url"]} '
+              '(Apple Developer sign-in) and pass the .xip to this tool', file=sys.stderr)
+    sys.exit(1 if wanted else 0)
+
+
+if __name__ == '__main__':
+    main()

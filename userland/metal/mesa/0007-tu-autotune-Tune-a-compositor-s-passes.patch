@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:01:00 +0800
+Subject: [PATCH] tu/autotune: Tune a compositor's passes
+
+The passes of a desktop are short and often multisampled or transient, and
+the autotuner sent all of them to SYSMEM or could not recognise them from
+one frame to the next:
+
+- A multisampled attachment that is not stored goes to GMEM.
+- Passes of fewer than five draws are tuned when GMEM could win.
+- A draw that reads its attachments counts what it reads.
+- A pass is known by the shape of its transient images, which are new
+  objects in every frame.
+
+The first is HuJK's and the last Thxsry's.
+Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12
+Origin: https://github.com/Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_autotune.cc   | 34 ++++++++++++++++++++++++---
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  5 ++++
+ 2 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index ce8927f..cc70df2 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -881,13 +881,25 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+       *ptr++ = framebuffer->layers;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         const struct tu_image *image = cmd->state.attachments[i]->image;
++
+          /* Every image reaching a render pass must have an identity (see
+           * tu_image_id_mode); 0 means a new image path missed assigning one.
+           */
+-         assert(cmd->state.attachments[i]->image->id != 0);
++         assert(image->id != 0);
++
++         /* Transient images are made anew each frame, so what identifies
++          * their pass is their shape.
++          */
++         const bool transient =
++            image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+ 
+          packed_att_properties props = {
+-            .img_id = cmd->state.attachments[i]->image->id,
++            .img_id = transient ? BITFIELD64_BIT(63) |
++                                  (uint64_t) image->vk.format << 32 |
++                                  image->vk.extent.width << 16 |
++                                  image->vk.extent.height
++                                : image->id,
+             .view_offset = cmd->state.attachments[i]->view.offset,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+@@ -1861,6 +1873,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (pass->has_msrtss)
+       return forced("Uses MSRTSS", render_mode::GMEM);
+ 
++   /* A multisampled attachment that is resolved but not stored never leaves GMEM, while SYSMEM writes every sample and
++    * reads them back. On A840 at 2048x2732 with 4 samples a pass of one draw took 2.0 ms against 4.5-5.0 ms.
++    */
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (att->samples > 1 && !att->store && !att->store_stencil)
++         return forced("Multisampled attachment without a store", render_mode::GMEM);
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+@@ -1886,8 +1907,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     * edge cases yet, we just disable the autotuner for small RPs entirely for now unless TUNE_SMALL is specified.
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
++    *
++    * A compositor's passes are all this small and most of what it renders. Those that could win in GMEM, by
++    * bandwidth_algo's own inequality with every draw covering the pass once, are worth tuning.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
++   const bool may_prefer_gmem = rp_state->drawcall_count > 0 &&
++                                (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
++                                   uint64_t(pass->gmem_bandwidth_per_pixel) * 11 + draw_bandwidth;
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 && !may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled)
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index eb8b5dd..83f2c97 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8901,6 +8901,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    rp->drawcall_bandwidth_per_sample_sum +=
+       cmd->state.bandwidth.color_bandwidth_per_sample;
+ 
++   /* A shader that reads the attachments back moves them once more. */
++   if (cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used)
++      rp->drawcall_bandwidth_per_sample_sum +=
++         cmd->state.bandwidth.color_bandwidth_per_sample;
++
+    /* add depth memory bandwidth cost */
+    const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
+    if (cmd->vk.dynamic_graphics_state.ds.depth.write_enable)

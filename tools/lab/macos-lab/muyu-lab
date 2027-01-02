@@ -1,0 +1,1730 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# muyu-lab: launchd-managed device agent for Xiaomipad7pro macOS lab workflows.
+#
+# Subcommands (all emit JSON on stdout):
+#   deploy   Atomically replace EFI/DARWIN/BOOT.BIN (full or --delta 4 KB gzipped patch; optional config.plist) on ESP
+#   delta    Generate, inspect, or verify a 4 KB gzipped binary delta patch (host helper via delta.py)
+#   health   Collect uptime, loadavg, kernel/boot version, memsize, WindowServer, thermal, power, /chosen/muyucore-applied, Wi-Fi
+#   bench    Run tools/lab/bench/run.sh (remote) or run-auto-drag.sh (local) and emit JSON summary
+#   soak     Configurable soak loop with periodic health/dpu_us/PID/temp checks (aborts if SoC >= 80 C)
+#   power    Sample load_mW, battery V/I, SoC temp, and CPU residency/busy_pct
+#   ui-smoke    Capture screen and run Vision OCR (ocr-frames.swift) to verify desktop, Dock, and menu bar
+#   select-host Prefer USB-NCM wired endpoint (169.254.77.2:22) and fall back to Wi-Fi MUYU_HOST
+#   ncm-up      Configure tablet USB-NCM interface (169.254.77.2/24) via setup-ncm-tablet.sh
+#   daemon      Periodic heartbeat loop managed by launchd (com.muyu.lab.plist)
+#
+# Design references:
+#   - UniXNU-sheng scripts/macos-lab/{agent.sh,daemon.sh} (commit b33607a)
+#   - UniXNU local-tools/ocr-frames.swift (commit 733ec93)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || pwd)"
+STATE_DIR="${MUYU_LAB_STATE_DIR:-/private/var/db/muyu-lab}"
+LOG_DIR="${MUYU_LAB_LOG_DIR:-/private/var/log/muyu-lab}"
+
+# Script-scope globals for EXIT/INT/TERM traps (bash pops function locals before EXIT trap).
+_DEPLOY_MOUNTED_BY_US=0
+_DEPLOY_NO_UNMOUNT=0
+_DEPLOY_MOUNTPOINT=""
+_DEPLOY_CREATED_MP=""
+_DEPLOY_UNMOUNTED="false"
+_SOAK_WORKLOAD_PID=""
+
+cleanup_deploy_mount() {
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if [ "${_DEPLOY_MOUNTED_BY_US:-0}" = "1" ] && [ "${_DEPLOY_NO_UNMOUNT:-0}" = "0" ] && [ -n "${_DEPLOY_MOUNTPOINT:-}" ]; then
+        if command -v "$diskutil_bin" >/dev/null 2>&1; then
+            if "$diskutil_bin" unmount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1 || umount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1; then
+                _DEPLOY_UNMOUNTED="true"
+            else
+                _DEPLOY_UNMOUNTED="false"
+            fi
+        elif umount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1; then
+            _DEPLOY_UNMOUNTED="true"
+        else
+            _DEPLOY_UNMOUNTED="false"
+        fi
+        _DEPLOY_MOUNTED_BY_US=0
+    fi
+    if [ -n "${_DEPLOY_CREATED_MP:-}" ] && [ -d "${_DEPLOY_CREATED_MP}" ]; then
+        rmdir "${_DEPLOY_CREATED_MP}" >/dev/null 2>&1 || true
+        _DEPLOY_CREATED_MP=""
+    fi
+}
+
+stop_soak_workload() {
+    if [ -n "${_SOAK_WORKLOAD_PID:-}" ]; then
+        kill -TERM "${_SOAK_WORKLOAD_PID}" 2>/dev/null || true
+        wait "${_SOAK_WORKLOAD_PID}" 2>/dev/null || true
+        _SOAK_WORKLOAD_PID=""
+    fi
+}
+
+has_python3() {
+    if [ "${_HAS_PYTHON3_CHECKED:-0}" = "1" ]; then
+        return "$_HAS_PYTHON3_RC"
+    fi
+    _HAS_PYTHON3_CHECKED=1
+    _HAS_PYTHON3_RC=1
+    if command -v python3 >/dev/null 2>&1; then
+        # Avoid invoking Apple's /usr/bin/python3 stub when Command Line Tools are absent.
+        local p3
+        p3="$(command -v python3)"
+        if [ "$p3" = "/usr/bin/python3" ] && [ "$(uname -s)" = "Darwin" ]; then
+            if command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1; then
+                _HAS_PYTHON3_RC=0
+            fi
+        else
+            _HAS_PYTHON3_RC=0
+        fi
+    fi
+    return "$_HAS_PYTHON3_RC"
+}
+
+find_esp_device_by_label() {
+    # Exact MediaName ("Native ESP Media") / VolumeName / PartitionName lookup via `diskutil list -plist` (never substring).
+    local label="$1"
+    local media_name="${2:-Native ESP Media}"
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! has_python3; then
+        return 1
+    fi
+    "$diskutil_bin" list -plist 2>/dev/null | ESP_LABEL="$label" ESP_MEDIA="$media_name" python3 -c '
+import os, plistlib, sys
+label = os.environ["ESP_LABEL"]
+label_low = label.lower()
+media_name = os.environ.get("ESP_MEDIA", "Native ESP Media")
+raw = sys.stdin.buffer.read()
+if not raw:
+    raise SystemExit(1)
+try:
+    doc = plistlib.loads(raw)
+except Exception:
+    raise SystemExit(1)
+efi_fat = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+media_matches = []
+label_matches = []
+def walk(disks):
+    for d in disks or ():
+        dev_id = d.get("DeviceIdentifier")
+        parts = d.get("Partitions") or ()
+        if dev_id:
+            if media_name and d.get("MediaName") == media_name:
+                if not parts:
+                    media_matches.append(dev_id)
+                else:
+                    fat_children = [
+                        p["DeviceIdentifier"] for p in parts
+                        if p.get("DeviceIdentifier") and str(p.get("Content") or "") in efi_fat
+                    ]
+                    media_matches.extend(fat_children if fat_children else [dev_id])
+            vol = d.get("VolumeName")
+            pname = d.get("PartitionName")
+            if (isinstance(vol, str) and vol.lower() == label_low) or (
+                isinstance(pname, str) and pname.lower() == label_low
+            ):
+                label_matches.append(dev_id)
+        walk(parts)
+walk(doc.get("AllDisksAndPartitions"))
+if len(media_matches) > 1:
+    sys.stderr.write(f"ambiguous ESP media {media_name!r}: {media_matches}\n")
+    raise SystemExit(2)
+if len(media_matches) == 1:
+    print(f"/dev/{media_matches[0]}")
+    raise SystemExit(0)
+if len(label_matches) > 1:
+    sys.stderr.write(f"ambiguous ESP label {label!r}: {label_matches}\n")
+    raise SystemExit(2)
+if len(label_matches) == 1:
+    print(f"/dev/{label_matches[0]}")
+    raise SystemExit(0)
+raise SystemExit(1)
+'
+}
+
+verify_esp_device() {
+    # Fail closed unless `diskutil info -plist` confirms an EFI/FAT/MS-DOS volume.
+    local dev="$1"
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! has_python3; then
+        return 1
+    fi
+    "$diskutil_bin" info -plist "$dev" 2>/dev/null | python3 -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read()
+if not raw:
+    sys.stderr.write("empty diskutil info plist\n")
+    raise SystemExit(1)
+try:
+    info = plistlib.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"invalid diskutil info plist: {exc}\n")
+    raise SystemExit(1)
+content = str(info.get("Content") or "")
+fs_type = str(info.get("FilesystemType") or "").lower()
+fs_name = str(info.get("FilesystemName") or "").lower()
+efi_contents = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}
+fat_contents = {"DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+allowed_fs = {"msdos", "fat32", "fat16", "fat12", "vfat"}
+# Explicitly reject non-FAT filesystems even if Content looks generic.
+if fs_type and fs_type not in allowed_fs:
+    sys.stderr.write(f"refusing non-ESP/FAT filesystem type: {fs_type!r} (content={content!r})\n")
+    raise SystemExit(1)
+is_efi_or_fat_content = (content in efi_contents) or (content in fat_contents)
+is_fat_fs = (fs_type in allowed_fs) or ("ms-dos" in fs_name) or ("fat" in fs_name and "exfat" not in fs_name)
+if not (is_efi_or_fat_content or is_fat_fs):
+    sys.stderr.write(f"refusing non-ESP partition: content={content!r} fs_type={fs_type!r} fs_name={fs_name!r}\n")
+    raise SystemExit(1)
+'
+}
+
+now_ms() {
+    if has_python3; then
+        python3 -c 'import time; print(int(time.time() * 1000))'
+    elif command -v perl >/dev/null 2>&1; then
+        perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
+iso_now() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+json_escape() {
+    printf '%s' "${1-}" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf "\\n"
+            gsub(/\\/, "\\\\")
+            gsub(/"/, "\\\"")
+            gsub(/\r/, "\\r")
+            gsub(/\t/, "\\t")
+            print
+        }
+    '
+}
+
+json_str() {
+    if [ "${1-}" = "__NULL__" ]; then
+        printf 'null'
+    else
+        printf '"%s"' "$(json_escape "${1-}")"
+    fi
+}
+
+json_num_or_null() {
+    local v="${1-}"
+    if [[ "$v" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; then
+        printf '%s' "$v"
+    else
+        printf 'null'
+    fi
+}
+
+sha256_file() {
+    local f="$1"
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$f" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$f" | awk '{print $1}'
+    else
+        echo ""
+        return 1
+    fi
+}
+
+file_size_bytes() {
+    local f="$1"
+    wc -c < "$f" | tr -d ' \t\r\n'
+}
+
+resolve_bin() {
+    local name="$1" fallback="${2:-}"
+    if [ -n "$fallback" ] && [ -x "$fallback" ]; then
+        printf '%s\n' "$fallback"
+    elif command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+    else
+        return 1
+    fi
+}
+
+lowercase_hex() {
+    printf '%s' "${1-}" | tr 'A-F' 'a-f'
+}
+
+fsync_path() {
+    local target="$1"
+    if has_python3; then
+        python3 - "$target" <<'PY'
+import os, sys
+p = sys.argv[1]
+flags = os.O_RDONLY
+fd = os.open(p, flags)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+        return $?
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e '
+            use Fcntl;
+            use IO::Handle;
+            sysopen(my $fh, $ARGV[0], O_RDONLY) or exit 1;
+            $fh->sync() if $fh->can("sync");
+            close($fh);
+        ' "$target" 2>/dev/null || sync
+        return 0
+    else
+        sync
+        return 0
+    fi
+}
+
+kv_get() {
+    # Extract key=value token from a whitespace-delimited sysctl line (e.g. machdep.muyu_thermal).
+    local line="$1" key="$2"
+    printf '%s\n' "$line" | awk -v k="$key=" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if (index($i, k) == 1) {
+                    print substr($i, length(k) + 1)
+                    exit
+                }
+            }
+        }
+    '
+}
+
+deci_to_c() {
+    local v="${1-}"
+    if [[ "$v" =~ ^-?[0-9]+$ ]]; then
+        if [ "$v" -le -2000 ]; then
+            printf 'null'
+        else
+            awk -v d="$v" 'BEGIN{printf "%.1f", d / 10.0}'
+        fi
+    else
+        printf 'null'
+    fi
+}
+
+read_thermal_raw() {
+    if [ -n "${MUYU_LAB_THERMAL_CMD:-}" ]; then
+        eval "$MUYU_LAB_THERMAL_CMD" 2>/dev/null || true
+    elif command -v sysctl >/dev/null 2>&1; then
+        sysctl -n machdep.muyu_thermal 2>/dev/null || true
+    fi
+}
+
+read_power_ioreg() {
+    if [ -n "${MUYU_LAB_POWER_CMD:-}" ]; then
+        eval "$MUYU_LAB_POWER_CMD" 2>/dev/null || true
+    elif command -v ioreg >/dev/null 2>&1; then
+        ioreg -r -c IOPMPowerSource -l 2>/dev/null || true
+    fi
+}
+
+ioreg_field() {
+    local text="$1" key="$2"
+    printf '%s\n' "$text" | awk -v pat="\"${key}\" =" '
+        index($0, pat) {
+            val = $NF
+            gsub(/[" ,]/, "", val)
+            print val
+            exit
+        }
+    '
+}
+
+read_muyucore_applied() {
+    if [ -n "${MUYU_LAB_CHOSEN_CMD:-}" ]; then
+        eval "$MUYU_LAB_CHOSEN_CMD" 2>/dev/null || true
+    elif command -v ioreg >/dev/null 2>&1; then
+        ioreg -p IODeviceTree -n chosen -r -l 2>/dev/null | awk '
+            /"muyucore-applied" =/ {
+                line = $0
+                sub(/^.*"muyucore-applied" = /, "", line)
+                gsub(/^[<"]|[>"]$/, "", line)
+                print line
+                exit
+            }
+        ' || true
+    fi
+}
+
+read_windowserver() {
+    if [ -n "${MUYU_LAB_PS_CMD:-}" ]; then
+        eval "$MUYU_LAB_PS_CMD" 2>/dev/null || true
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        ps -axo pid,etime,pcpu,rss,comm 2>/dev/null | awk '$5 ~ /(^|\/)WindowServer$/ {print $1, $2, $3, $4; exit}' || true
+    fi
+}
+
+read_ncm_json() {
+    local target_mac="025049414e02"
+    if [ -n "${MUYU_LAB_NCM_CMD:-}" ]; then
+        local raw
+        raw="$(eval "$MUYU_LAB_NCM_CMD" 2>/dev/null || true)"
+        printf '{"interface":"en1","status":%s,"ip":null,"mac":"%s"}' "$(json_str "${raw:-unknown}")" "$target_mac"
+        return 0
+    fi
+    local iface="" state="missing" ip=""
+    if command -v ifconfig >/dev/null 2>&1; then
+        local info=""
+        info="$(ifconfig -a 2>/dev/null | awk -v target="$target_mac" '
+            function norm_mac(m,   n, a, i, s) {
+                n = split(tolower(m), a, ":")
+                s = ""
+                for (i = 1; i <= n; i++) {
+                    if (length(a[i]) == 1) a[i] = "0" a[i]
+                    s = s a[i]
+                }
+                return s
+            }
+            function check_iface() {
+                if (cur != "" && mac != "" && norm_mac(mac) == tolower(target)) {
+                    print cur "\t" (st != "" ? st : "up") "\t" addr
+                    found = 1
+                    exit 0
+                }
+            }
+            /^[a-z0-9]+:[ \t]+flags=/ {
+                check_iface()
+                cur = $1
+                sub(/:$/, "", cur)
+                mac = ""; st = ""; addr = ""
+                next
+            }
+            cur != "" && $1 == "ether" { mac = $2; next }
+            cur != "" && $1 == "status:" { st = $2; next }
+            cur != "" && $1 == "inet" && addr == "" { addr = $2; next }
+            END { if (!found) check_iface() }
+        ' 2>/dev/null || true)"
+        if [ -n "$info" ]; then
+            IFS=$'\t' read -r iface state ip <<< "$info"
+        fi
+    fi
+    printf '{"interface":%s,"status":%s,"ip":%s,"mac":"%s"}' \
+        "$(json_str "${iface:-__NULL__}")" \
+        "$(json_str "${state:-missing}")" \
+        "$(json_str "${ip:-__NULL__}")" \
+        "$target_mac"
+}
+
+probe_tcp_port() {
+    local host="$1" port="$2" timeout_s="$3"
+    if [ -n "${MUYU_LAB_PROBE_CMD:-}" ]; then
+        eval "$MUYU_LAB_PROBE_CMD \"$host\" \"$port\" \"$timeout_s\"" >/dev/null 2>&1
+        return $?
+    fi
+    if command -v nc >/dev/null 2>&1; then
+        local wait_s
+        wait_s="$(awk -v t="$timeout_s" 'BEGIN{w=int(t+0.999); if (w < 1) w = 1; print w}')"
+        nc -z -G "$wait_s" "$host" "$port" >/dev/null 2>&1
+        return $?
+    fi
+    if has_python3; then
+        python3 - "$host" "$port" "$timeout_s" <<'PY'
+import socket, sys
+host, port, timeout_s = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+try:
+    with socket.create_connection((host, port), timeout=timeout_s):
+        raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+PY
+        return $?
+    fi
+    return 1
+}
+
+cmd_select_host() {
+    local ncm_host="${MUYU_NCM_HOST:-169.254.77.2}"
+    local wifi_host="${MUYU_HOST:-}"
+    local port="${MUYU_NCM_PORT:-22}"
+    local timeout_s="${MUYU_PROBE_TIMEOUT_S:-1.0}"
+    local json_out=0
+    local explicit_host=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host) explicit_host="$2"; shift 2 ;;
+            --ncm-host) ncm_host="$2"; shift 2 ;;
+            --wifi-host) wifi_host="$2"; shift 2 ;;
+            --port) port="$2"; shift 2 ;;
+            --timeout) timeout_s="$2"; shift 2 ;;
+            --json) json_out=1; shift ;;
+            *)
+                printf '{"ok":false,"command":"select-host","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    local selected="$wifi_host" kind="wifi" ncm_ok="false"
+    if [ -n "$explicit_host" ]; then
+        selected="$explicit_host"
+        kind="explicit"
+    elif [ "${MUYU_LAB_DISABLE_NCM:-0}" != "1" ] && probe_tcp_port "$ncm_host" "$port" "$timeout_s"; then
+        selected="$ncm_host"
+        kind="ncm"
+        ncm_ok="true"
+    fi
+
+    if [ "$json_out" = "1" ]; then
+        printf '{"ok":true,"command":"select-host","host":%s,"kind":%s,"ncm_host":%s,"wifi_host":%s,"port":%s,"ncm_reachable":%s}\n' \
+            "$(json_str "$selected")" "$(json_str "$kind")" "$(json_str "$ncm_host")" \
+            "$(json_str "$wifi_host")" "$(json_num_or_null "$port")" "$ncm_ok"
+    else
+        printf '%s\n' "$selected"
+    fi
+}
+
+cmd_ncm_up() {
+    local helper="${SCRIPT_DIR}/setup-ncm-tablet.sh"
+    if [ ! -x "$helper" ]; then
+        printf '{"ok":false,"command":"ncm-up","error":"setup-ncm-tablet.sh not found","path":%s}\n' "$(json_str "$helper")"
+        return 1
+    fi
+    "$helper" "$@"
+}
+
+read_wifi_json() {
+    if [ -n "${MUYU_LAB_WIFI_CMD:-}" ]; then
+        local raw
+        raw="$(eval "$MUYU_LAB_WIFI_CMD" 2>/dev/null || true)"
+        printf '{"interface":"en0","status":%s}' "$(json_str "${raw:-unknown}")"
+        return 0
+    fi
+    local iface="${MUYU_LAB_WIFI_IFACE:-en0}"
+    local state="unknown" ip="" ssid=""
+    if command -v ifconfig >/dev/null 2>&1; then
+        local ifout
+        ifout="$(ifconfig "$iface" 2>/dev/null || true)"
+        if [ -n "$ifout" ]; then
+            state="$(printf '%s\n' "$ifout" | awk '/status:/{print $2; exit}')"
+            ip="$(printf '%s\n' "$ifout" | awk '/inet /{print $2; exit}')"
+            [ -n "$state" ] || state="up"
+        else
+            state="missing"
+        fi
+    fi
+    if command -v networksetup >/dev/null 2>&1; then
+        ssid="$(networksetup -getairportnetwork "$iface" 2>/dev/null | sed -n 's/^Current Wi-Fi Network: //p' || true)"
+    fi
+    printf '{"interface":%s,"status":%s,"ip":%s,"ssid":%s}' \
+        "$(json_str "$iface")" \
+        "$(json_str "${state:-unknown}")" \
+        "$(json_str "${ip:-__NULL__}")" \
+        "$(json_str "${ssid:-__NULL__}")"
+}
+
+atomic_replace_one() {
+    # Usage: atomic_replace_one <src> <dst> <prev> <expect_sha> <dry_run>
+    # Emits JSON fragment for this file; returns 0 on success, 1 on failure.
+    local src="$1" dst="$2" prev="$3" expect_sha="$4" dry_run="$5"
+    if [ ! -f "$src" ]; then
+        printf '{"ok":false,"error":"source file not found","src":%s,"dst":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")"
+        return 1
+    fi
+    local src_size src_sha
+    src_size="$(file_size_bytes "$src")"
+    if [ "$src_size" -le 0 ]; then
+        printf '{"ok":false,"error":"source file is empty","src":%s,"dst":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")"
+        return 1
+    fi
+    src_sha="$(sha256_file "$src")"
+    if [ -n "$expect_sha" ] && [ "$src_sha" != "$expect_sha" ]; then
+        printf '{"ok":false,"error":"source sha256 mismatch","src":%s,"dst":%s,"actual_sha256":%s,"expected_sha256":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$src_sha")" "$(json_str "$expect_sha")"
+        return 1
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        local old_sha="__NULL__"
+        [ -f "$dst" ] && old_sha="$(sha256_file "$dst")"
+        printf '{"ok":true,"dry_run":true,"src":%s,"dst":%s,"prev":%s,"bytes":%s,"src_sha256":%s,"prev_sha256":%s,"verified":false}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$prev")" \
+            "$src_size" "$(json_str "$src_sha")" "$(json_str "$old_sha")"
+        return 0
+    fi
+
+    local dst_dir="${dst%/*}"
+    mkdir -p "$dst_dir"
+    local tmp_new="${dst}.new"
+    rm -f "$tmp_new"
+    cp "$src" "$tmp_new"
+    fsync_path "$tmp_new"
+
+    local staged_sha
+    staged_sha="$(sha256_file "$tmp_new")"
+    if [ "$staged_sha" != "$src_sha" ]; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"error":"staged .new sha256 mismatch","src":%s,"dst":%s,"src_sha256":%s,"staged_sha256":%s,"rolled_back":false}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$src_sha")" "$(json_str "$staged_sha")"
+        return 1
+    fi
+
+    local had_prev=0 old_sha="__NULL__"
+    if [ -f "$dst" ]; then
+        old_sha="$(sha256_file "$dst")"
+        if ! mv -f "$dst" "$prev"; then
+            rm -f "$tmp_new"
+            printf '{"ok":false,"error":"failed to backup existing file","src":%s,"dst":%s,"prev":%s,"rolled_back":false}' \
+                "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$prev")"
+            return 1
+        fi
+        had_prev=1
+    fi
+
+    if ! mv -f "$tmp_new" "$dst"; then
+        rm -f "$tmp_new"
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if mv -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"error":"failed to move .new into destination","src":%s,"dst":%s,"rolled_back":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
+    fsync_path "$dst_dir"
+
+    local readback_sha
+    readback_sha="$(sha256_file "$dst")"
+    if [ "$readback_sha" != "$src_sha" ]; then
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if mv -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"error":"readback sha256 mismatch","src":%s,"dst":%s,"src_sha256":%s,"readback_sha256":%s,"rolled_back":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$src_sha")" "$(json_str "$readback_sha")" "$rolled_back"
+        return 1
+    fi
+
+    printf '{"ok":true,"dry_run":false,"src":%s,"dst":%s,"prev":%s,"bytes":%s,"src_sha256":%s,"readback_sha256":%s,"prev_sha256":%s,"verified":true}' \
+        "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$prev")" \
+        "$src_size" "$(json_str "$src_sha")" "$(json_str "$readback_sha")" "$(json_str "$old_sha")"
+    return 0
+}
+
+apply_delta_one() {
+    # Usage: apply_delta_one <patch_gz> <base_path> <dst> <prev> <expect_sha> <dry_run>
+    # Works on tablet macOS without Python 3 using gunzip, perl, shasum, cp, mv, and sync.
+    # Emits JSON fragment for this file; returns 0 on success, 1 on failure.
+    local patch_gz="$1" base_path="$2" dst="$3" prev="$4" expect_sha="$5" dry_run="$6"
+    expect_sha="$(lowercase_hex "$expect_sha")"
+
+    if [ ! -f "$patch_gz" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"patch_missing","error":"delta patch file not found","patch":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$dst")"
+        return 1
+    fi
+    local patch_bytes
+    patch_bytes="$(file_size_bytes "$patch_gz")"
+    if [ "$patch_bytes" -le 0 ]; then
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":"delta patch file is empty","patch":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$dst")"
+        return 1
+    fi
+    if [ ! -f "$base_path" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"base_missing","error":"existing base BOOT.BIN not found","patch":%s,"base":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local gunzip_bin perl_bin cp_bin mv_bin sync_bin
+    gunzip_bin="$(resolve_bin gunzip /usr/bin/gunzip)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"gunzip not found"}'
+        return 1
+    }
+    perl_bin="$(resolve_bin perl /usr/bin/perl)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"perl not found"}'
+        return 1
+    }
+    cp_bin="$(resolve_bin cp /bin/cp)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"cp not found"}'
+        return 1
+    }
+    mv_bin="$(resolve_bin mv /bin/mv)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"mv not found"}'
+        return 1
+    }
+    sync_bin="$(resolve_bin sync /bin/sync || true)"
+
+    # Pass 1: validate delta header and fail fast BEFORE copying base BOOT.BIN.
+    local hdr_out hdr_err=""
+    local hdr_err_file
+    hdr_err_file="$(mktemp "${TMPDIR:-/tmp}/muyu-dhdr.XXXXXX")"
+    if ! hdr_out="$("$perl_bin" -e '
+        use strict;
+        use warnings;
+        my ($gunzip, $patch) = @ARGV;
+        sub read_exact {
+            my ($fh, $n) = @_;
+            my $buf = "";
+            my $got = 0;
+            while ($got < $n) {
+                my $chunk = "";
+                my $r = read($fh, $chunk, $n - $got);
+                die "read error: $!\n" if !defined $r;
+                die "truncated header ($got != $n)\n" if $r == 0;
+                $buf .= $chunk;
+                $got += $r;
+            }
+            return $buf;
+        }
+        open(my $in, "-|", $gunzip, "-c", $patch) or die "cannot run gunzip: $!\n";
+        binmode($in);
+        my $hdr = read_exact($in, 104);
+        close($in);
+        my ($magic, $ver, $bs, $base_lo, $base_hi, $tgt_lo, $tgt_hi, $base_sha, $tgt_sha, $flags, $cnt) =
+            unpack("a8VVVVVVa32a32VV", $hdr);
+        die "bad magic\n" if $magic ne "MUYUDLT1";
+        die "unsupported version: $ver\n" if $ver != 1;
+        die "invalid block_size: $bs\n" if $bs == 0 || $bs > 16777216;
+        die "file size exceeds 32-bit offset limit\n" if $base_hi != 0 || $tgt_hi != 0;
+        printf "%s %s %u %u %u %u\n", unpack("H*", $base_sha), unpack("H*", $tgt_sha), $base_lo, $tgt_lo, $bs, $cnt;
+    ' "$gunzip_bin" "$patch_gz" 2>"$hdr_err_file")"; then
+        hdr_err="$(tr '\n' ' ' < "$hdr_err_file" | sed 's/[[:space:]]*$//')"
+        rm -f "$hdr_err_file"
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":%s,"patch":%s,"patch_bytes":%s,"dst":%s}' \
+            "$(json_str "${hdr_err:-invalid delta header}")" "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$dst")"
+        return 1
+    fi
+    rm -f "$hdr_err_file"
+
+    local hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count
+    read -r hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count <<< "$hdr_out"
+
+    if [ -n "$expect_sha" ] && [ "$hdr_target_sha" != "$expect_sha" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"expect_sha256_mismatch","error":"patch target_sha256 does not match --expect-sha256","patch":%s,"patch_target_sha256":%s,"expected_sha256":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$hdr_target_sha")" "$(json_str "$expect_sha")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local actual_base_size
+    actual_base_size="$(file_size_bytes "$base_path")"
+    if [ "$actual_base_size" != "$hdr_base_size" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"base BOOT.BIN size differs from patch base_size","patch":%s,"base":%s,"actual_base_size":%s,"patch_base_size":%s,"target_size":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$actual_base_size" "$hdr_base_size" "$hdr_target_size" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local actual_base_sha
+    actual_base_sha="$(lowercase_hex "$(sha256_file "$base_path")")"
+    if [ "$actual_base_sha" != "$hdr_base_sha" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"base_sha256_mismatch","error":"base BOOT.BIN sha256 mismatch","patch":%s,"base":%s,"actual_base_sha256":%s,"expected_base_sha256":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$(json_str "$actual_base_sha")" "$(json_str "$hdr_base_sha")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        printf '{"ok":true,"dry_run":true,"method":"delta","patch":%s,"patch_bytes":%s,"base":%s,"dst":%s,"prev":%s,"bytes":%s,"base_sha256":%s,"src_sha256":%s,"changed_blocks":%s,"verified":false}' \
+            "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$base_path")" "$(json_str "$dst")" \
+            "$(json_str "$prev")" "$hdr_target_size" "$(json_str "$actual_base_sha")" \
+            "$(json_str "$hdr_target_sha")" "$hdr_entry_count"
+        return 0
+    fi
+
+    # Pass 2: copy base -> .new, apply delta patch with bounds/EOF/gzip checks, sync.
+    local dst_dir="${dst%/*}"
+    mkdir -p "$dst_dir"
+    local tmp_new="${dst}.new"
+    rm -f "$tmp_new"
+    if ! "$cp_bin" "$base_path" "$tmp_new"; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"copy_failed","error":"failed to copy base BOOT.BIN to .new","base":%s,"dst":%s}' \
+            "$(json_str "$base_path")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local apply_out apply_err="" apply_err_file
+    apply_err_file="$(mktemp "${TMPDIR:-/tmp}/muyu-dapp.XXXXXX")"
+    if ! apply_out="$("$perl_bin" -e '
+        use strict;
+        use warnings;
+        my ($gunzip, $patch, $out_path, $exp_base_sha, $exp_tgt_sha, $exp_base_size, $exp_size, $exp_bs, $exp_cnt) = @ARGV;
+        sub read_exact {
+            my ($fh, $n) = @_;
+            my $buf = "";
+            my $got = 0;
+            while ($got < $n) {
+                my $chunk = "";
+                my $r = read($fh, $chunk, $n - $got);
+                die "read error: $!\n" if !defined $r;
+                die "unexpected EOF (needed $n bytes, got $got)\n" if $r == 0;
+                $buf .= $chunk;
+                $got += $r;
+            }
+            return $buf;
+        }
+        open(my $in, "-|", $gunzip, "-c", $patch) or die "cannot run gunzip: $!\n";
+        binmode($in);
+        my $hdr = read_exact($in, 104);
+        my ($magic, $ver, $bs, $base_lo, $base_hi, $tgt_lo, $tgt_hi, $base_sha, $tgt_sha, $flags, $cnt) =
+            unpack("a8VVVVVVa32a32VV", $hdr);
+        die "header mismatch in pass 2\n"
+            if $magic ne "MUYUDLT1" || $ver != 1 || $bs != $exp_bs
+            || $base_hi != 0 || $tgt_hi != 0 || $base_lo != $exp_base_size || $tgt_lo != $exp_size
+            || unpack("H*", $base_sha) ne $exp_base_sha || unpack("H*", $tgt_sha) ne $exp_tgt_sha
+            || $cnt != $exp_cnt;
+
+        open(my $out, "+<", $out_path) or die "cannot open output $out_path: $!\n";
+        binmode($out);
+        my $file_size = -s $out;
+        die "output file size mismatch ($file_size != $exp_base_size)\n" if !defined($file_size) || $file_size != $exp_base_size;
+
+        my $applied = 0;
+        my $changed_bytes = 0;
+        my $seen_sentinel = 0;
+        while (1) {
+            my $off_raw = read_exact($in, 4);
+            my $off = unpack("V", $off_raw);
+            if ($off == 0xffffffff) {
+                my $extra = "";
+                my $r = read($in, $extra, 1);
+                die "read error checking trailing bytes: $!\n" if !defined $r;
+                die "unexpected trailing bytes after sentinel\n" if $r != 0;
+                $seen_sentinel = 1;
+                last;
+            }
+            die "more entries than header entry_count ($exp_cnt)\n" if $applied >= $exp_cnt;
+            my $len_raw = read_exact($in, 4);
+            my $len = unpack("V", $len_raw);
+            die "invalid entry length $len at offset $off\n" if $len == 0 || $len > $exp_bs;
+            die "entry out of bounds: offset=$off len=$len size=$exp_size\n"
+                if $off > $exp_size || $len > ($exp_size - $off);
+            my $data = read_exact($in, $len);
+            sysseek($out, $off, 0) or die "seek failed at offset $off: $!\n";
+            my $written = 0;
+            while ($written < $len) {
+                my $w = syswrite($out, $data, $len - $written, $written);
+                die "write failed at offset $off: $!\n" if !defined $w;
+                $written += $w;
+            }
+            $applied++;
+            $changed_bytes += $len;
+        }
+        die "missing sentinel\n" if !$seen_sentinel;
+        die "entry count mismatch ($applied != $exp_cnt)\n" if $applied != $exp_cnt;
+        truncate($out, $exp_size) or die "truncate to $exp_size failed: $!\n";
+        close($out) or die "close output failed: $!\n";
+        if (!close($in)) {
+            die($! ? "close gunzip pipe failed: $!\n" : "gunzip exited with status $?\n");
+        }
+        printf "%u %u\n", $applied, $changed_bytes;
+    ' "$gunzip_bin" "$patch_gz" "$tmp_new" "$hdr_base_sha" "$hdr_target_sha" "$hdr_base_size" "$hdr_target_size" "$hdr_block_size" "$hdr_entry_count" 2>"$apply_err_file")"; then
+        apply_err="$(tr '\n' ' ' < "$apply_err_file" | sed 's/[[:space:]]*$//')"
+        rm -f "$apply_err_file" "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":%s,"patch":%s,"patch_bytes":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "${apply_err:-delta patch apply failed}")" "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$dst")"
+        return 1
+    fi
+    rm -f "$apply_err_file"
+
+    local applied_blocks applied_bytes
+    read -r applied_blocks applied_bytes <<< "$apply_out"
+
+    fsync_path "$tmp_new" || true
+    [ -n "$sync_bin" ] && "$sync_bin" || true
+
+    local new_size
+    new_size="$(file_size_bytes "$tmp_new")"
+    if [ "$new_size" != "$hdr_target_size" ]; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"patched file size mismatch","patch":%s,"actual_size":%s,"target_size":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "$patch_gz")" "$new_size" "$hdr_target_size" "$(json_str "$dst")"
+        return 1
+    fi
+
+    # Step 3: read back SHA-256 of BOOT.BIN.new and verify exact match.
+    local new_sha
+    new_sha="$(lowercase_hex "$(sha256_file "$tmp_new")")"
+    if [ "$new_sha" != "$hdr_target_sha" ] || { [ -n "$expect_sha" ] && [ "$new_sha" != "$expect_sha" ]; }; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"patched_sha256_mismatch","error":"patched BOOT.BIN.new sha256 mismatch","patch":%s,"actual_sha256":%s,"target_sha256":%s,"expected_sha256":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "$patch_gz")" "$(json_str "$new_sha")" "$(json_str "$hdr_target_sha")" "$(json_str "${expect_sha:-$hdr_target_sha}")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    # Step 4: atomic swap BOOT.BIN -> BOOT.PREV.BIN, BOOT.BIN.new -> BOOT.BIN, sync.
+    local had_prev=0 old_sha="__NULL__"
+    if [ -f "$dst" ]; then
+        old_sha="$(lowercase_hex "$(sha256_file "$dst")")"
+        if ! "$mv_bin" -f "$dst" "$prev"; then
+            rm -f "$tmp_new"
+            printf '{"ok":false,"method":"delta","error_code":"backup_failed","error":"failed to backup existing file","dst":%s,"prev":%s,"rolled_back":false}' \
+                "$(json_str "$dst")" "$(json_str "$prev")"
+            return 1
+        fi
+        had_prev=1
+    fi
+
+    if ! "$mv_bin" -f "$tmp_new" "$dst"; then
+        rm -f "$tmp_new"
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if "$mv_bin" -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                [ -n "$sync_bin" ] && "$sync_bin" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"method":"delta","error_code":"swap_failed","error":"failed to move .new into destination","dst":%s,"rolled_back":%s}' \
+            "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
+
+    fsync_path "$dst_dir" || true
+    [ -n "$sync_bin" ] && "$sync_bin" || true
+
+    # Step 5: whole-file readback SHA-256 verification after mv.
+    local readback_sha
+    readback_sha="$(lowercase_hex "$(sha256_file "$dst" 2>/dev/null || true)")"
+    if [ "$readback_sha" != "$hdr_target_sha" ] || { [ -n "$expect_sha" ] && [ "$readback_sha" != "$expect_sha" ]; }; then
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if "$mv_bin" -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                [ -n "$sync_bin" ] && "$sync_bin" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"method":"delta","error_code":"readback_sha256_mismatch","error":"post-mv readback sha256 mismatch","patch":%s,"readback_sha256":%s,"target_sha256":%s,"expected_sha256":%s,"dst":%s,"rolled_back":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$readback_sha")" "$(json_str "$hdr_target_sha")" "$(json_str "${expect_sha:-$hdr_target_sha}")" "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
+
+    printf '{"ok":true,"dry_run":false,"method":"delta","patch":%s,"patch_bytes":%s,"base":%s,"dst":%s,"prev":%s,"bytes":%s,"base_sha256":%s,"src_sha256":%s,"readback_sha256":%s,"prev_sha256":%s,"changed_blocks":%s,"changed_bytes":%s,"verified":true}' \
+        "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$base_path")" \
+        "$(json_str "$dst")" "$(json_str "$prev")" "$new_size" \
+        "$(json_str "$actual_base_sha")" "$(json_str "$new_sha")" "$(json_str "$readback_sha")" \
+        "$(json_str "$old_sha")" "$applied_blocks" "$applied_bytes"
+    return 0
+}
+
+cmd_delta() {
+    local helper="${SCRIPT_DIR}/delta.py"
+    if [ ! -f "$helper" ]; then
+        printf '{"ok":false,"command":"delta","error":"delta.py not found","path":%s}\n' "$(json_str "$helper")"
+        return 1
+    fi
+    if ! has_python3; then
+        printf '{"ok":false,"command":"delta","error":"python3 is required for host delta generation"}\n'
+        return 1
+    fi
+    python3 "$helper" "$@"
+}
+
+cmd_deploy() {
+    local start_ms; start_ms="$(now_ms)"
+    local boot_bin="" delta_patch="" expect_sha="" config_plist="" expect_cfg_sha=""
+    local esp_dev="" esp_label="${MUYU_ESP_LABEL:-MACOS_ESP}" esp_media="${MUYU_ESP_MEDIA:-Native ESP Media}" esp_mount=""
+    local dest_rel="" prev_rel="" base_rel="EFI/DARWIN/BOOT.BIN"
+    local cfg_dest_rel="EFI/DARWIN/config.plist" cfg_prev_rel="EFI/DARWIN/config.prev.plist"
+    local dry_run=0 no_unmount=0 skip_plist_lint=0
+    local legacy_swap=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --boot-bin) boot_bin="$2"; shift 2 ;;
+            --delta) delta_patch="$2"; shift 2 ;;
+            --expect-sha256) expect_sha="$2"; shift 2 ;;
+            --config-plist) config_plist="$2"; shift 2 ;;
+            --expect-config-sha256) expect_cfg_sha="$2"; shift 2 ;;
+            --esp-dev) esp_dev="$2"; shift 2 ;;
+            --esp-label) esp_label="$2"; shift 2 ;;
+            --esp-media) esp_media="$2"; shift 2 ;;
+            --esp-mount) esp_mount="$2"; shift 2 ;;
+            --dest-rel) dest_rel="$2"; shift 2 ;;
+            --prev-rel) prev_rel="$2"; shift 2 ;;
+            --base-rel) base_rel="$2"; shift 2 ;;
+            --config-dest-rel) cfg_dest_rel="$2"; shift 2 ;;
+            --trial-boot) legacy_swap=0; shift ;;
+            --legacy-swap) legacy_swap=1; shift ;;
+            --trial-arm-cmd) trial_arm_cmd="$2"; shift 2 ;;
+            --require-arm) require_arm=1; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            --no-unmount) no_unmount=1; shift ;;
+            --skip-plist-lint) skip_plist_lint=1; shift ;;
+            *)
+                printf '{"ok":false,"command":"deploy","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    local deploy_mode="trial"
+    if [ "$legacy_swap" = "1" ]; then
+        deploy_mode="legacy-swap"
+        [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.BIN"
+        [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.PREV.BIN"
+    else
+        [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.NEXT.BIN"
+        [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.NEXT.PREV.BIN"
+    fi
+
+    if [ -z "$boot_bin" ] && [ -z "$delta_patch" ] && [ -z "$config_plist" ]; then
+        printf '{"ok":false,"command":"deploy","error":"at least one of --boot-bin, --delta, or --config-plist is required"}\n'
+        return 2
+    fi
+
+    if [ -n "$config_plist" ] && [ "$skip_plist_lint" = "0" ] && command -v plutil >/dev/null 2>&1; then
+        if ! plutil -lint "$config_plist" >/dev/null 2>&1; then
+            printf '{"ok":false,"command":"deploy","error":"config.plist failed plutil -lint","config_plist":%s}\n' "$(json_str "$config_plist")"
+            return 1
+        fi
+    fi
+
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    _DEPLOY_MOUNTED_BY_US=0
+    _DEPLOY_NO_UNMOUNT="$no_unmount"
+    _DEPLOY_MOUNTPOINT="$esp_mount"
+    _DEPLOY_CREATED_MP=""
+    _DEPLOY_UNMOUNTED="false"
+    trap cleanup_deploy_mount EXIT INT TERM
+
+    if [ -z "$_DEPLOY_MOUNTPOINT" ]; then
+        if [ "$dry_run" = "1" ]; then
+            _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
+        elif [ -z "$esp_dev" ] && [ -d "/Volumes/${esp_label}/EFI/DARWIN" ]; then
+            _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
+            _DEPLOY_MOUNTED_BY_US=0
+        else
+            if [ -z "$esp_dev" ]; then
+                if ! esp_dev="$(find_esp_device_by_label "$esp_label" "$esp_media" 2>/dev/null)"; then
+                    printf '{"ok":false,"command":"deploy","error":"could not uniquely locate ESP device by media/label; pass --esp-dev or --esp-mount","esp_label":%s,"esp_media":%s}\n' \
+                        "$(json_str "$esp_label")" "$(json_str "$esp_media")"
+                    return 1
+                fi
+            fi
+            if [ -z "$esp_dev" ]; then
+                printf '{"ok":false,"command":"deploy","error":"could not locate ESP device; pass --esp-dev or --esp-mount"}\n'
+                return 1
+            fi
+            local verify_err=""
+            if ! verify_err="$(verify_esp_device "$esp_dev" 2>&1)"; then
+                printf '{"ok":false,"command":"deploy","error":"target device is not a verified EFI/FAT/MS-DOS volume","esp_dev":%s,"detail":%s}\n' \
+                    "$(json_str "$esp_dev")" "$(json_str "${verify_err:-verification failed}")"
+                return 1
+            fi
+            _DEPLOY_CREATED_MP="$(mktemp -d "${TMPDIR:-/tmp}/muyu-esp.XXXXXX")"
+            _DEPLOY_MOUNTPOINT="$_DEPLOY_CREATED_MP"
+            if command -v "$diskutil_bin" >/dev/null 2>&1; then
+                "$diskutil_bin" mount -mountPoint "$_DEPLOY_MOUNTPOINT" "$esp_dev" >/dev/null 2>&1 || {
+                    printf '{"ok":false,"command":"deploy","error":"diskutil mount failed","esp_dev":%s}\n' "$(json_str "$esp_dev")"
+                    return 1
+                }
+            else
+                mount_msdos "$esp_dev" "$_DEPLOY_MOUNTPOINT" >/dev/null 2>&1 || {
+                    printf '{"ok":false,"command":"deploy","error":"mount_msdos failed","esp_dev":%s}\n' "$(json_str "$esp_dev")"
+                    return 1
+                }
+            fi
+            _DEPLOY_MOUNTED_BY_US=1
+        fi
+    fi
+
+    local effective_mount="$_DEPLOY_MOUNTPOINT"
+    local overall_ok="true" rc=0
+    local boot_json="null" cfg_json="null" trial_json="null" delta_err_json="null"
+    local deploy_method="none" fallback_used="false"
+    if [ -n "$delta_patch" ]; then
+        local delta_base="${effective_mount}/${base_rel}"
+        if apply_json="$(apply_delta_one "$delta_patch" "$delta_base" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
+            boot_json="$apply_json"
+            deploy_method="delta"
+        elif [ -n "$boot_bin" ]; then
+            delta_err_json="$apply_json"
+            fallback_used="true"
+            deploy_method="full"
+            if ! boot_json="$(atomic_replace_one "$boot_bin" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
+                overall_ok="false"
+                rc=1
+            fi
+        else
+            boot_json="$apply_json"
+            deploy_method="delta"
+            overall_ok="false"
+            rc=1
+        fi
+    elif [ -n "$boot_bin" ]; then
+        deploy_method="full"
+        if ! boot_json="$(atomic_replace_one "$boot_bin" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
+            overall_ok="false"
+            rc=1
+        fi
+    fi
+    if [ -n "$config_plist" ] && [ "$overall_ok" = "true" ]; then
+        if ! cfg_json="$(atomic_replace_one "$config_plist" "${effective_mount}/${cfg_dest_rel}" "${effective_mount}/${cfg_prev_rel}" "$expect_cfg_sha" "$dry_run")"; then
+            overall_ok="false"
+            rc=1
+        fi
+    fi
+    if [ "$deploy_mode" = "trial" ] && { [ -n "$boot_bin" ] || [ -n "$delta_patch" ]; } && [ "$overall_ok" = "true" ]; then
+        local staged_sha staged_bytes sha_prefix armed="false" arm_method="unavailable"
+        local staged_target="${effective_mount}/${dest_rel}"
+        if [ "$dry_run" = "1" ] && [ -n "$boot_bin" ] && [ -f "$boot_bin" ]; then
+            staged_sha="$(sha256_file "$boot_bin")"
+            staged_bytes="$(file_size_bytes "$boot_bin")"
+        elif [ -f "$staged_target" ]; then
+            staged_sha="$(sha256_file "$staged_target")"
+            staged_bytes="$(file_size_bytes "$staged_target")"
+        elif [ -n "$boot_bin" ] && [ -f "$boot_bin" ]; then
+            staged_sha="$(sha256_file "$boot_bin")"
+            staged_bytes="$(file_size_bytes "$boot_bin")"
+        else
+            staged_sha="$expect_sha"
+            staged_bytes=0
+        fi
+        sha_prefix="${staged_sha:0:16}"
+        if [ "$dry_run" = "1" ]; then
+            arm_method="dry_run"
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":true,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":%s}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes" "$(json_str "$arm_method")")"
+        elif [ -n "$trial_arm_cmd" ]; then
+            if eval "$trial_arm_cmd \"$staged_sha\" \"$staged_bytes\" \"$effective_mount\"" >/dev/null 2>&1; then
+                armed="true"
+                arm_method="cmd"
+                trial_json="$(printf '{"mode":"trial","armed":true,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":%s}' \
+                    "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes" "$(json_str "$arm_method")")"
+            else
+                overall_ok="false"
+                rc=1
+                trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"cmd","error":"trial arm command failed"}' \
+                    "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+            fi
+        elif [ "$require_arm" = "1" ]; then
+            overall_ok="false"
+            rc=1
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"unavailable","error":"no trial arm command configured"}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+        else
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"unavailable"}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+        fi
+    fi
+
+    cleanup_deploy_mount
+    trap - EXIT INT TERM
+    local unmounted="$_DEPLOY_UNMOUNTED"
+
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    printf '{"ok":%s,"command":"deploy","mode":%s,"method":%s,"fallback_used":%s,"timestamp":%s,"dry_run":%s,"esp":{"device":%s,"label":%s,"media":%s,"mount_point":%s,"unmounted":%s},"boot_bin":%s,"delta_error":%s,"trial_boot":%s,"config_plist":%s,"elapsed_ms":%s}\n' \
+        "$overall_ok" \
+        "$(json_str "$deploy_mode")" \
+        "$(json_str "$deploy_method")" \
+        "$fallback_used" \
+        "$(json_str "$(iso_now)")" \
+        "$([ "$dry_run" = "1" ] && echo true || echo false)" \
+        "$(json_str "${esp_dev:-__NULL__}")" \
+        "$(json_str "$esp_label")" \
+        "$(json_str "$esp_media")" \
+        "$(json_str "$effective_mount")" \
+        "$unmounted" \
+        "$boot_json" \
+        "$delta_err_json" \
+        "$trial_json" \
+        "$cfg_json" \
+        "$elapsed_ms"
+    return "$rc"
+}
+
+cmd_health() {
+    local start_ms; start_ms="$(now_ms)"
+    local boot_uuid="" uptime_s="" load1="" load5="" load15=""
+    local osrelease="" kern_ver="" macos_ver="" macos_build="" boot_args=""
+    local memsize="" ncpu=""
+
+    if command -v sysctl >/dev/null 2>&1; then
+        boot_uuid="$(sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
+        osrelease="$(sysctl -n kern.osrelease 2>/dev/null || true)"
+        kern_ver="$(sysctl -n kern.version 2>/dev/null | head -n 1 || true)"
+        boot_args="$(sysctl -n kern.piano_bootargs 2>/dev/null || sysctl -n kern.bootargs 2>/dev/null || true)"
+        memsize="$(sysctl -n hw.memsize 2>/dev/null || true)"
+        ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+        local boottime_sec
+        boottime_sec="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p' || true)"
+        if [[ "$boottime_sec" =~ ^[0-9]+$ ]]; then
+            uptime_s=$(( $(date +%s) - boottime_sec ))
+        fi
+        local la
+        la="$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' || true)"
+        load1="$(printf '%s\n' "$la" | awk '{print $1}')"
+        load5="$(printf '%s\n' "$la" | awk '{print $2}')"
+        load15="$(printf '%s\n' "$la" | awk '{print $3}')"
+    fi
+    if command -v sw_vers >/dev/null 2>&1; then
+        macos_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+        macos_build="$(sw_vers -buildVersion 2>/dev/null || true)"
+    fi
+
+    local ws_raw ws_pid="__NULL__" ws_etime="__NULL__" ws_pcpu="null" ws_rss="null"
+    ws_raw="$(read_windowserver)"
+    if [ -n "$ws_raw" ]; then
+        read -r ws_pid ws_etime ws_pcpu ws_rss <<< "$ws_raw"
+    fi
+
+    local thermal_raw soc_c cpu_c gpu_c ddr_c bat_c pmic_c stage band gpu_cap load_mw bat_mw pct ac profile gov busy_pct live_mhz
+    thermal_raw="$(read_thermal_raw)"
+    soc_c="$(deci_to_c "$(kv_get "$thermal_raw" soc)")"
+    cpu_c="$(deci_to_c "$(kv_get "$thermal_raw" cpu)")"
+    gpu_c="$(deci_to_c "$(kv_get "$thermal_raw" gpu)")"
+    ddr_c="$(deci_to_c "$(kv_get "$thermal_raw" ddr)")"
+    bat_c="$(deci_to_c "$(kv_get "$thermal_raw" battery)")"
+    pmic_c="$(deci_to_c "$(kv_get "$thermal_raw" pmic)")"
+    stage="$(kv_get "$thermal_raw" stage)"
+    band="$(kv_get "$thermal_raw" band)"
+    gpu_cap="$(kv_get "$thermal_raw" gpuCap)"
+    load_mw="$(kv_get "$thermal_raw" load_mW)"
+    bat_mw="$(kv_get "$thermal_raw" battery_mW)"
+    pct="$(kv_get "$thermal_raw" percent)"
+    ac="$(kv_get "$thermal_raw" ac)"
+    profile="$(kv_get "$thermal_raw" profile)"
+    gov="$(kv_get "$thermal_raw" gov)"
+    busy_pct="$(kv_get "$thermal_raw" busy_pct)"
+    live_mhz="$(kv_get "$thermal_raw" live_MHz)"
+
+    local pwr_raw cur_cap max_cap volt_mv amp_ma ext_conn charging
+    pwr_raw="$(read_power_ioreg)"
+    cur_cap="$(ioreg_field "$pwr_raw" CurrentCapacity)"
+    max_cap="$(ioreg_field "$pwr_raw" MaxCapacity)"
+    volt_mv="$(ioreg_field "$pwr_raw" Voltage)"
+    amp_ma="$(ioreg_field "$pwr_raw" Amperage)"
+    ext_conn="$(ioreg_field "$pwr_raw" ExternalConnected)"
+    charging="$(ioreg_field "$pwr_raw" IsCharging)"
+
+    local muyucore_applied
+    muyucore_applied="$(read_muyucore_applied)"
+    [ -n "$muyucore_applied" ] || muyucore_applied="__NULL__"
+
+    local wifi_json ncm_json
+    wifi_json="$(read_wifi_json)"
+    ncm_json="$(read_ncm_json)"
+
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+
+    printf '{"ok":true,"command":"health","timestamp":%s,"boot_session_uuid":%s,"uptime_s":%s,"loadavg":[%s,%s,%s],"kernel_version":%s,"osrelease":%s,"macos_version":%s,"macos_build":%s,"boot_args":%s,"hw_memsize":%s,"hw_ncpu":%s,"windowserver":{"pid":%s,"etime":%s,"pcpu":%s,"rss_kb":%s},"thermal":{"soc_c":%s,"cpu_c":%s,"gpu_c":%s,"ddr_c":%s,"battery_c":%s,"pmic_c":%s,"stage":%s,"band":%s,"gpu_cap":%s,"profile":%s,"gov":%s,"busy_pct":%s,"live_mhz":%s,"raw":%s},"power":{"ac":%s,"percent":%s,"load_mW":%s,"battery_mW":%s,"current_capacity":%s,"max_capacity":%s,"voltage_mV":%s,"amperage_mA":%s,"external_connected":%s,"is_charging":%s},"muyucore_applied":%s,"wifi":%s,"ncm":%s,"elapsed_ms":%s}\n' \
+        "$(json_str "$(iso_now)")" \
+        "$(json_str "${boot_uuid:-__NULL__}")" \
+        "$(json_num_or_null "$uptime_s")" \
+        "$(json_num_or_null "$load1")" "$(json_num_or_null "$load5")" "$(json_num_or_null "$load15")" \
+        "$(json_str "${kern_ver:-__NULL__}")" \
+        "$(json_str "${osrelease:-__NULL__}")" \
+        "$(json_str "${macos_ver:-__NULL__}")" \
+        "$(json_str "${macos_build:-__NULL__}")" \
+        "$(json_str "${boot_args:-__NULL__}")" \
+        "$(json_num_or_null "$memsize")" \
+        "$(json_num_or_null "$ncpu")" \
+        "$(json_num_or_null "$ws_pid")" \
+        "$(json_str "${ws_etime:-__NULL__}")" \
+        "$(json_num_or_null "$ws_pcpu")" \
+        "$(json_num_or_null "$ws_rss")" \
+        "$soc_c" "$cpu_c" "$gpu_c" "$ddr_c" "$bat_c" "$pmic_c" \
+        "$(json_num_or_null "$stage")" \
+        "$(json_num_or_null "$band")" \
+        "$(json_num_or_null "$gpu_cap")" \
+        "$(json_str "${profile:-__NULL__}")" \
+        "$(json_num_or_null "$gov")" \
+        "$(json_str "${busy_pct:-__NULL__}")" \
+        "$(json_str "${live_mhz:-__NULL__}")" \
+        "$(json_str "${thermal_raw:-__NULL__}")" \
+        "$(json_num_or_null "$ac")" \
+        "$(json_num_or_null "$pct")" \
+        "$(json_num_or_null "$load_mw")" \
+        "$(json_num_or_null "$bat_mw")" \
+        "$(json_num_or_null "$cur_cap")" \
+        "$(json_num_or_null "$max_cap")" \
+        "$(json_num_or_null "$volt_mv")" \
+        "$(json_num_or_null "$amp_ma")" \
+        "$(json_str "${ext_conn:-__NULL__}")" \
+        "$(json_str "${charging:-__NULL__}")" \
+        "$(json_str "$muyucore_applied")" \
+        "$wifi_json" \
+        "$ncm_json" \
+        "$elapsed_ms"
+}
+
+cmd_power() {
+    local start_ms; start_ms="$(now_ms)"
+    local samples=10 interval=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --samples) samples="$2"; shift 2 ;;
+            --interval) interval="$2"; shift 2 ;;
+            *)
+                printf '{"ok":false,"command":"power","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    local items="" i=1
+    local sum_load=0 load_cnt=0 min_load="" max_load="" peak_soc=""
+    while [ "$i" -le "$samples" ]; do
+        local ts thermal_raw soc_c load_mw bat_mw ac pct busy_pct live_mhz pwr_raw volt_mv amp_ma
+        ts="$(iso_now)"
+        thermal_raw="$(read_thermal_raw)"
+        soc_c="$(deci_to_c "$(kv_get "$thermal_raw" soc)")"
+        load_mw="$(kv_get "$thermal_raw" load_mW)"
+        bat_mw="$(kv_get "$thermal_raw" battery_mW)"
+        ac="$(kv_get "$thermal_raw" ac)"
+        pct="$(kv_get "$thermal_raw" percent)"
+        busy_pct="$(kv_get "$thermal_raw" busy_pct)"
+        live_mhz="$(kv_get "$thermal_raw" live_MHz)"
+        pwr_raw="$(read_power_ioreg)"
+        volt_mv="$(ioreg_field "$pwr_raw" Voltage)"
+        amp_ma="$(ioreg_field "$pwr_raw" Amperage)"
+
+        if [[ "$load_mw" =~ ^-?[0-9]+$ ]]; then
+            sum_load=$((sum_load + load_mw))
+            load_cnt=$((load_cnt + 1))
+            if [ -z "$min_load" ] || [ "$load_mw" -lt "$min_load" ]; then min_load="$load_mw"; fi
+            if [ -z "$max_load" ] || [ "$load_mw" -gt "$max_load" ]; then max_load="$load_mw"; fi
+        fi
+        if [ "$soc_c" != "null" ]; then
+            if [ -z "$peak_soc" ]; then
+                peak_soc="$soc_c"
+            else
+                peak_soc="$(awk -v a="$peak_soc" -v b="$soc_c" 'BEGIN{print (b > a) ? b : a}')"
+            fi
+        fi
+
+        local entry
+        entry="$(printf '{"index":%d,"timestamp":%s,"load_mW":%s,"battery_mW":%s,"voltage_mV":%s,"amperage_mA":%s,"soc_c":%s,"ac":%s,"percent":%s,"cpu_busy_pct":%s,"cpu_live_mhz":%s}' \
+            "$i" "$(json_str "$ts")" \
+            "$(json_num_or_null "$load_mw")" \
+            "$(json_num_or_null "$bat_mw")" \
+            "$(json_num_or_null "$volt_mv")" \
+            "$(json_num_or_null "$amp_ma")" \
+            "$soc_c" \
+            "$(json_num_or_null "$ac")" \
+            "$(json_num_or_null "$pct")" \
+            "$(json_str "${busy_pct:-__NULL__}")" \
+            "$(json_str "${live_mhz:-__NULL__}")")"
+        if [ -z "$items" ]; then items="$entry"; else items="${items},${entry}"; fi
+        if [ "$i" -lt "$samples" ] && [ "$interval" != "0" ]; then
+            sleep "$interval"
+        fi
+        i=$((i + 1))
+    done
+
+    local avg_load="null"
+    if [ "$load_cnt" -gt 0 ]; then
+        avg_load="$(awk -v s="$sum_load" -v n="$load_cnt" 'BEGIN{printf "%.1f", s / n}')"
+    fi
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    printf '{"ok":true,"command":"power","sample_count":%d,"interval_s":%s,"samples":[%s],"summary":{"avg_load_mW":%s,"min_load_mW":%s,"max_load_mW":%s,"peak_soc_c":%s},"elapsed_ms":%s}\n' \
+        "$samples" "$(json_num_or_null "$interval")" "$items" \
+        "$avg_load" "$(json_num_or_null "$min_load")" "$(json_num_or_null "$max_load")" \
+        "$(json_num_or_null "$peak_soc")" "$elapsed_ms"
+}
+
+cmd_bench() {
+    local start_ms; start_ms="$(now_ms)"
+    local mode="local" tag="lab-$(date +%Y%m%dT%H%M%S)" rounds="${MUYU_ROUNDS:-3}"
+    local max_wait=180 out_dir="${MUYU_BENCH_OUT:-/private/var/tmp/muyu-bench}"
+    local bench_dir="${REPO_ROOT}/tools/lab/bench" drag_dir="${REPO_ROOT}/tools/bench" dry_run=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode) mode="$2"; shift 2 ;;
+            --tag) tag="$2"; shift 2 ;;
+            --rounds) rounds="$2"; shift 2 ;;
+            --max-wait) max_wait="$2"; shift 2 ;;
+            --out-dir) out_dir="$2"; shift 2 ;;
+            --bench-dir)
+                bench_dir="$2"
+                drag_dir="$bench_dir"
+                if [ ! -f "$drag_dir/serialization.py" ] && [ -f "$bench_dir/../../bench/serialization.py" ]; then
+                    drag_dir="$bench_dir/../../bench"
+                fi
+                shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            *)
+                printf '{"ok":false,"command":"bench","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    if [ "$dry_run" = "1" ]; then
+        local end_ms elapsed_ms
+        end_ms="$(now_ms)"; elapsed_ms=$((end_ms - start_ms))
+        printf '{"ok":true,"command":"bench","dry_run":true,"mode":%s,"tag":%s,"rounds":%s,"results":[],"elapsed_ms":%s}\n' \
+            "$(json_str "$mode")" "$(json_str "$tag")" "$(json_num_or_null "$rounds")" "$elapsed_ms"
+        return 0
+    fi
+
+    local run_dir="${out_dir}/${tag}"
+    mkdir -p "$run_dir"
+    local log_file="${run_dir}/bench.log"
+    local rc=0
+    local results_json="[]"
+
+    if [ "$mode" = "remote" ]; then
+        if [ ! -x "${bench_dir}/run.sh" ]; then
+            printf '{"ok":false,"command":"bench","error":"bench runner not found","path":%s}\n' "$(json_str "${bench_dir}/run.sh")"
+            return 1
+        fi
+        MUYU_ROUNDS="$rounds" MUYU_BENCH_OUT="$run_dir" "${bench_dir}/run.sh" "$tag" "$max_wait" >"$log_file" 2>&1 || rc=$?
+    else
+        local runner="${drag_dir}/run-auto-drag.sh"
+        if [ ! -x "$runner" ]; then
+            printf '{"ok":false,"command":"bench","error":"local bench runner not found","path":%s}\n' "$(json_str "$runner")"
+            return 1
+        fi
+        local r=1 rdirs=""
+        while [ "$r" -le "$rounds" ]; do
+            "$runner" "${tag}-r${r}" >>"$log_file" 2>&1 || { rc=$?; break; }
+            rdirs="${rdirs} /tmp/${tag}-r${r}"
+            r=$((r + 1))
+            if [ "$r" -le "$rounds" ]; then sleep 6; fi
+        done
+        if [ "$rc" -eq 0 ] && has_python3 && [ -f "${drag_dir}/serialization.py" ]; then
+            # shellcheck disable=SC2086
+            results_json="$(python3 "${drag_dir}/serialization.py" --json $rdirs 2>>"$log_file" || echo '[]')"
+        fi
+    fi
+
+    if [ "$mode" = "remote" ] && [ "$rc" -eq 0 ] && has_python3 && [ -f "${drag_dir}/serialization.py" ]; then
+        local r=1 rdirs=""
+        while [ "$r" -le "$rounds" ]; do
+            [ -d "${run_dir}/${tag}-r${r}" ] && rdirs="${rdirs} ${run_dir}/${tag}-r${r}"
+            r=$((r + 1))
+        done
+        if [ -n "$rdirs" ]; then
+            # shellcheck disable=SC2086
+            results_json="$(python3 "${drag_dir}/serialization.py" --json $rdirs 2>>"$log_file" || echo '[]')"
+        fi
+    fi
+
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"; elapsed_ms=$((end_ms - start_ms))
+    printf '{"ok":%s,"command":"bench","mode":%s,"tag":%s,"rounds":%s,"log":%s,"results":%s,"elapsed_ms":%s}\n' \
+        "$([ "$rc" -eq 0 ] && echo true || echo false)" \
+        "$(json_str "$mode")" "$(json_str "$tag")" "$(json_num_or_null "$rounds")" \
+        "$(json_str "$log_file")" "$results_json" "$elapsed_ms"
+    return "$rc"
+}
+
+cmd_soak() {
+    local start_ms; start_ms="$(now_ms)"
+    local duration=1800 interval=15 max_soc_c=80.0 workload="idle" custom_cmd=""
+    local max_iters=0 dry_run=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --duration) duration="$2"; shift 2 ;;
+            --interval) interval="$2"; shift 2 ;;
+            --max-soc-c) max_soc_c="$2"; shift 2 ;;
+            --workload) workload="$2"; shift 2 ;;
+            --custom-cmd) custom_cmd="$2"; shift 2 ;;
+            --max-iterations) max_iters="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            *)
+                printf '{"ok":false,"command":"soak","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    _SOAK_WORKLOAD_PID=""
+    trap stop_soak_workload EXIT INT TERM
+
+    if [ "$dry_run" = "0" ]; then
+        case "$workload" in
+            idle) ;;
+            drag)
+                if [ -x "${REPO_ROOT}/tools/lab/bench/out/auto-window-drag" ]; then
+                    "${REPO_ROOT}/tools/lab/bench/out/auto-window-drag" "$duration" >/dev/null 2>&1 &
+                    _SOAK_WORKLOAD_PID=$!
+                fi
+                ;;
+            testufo)
+                command -v open >/dev/null 2>&1 && open "https://www.testufo.com/" >/dev/null 2>&1 || true
+                ;;
+            safari)
+                command -v open >/dev/null 2>&1 && open -a Safari >/dev/null 2>&1 || true
+                ;;
+            resize)
+                if [ -n "$custom_cmd" ]; then
+                    bash -c "$custom_cmd" >/dev/null 2>&1 &
+                    _SOAK_WORKLOAD_PID=$!
+                fi
+                ;;
+            custom)
+                if [ -n "$custom_cmd" ]; then
+                    bash -c "$custom_cmd" >/dev/null 2>&1 &
+                    _SOAK_WORKLOAD_PID=$!
+                fi
+                ;;
+            *)
+                printf '{"ok":false,"command":"soak","error":"unknown workload: %s"}\n' "$(json_escape "$workload")"
+                return 2
+                ;;
+        esac
+    fi
+
+    local deadline_s=$(( $(date +%s) + duration ))
+    local iter=0 aborted="false" abort_reason="__NULL__" peak_soc=""
+    local initial_ws_pid="" items=""
+
+    while true; do
+        iter=$((iter + 1))
+        local thermal_raw soc_c load_mw band dpu_us ws_raw ws_pid
+        thermal_raw="$(read_thermal_raw)"
+        soc_c="$(deci_to_c "$(kv_get "$thermal_raw" soc)")"
+        load_mw="$(kv_get "$thermal_raw" load_mW)"
+        band="$(kv_get "$thermal_raw" band)"
+        dpu_us="$(kv_get "$thermal_raw" dpu_us)"
+        [ -n "$dpu_us" ] || dpu_us="$(command -v sysctl >/dev/null 2>&1 && sysctl -n machdep.piano_dpu_last_us 2>/dev/null || true)"
+        ws_raw="$(read_windowserver)"
+        ws_pid="$(printf '%s\n' "$ws_raw" | awk '{print $1}')"
+
+        if [ -z "$initial_ws_pid" ] && [ -n "$ws_pid" ]; then
+            initial_ws_pid="$ws_pid"
+        fi
+        if [ "$soc_c" != "null" ]; then
+            if [ -z "$peak_soc" ]; then
+                peak_soc="$soc_c"
+            else
+                peak_soc="$(awk -v a="$peak_soc" -v b="$soc_c" 'BEGIN{print (b > a) ? b : a}')"
+            fi
+            if [ "$(awk -v t="$soc_c" -v lim="$max_soc_c" 'BEGIN{print (t >= lim) ? 1 : 0}')" = "1" ]; then
+                aborted="true"
+                abort_reason="thermal_limit_exceeded: soc_c=${soc_c} >= ${max_soc_c}"
+            fi
+        fi
+        if [ "$aborted" = "false" ] && [ -n "$initial_ws_pid" ] && [ -n "$ws_pid" ] && [ "$ws_pid" != "$initial_ws_pid" ]; then
+            aborted="true"
+            abort_reason="windowserver_pid_changed: ${initial_ws_pid} -> ${ws_pid}"
+        fi
+
+        local entry
+        entry="$(printf '{"index":%d,"timestamp":%s,"soc_c":%s,"load_mW":%s,"band":%s,"dpu_us":%s,"windowserver_pid":%s}' \
+            "$iter" "$(json_str "$(iso_now)")" \
+            "$soc_c" \
+            "$(json_num_or_null "$load_mw")" \
+            "$(json_num_or_null "$band")" \
+            "$(json_num_or_null "$dpu_us")" \
+            "$(json_num_or_null "$ws_pid")")"
+        if [ -z "$items" ]; then items="$entry"; else items="${items},${entry}"; fi
+
+        if [ "$aborted" = "true" ]; then
+            stop_soak_workload
+            break
+        fi
+        if [ "$dry_run" = "1" ] && [ "$max_iters" -eq 0 ]; then
+            break
+        fi
+        if [ "$max_iters" -gt 0 ] && [ "$iter" -ge "$max_iters" ]; then
+            break
+        fi
+        if [ "$(date +%s)" -ge "$deadline_s" ]; then
+            break
+        fi
+        [ "$interval" != "0" ] && sleep "$interval"
+    done
+
+    stop_soak_workload
+    trap - EXIT INT TERM
+
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"; elapsed_ms=$((end_ms - start_ms))
+    printf '{"ok":%s,"command":"soak","dry_run":%s,"workload":%s,"duration_s":%s,"interval_s":%s,"max_soc_c":%s,"aborted":%s,"abort_reason":%s,"iterations":%d,"peak_soc_c":%s,"samples":[%s],"elapsed_ms":%s}\n' \
+        "$([ "$aborted" = "false" ] && echo true || echo false)" \
+        "$([ "$dry_run" = "1" ] && echo true || echo false)" \
+        "$(json_str "$workload")" \
+        "$(json_num_or_null "$duration")" \
+        "$(json_num_or_null "$interval")" \
+        "$(json_num_or_null "$max_soc_c")" \
+        "$aborted" \
+        "$(json_str "$abort_reason")" \
+        "$iter" \
+        "$(json_num_or_null "$peak_soc")" \
+        "$items" \
+        "$elapsed_ms"
+    [ "$aborted" = "false" ]
+}
+
+cmd_ui_smoke() {
+    local start_ms; start_ms="$(now_ms)"
+    local image_path="" fast=0 keep_image=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --image) image_path="$2"; shift 2 ;;
+            --fast) fast=1; shift ;;
+            --no-keep) keep_image=0; shift ;;
+            *)
+                printf '{"ok":false,"command":"ui-smoke","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    local captured=0
+    if [ -z "$image_path" ]; then
+        mkdir -p "$STATE_DIR"
+        image_path="${STATE_DIR}/ui-smoke-$(date +%Y%m%dT%H%M%S).png"
+        if [ -n "${MUYU_LAB_SCREENCAPTURE_CMD:-}" ]; then
+            eval "$MUYU_LAB_SCREENCAPTURE_CMD \"$image_path\"" || {
+                printf '{"ok":false,"command":"ui-smoke","error":"screencapture failed","image":%s}\n' "$(json_str "$image_path")"
+                return 1
+            }
+        elif command -v screencapture >/dev/null 2>&1; then
+            screencapture -x -t png "$image_path" || {
+                printf '{"ok":false,"command":"ui-smoke","error":"screencapture failed","image":%s}\n' "$(json_str "$image_path")"
+                return 1
+            }
+        else
+            printf '{"ok":false,"command":"ui-smoke","error":"screencapture unavailable"}\n'
+            return 1
+        fi
+        captured=1
+    fi
+
+    local image_valid="false" img_bytes=0
+    if [ -s "$image_path" ]; then
+        img_bytes="$(file_size_bytes "$image_path")"
+        [ "$img_bytes" -gt 0 ] && image_valid="true"
+    fi
+
+    local ocr_json="[]" ocr_rc=0
+    local fast_flag=""
+    [ "$fast" = "1" ] && fast_flag="--fast"
+
+    if [ "$image_valid" = "true" ]; then
+        if [ -n "${MUYU_LAB_OCR_BIN:-}" ]; then
+            ocr_json="$("$MUYU_LAB_OCR_BIN" --json $fast_flag "$image_path" 2>/dev/null)" || ocr_rc=$?
+        elif [ -x "${SCRIPT_DIR}/ocr-frames" ]; then
+            ocr_json="$("${SCRIPT_DIR}/ocr-frames" --json $fast_flag "$image_path" 2>/dev/null)" || ocr_rc=$?
+        elif command -v swift >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/ocr-frames.swift" ]; then
+            ocr_json="$(swift "${SCRIPT_DIR}/ocr-frames.swift" --json $fast_flag "$image_path" 2>/dev/null)" || ocr_rc=$?
+        else
+            ocr_rc=127
+        fi
+    fi
+
+    local menu_bar="false" dock="false" desktop="false" line_count=0
+    if [ "$ocr_rc" -eq 0 ] && has_python3; then
+        local checks
+        checks="$(OCR_JSON="$ocr_json" python3 - <<'PY'
+import json, os, re
+raw = os.environ.get("OCR_JSON", "[]").strip()
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError:
+    print("false false false 0")
+    raise SystemExit(0)
+if isinstance(data, dict):
+    data = [data]
+lines = []
+items = []
+for f in data:
+    lines.extend(f.get("lines") or [])
+    items.extend(f.get("items") or [])
+joined = " ".join(lines).lower()
+# Menu bar: top strip (top < 0.08) text or common macOS menu titles / clock
+menu_items = [it for it in items if float(it.get("top", 1.0)) < 0.08]
+has_menu = bool(menu_items) or any(k in joined for k in ("finder", "file", "edit", "view", "window", "help")) or bool(re.search(r"\b\d{1,2}:\d{2}\b", joined))
+# Dock: bottom strip (top > 0.85) or common Dock labels
+dock_items = [it for it in items if float(it.get("top", 0.0)) > 0.85]
+has_dock = bool(dock_items) or any(k in joined for k in ("dock", "safari", "launchpad", "trash", "system settings", "terminal", "finder"))
+has_desktop = len(lines) > 0
+print(str(has_menu).lower(), str(has_dock).lower(), str(has_desktop).lower(), len(lines))
+PY
+)"
+        read -r menu_bar dock desktop line_count <<< "$checks"
+    fi
+
+    if [ "$captured" = "1" ] && [ "$keep_image" = "0" ]; then
+        rm -f "$image_path"
+    fi
+
+    local ok="false"
+    if [ "$image_valid" = "true" ] && [ "$ocr_rc" -eq 0 ] && [ "$desktop" = "true" ] && [ "$menu_bar" = "true" ]; then
+        ok="true"
+    fi
+    local end_ms elapsed_ms
+    end_ms="$(now_ms)"; elapsed_ms=$((end_ms - start_ms))
+    printf '{"ok":%s,"command":"ui-smoke","timestamp":%s,"image":%s,"bytes":%s,"ocr_exit":%d,"ocr_line_count":%d,"checks":{"image_valid":%s,"menu_bar":%s,"dock":%s,"desktop":%s},"ocr":%s,"elapsed_ms":%s}\n' \
+        "$ok" "$(json_str "$(iso_now)")" "$(json_str "$image_path")" "$img_bytes" \
+        "$ocr_rc" "$line_count" "$image_valid" "$menu_bar" "$dock" "$desktop" \
+        "${ocr_json:-[]}" "$elapsed_ms"
+    [ "$ok" = "true" ]
+}
+
+cmd_daemon() {
+    local interval="${MUYU_LAB_INTERVAL_S:-30}"
+    mkdir -p "$STATE_DIR" "$LOG_DIR"
+    while true; do
+        cmd_health > "${STATE_DIR}/health.json.new" 2>/dev/null || true
+        mv -f "${STATE_DIR}/health.json.new" "${STATE_DIR}/health.json" 2>/dev/null || true
+        sleep "$interval"
+    done
+}
+
+usage() {
+    cat <<'EOF'
+Usage: muyu-lab <command> [options]
+Commands:
+  deploy    Atomically deploy BOOT.BIN (full or --delta patch; optional config.plist) to ESP
+  delta     Generate, inspect, or apply a 4 KB gzipped binary delta patch
+  health    Emit device health JSON
+  bench     Run window-drag benchmark and emit JSON
+  soak      Run configurable soak loop with thermal abort (>= 80 C)
+  power     Sample power, battery V/I, SoC temp, and CPU residency
+  ui-smoke    Capture screen and run OCR checks for desktop/Dock/menu bar
+  select-host Print preferred tablet host (169.254.77.2 USB-NCM if TCP 22 open, else Wi-Fi)
+  ncm-up      Configure tablet USB-NCM interface (169.254.77.2/24)
+  daemon      Run launchd-managed periodic health heartbeat loop
+EOF
+}
+
+if [ $# -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+sub="$1"
+shift
+case "$sub" in
+    deploy) cmd_deploy "$@" ;;
+    delta) cmd_delta "$@" ;;
+    health) cmd_health "$@" ;;
+    bench) cmd_bench "$@" ;;
+    soak) cmd_soak "$@" ;;
+    power) cmd_power "$@" ;;
+    ui-smoke) cmd_ui_smoke "$@" ;;
+    select-host) cmd_select_host "$@" ;;
+    ncm-up) cmd_ncm_up "$@" ;;
+    daemon) cmd_daemon "$@" ;;
+    -h|--help|help) usage ;;
+    *)
+        printf '{"ok":false,"error":"unknown command: %s"}\n' "$(json_escape "$sub")"
+        exit 2
+        ;;
+esac

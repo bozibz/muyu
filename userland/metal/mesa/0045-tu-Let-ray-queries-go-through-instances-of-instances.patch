@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:33:10 +0800
+Subject: [PATCH] tu: Let ray queries go through instances of instances
+
+Metal lets an instance be of a structure that has instances itself. A
+query now says in its variable's driver_location how many levels it may
+meet, and keeps the instances on the way to the candidate and to the
+closest hit. When it leaves an instance it finds its way back by going
+down from the root again, which takes less room in registers than the
+ray and the structure of every level. A query of one level is as before.
+
+What is asked of "the instance" is that of the last one, which holds the
+primitive.
+
+An instance of a structure of instances has no flags about primitives,
+so that a ray that culls by opacity looks into it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir.h                        |   2 +
+ src/compiler/nir/nir_divergence_analysis.c    |   1 +
+ src/compiler/nir/nir_intrinsics.py            |   3 +
+ src/compiler/nir/nir_opt_ray_queries.c        |   1 +
+ src/freedreno/vulkan/bvh/encode.comp          |   3 +
+ .../vulkan/tu_nir_lower_ray_query.cc          | 212 +++++++++++++++---
+ 6 files changed, 188 insertions(+), 34 deletions(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -244,6 +244,7 @@ typedef enum {
+    nir_ray_query_value_intersection_instance_id,
+    nir_ray_query_value_intersection_instance_sbt_index,
+    nir_ray_query_value_intersection_instance_structure,
++   nir_ray_query_value_intersection_instance_count,
+    nir_ray_query_value_intersection_geometry_index,
+    nir_ray_query_value_intersection_primitive_index,
+    nir_ray_query_value_intersection_barycentrics,
+@@ -2458,6 +2459,7 @@ nir_intrinsic_is_ray_query(nir_intrinsic_op intrinsic)
+    case nir_intrinsic_rq_generate_intersection:
+    case nir_intrinsic_rq_initialize:
+    case nir_intrinsic_rq_load:
++   case nir_intrinsic_rq_load_instance:
+    case nir_intrinsic_rq_proceed:
+    case nir_intrinsic_rq_terminate:
+       return true;
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -1162,6 +1162,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_report_ray_intersection:
+    case nir_intrinsic_rq_proceed:
+    case nir_intrinsic_rq_load:
++   case nir_intrinsic_rq_load_instance:
+    case nir_intrinsic_load_ray_triangle_vertex_positions:
+    case nir_intrinsic_cmat_extract:
+    case nir_intrinsic_cmat_muladd_amd:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -769,6 +769,9 @@ intrinsic("rq_generate_intersection", src_comp=[-1, 1])
+ intrinsic("rq_confirm_intersection", src_comp=[-1])
+ # src[] = { query }
+ intrinsic("rq_load", src_comp=[-1], dest_comp=0, indices=[RAY_QUERY_VALUE,COMMITTED,COLUMN])
++# src[] = { query, level }
++# The instance ID at a level of a query that goes through several.
++intrinsic("rq_load_instance", src_comp=[-1, 1], dest_comp=1, indices=[COMMITTED], bit_sizes=[32])
+ 
+ # Driver independent raytracing helpers
+ 
+diff --git a/src/compiler/nir/nir_opt_ray_queries.c b/src/compiler/nir/nir_opt_ray_queries.c
+--- a/src/compiler/nir/nir_opt_ray_queries.c
++++ b/src/compiler/nir/nir_opt_ray_queries.c
+@@ -75,6 +75,7 @@ nir_find_ray_queries_read(struct set *queries,
+                   mark_query_read(queries, intrin);
+                break;
+             case nir_intrinsic_rq_load:
++            case nir_intrinsic_rq_load_instance:
+                mark_query_read(queries, intrin);
+                break;
+             default:
+diff --git a/src/freedreno/vulkan/bvh/encode.comp b/src/freedreno/vulkan/bvh/encode.comp
+--- a/src/freedreno/vulkan/bvh/encode.comp
++++ b/src/freedreno/vulkan/bvh/encode.comp
+@@ -180,6 +180,9 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
+          instance_flags |= (sbt_offset_and_flags >> 24) & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR |
+                                                            VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
+       }
++      /* These flags are of primitives, which an instance of instances has none of. */
++      if (DEREF(blas_header).instance_count != 0)
++         instance_flags = 0;
+       uint32_t cull_mask_and_flags = ((custom_instance_and_mask >> 16) & 0xff00) | instance_flags;
+ 
+       coords[2][0] = uintBitsToFloat(cull_mask_and_flags);
+diff --git a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+--- a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
++++ b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+@@ -20,10 +20,15 @@ enum rq_intersection_var_index {
+    rq_intersection_type_flags,
+    rq_intersection_barycentrics,
+    rq_intersection_t,
++
++   /* Only in a query that goes through several levels of instances. */
++   rq_intersection_structure,          /* has the last instance */
++   rq_intersection_instance_count,
++   rq_intersection_instances,
+ };
+ 
+ static const glsl_type *
+-get_rq_intersection_type(void)
++get_rq_intersection_type(unsigned levels)
+ {
+    struct glsl_struct_field fields[] = {
+ #define FIELD(_type, _name) \
+@@ -36,10 +41,14 @@ get_rq_intersection_type(void)
+       FIELD(glsl_uint_type(), type_flags)
+       FIELD(glsl_vec2_type(), barycentrics)
+       FIELD(glsl_float_type(), t)
++      FIELD(glsl_uvec2_type(), structure)
++      FIELD(glsl_uint_type(), instance_count)
++      FIELD(glsl_array_type(glsl_uint_type(), levels, 0), instances)
+ #undef FIELD
+    };
+ 
+-   return glsl_struct_type(fields, ARRAY_SIZE(fields), "ray_query_intersection", false);
++   return glsl_struct_type(fields, levels > 1 ? ARRAY_SIZE(fields) : rq_intersection_structure,
++                           "ray_query_intersection", false);
+ }
+ 
+ enum rq_var_index {
+@@ -63,6 +72,11 @@ enum rq_var_index {
+    rq_index_instance_top_node,
+    rq_index_instance_bottom_node,
+    rq_index_stack,
++
++   /* Only in a query that goes through several levels of instances. */
++   rq_index_tlas,                      /* that current_node is in, or was before the last instance */
++   rq_index_top_nodes,                 /* instance_top_node and top_stack of each level */
++   rq_index_top_stacks,
+ };
+ 
+ /* Driver-internal flag to indicate that we haven't found an intersection */
+@@ -71,9 +85,9 @@ enum rq_var_index {
+ #define MAX_STACK_DEPTH 8
+ 
+ static const glsl_type *
+-get_rq_type(void)
++get_rq_type(unsigned levels)
+ {
+-   const glsl_type *intersection_type = get_rq_intersection_type();
++   const glsl_type *intersection_type = get_rq_intersection_type(levels);
+ 
+    struct glsl_struct_field fields[] = {
+ #define FIELD(_type, _name) \
+@@ -98,14 +112,18 @@ get_rq_type(void)
+       FIELD(glsl_uint_type(), instance_top_node)
+       FIELD(glsl_uint_type(), instance_bottom_node)
+       FIELD(glsl_array_type(glsl_uvec2_type(), MAX_STACK_DEPTH, 0), stack)
++      FIELD(glsl_uvec2_type(), tlas)
++      FIELD(glsl_array_type(glsl_uint_type(), levels, 0), top_nodes)
++      FIELD(glsl_array_type(glsl_uint_type(), levels, 0), top_stacks)
+ #undef FIELD
+    };
+ 
+-   return glsl_struct_type(fields, ARRAY_SIZE(fields), "ray_query", false);
++   return glsl_struct_type(fields, levels > 1 ? ARRAY_SIZE(fields) : rq_index_tlas, "ray_query", false);
+ }
+ 
+ struct rq_var {
+    nir_variable *rq;
++   unsigned levels;                    /* of instances, from the driver_location of the query's variable; Vulkan has one */
+ 
+    nir_intrinsic_instr *initialization;
+    nir_def *uav_index;
+@@ -118,7 +136,8 @@ lower_ray_query(nir_shader *shader, nir_function_impl *impl,
+    struct rq_var *var = rzalloc(ht, struct rq_var);
+    const glsl_type *type = ray_query->type;
+ 
+-   const glsl_type *rq_type = glsl_type_wrap_in_arrays(get_rq_type(), type);
++   var->levels = MAX2(ray_query->data.driver_location, 1);
++   const glsl_type *rq_type = glsl_type_wrap_in_arrays(get_rq_type(var->levels), type);
+ 
+    if (impl)
+       var->rq = nir_local_variable_create(impl, rq_type, "ray_query");
+@@ -308,6 +327,32 @@ load_tlas(nir_builder *b, nir_def *tlas,
+ #define rqi_store(b, _rq, name, val, wrmask) \
+    nir_store_deref(b, rqi_deref(b, _rq, name), val, wrmask)
+ 
++#define rq_level(b, array, level) nir_build_deref_array(b, array, level)
++
++static void
++copy_intersection(nir_builder *b, struct rq_var *var, nir_deref_instr *to, nir_deref_instr *from)
++{
++   if (var->levels == 1) {
++      nir_copy_deref(b, to, from);
++      return;
++   }
++
++   for (unsigned i = 0; i < rq_intersection_instances; i++)
++      nir_copy_deref(b, nir_build_deref_struct(b, to, i), nir_build_deref_struct(b, from, i));
++   nir_def *count = rqi_load(b, from, instance_count);
++   nir_variable *level = nir_local_variable_create(b->impl, glsl_uint_type(), "level");
++   nir_store_var(b, level, nir_imm_int(b, 0), 0x1);
++   nir_push_loop(b);
++   {
++      nir_def *i = nir_load_var(b, level);
++      nir_break_if(b, nir_uge(b, i, count));
++      nir_copy_deref(b, rq_level(b, rqi_deref(b, to, instances), i),
++                     rq_level(b, rqi_deref(b, from, instances), i));
++      nir_store_var(b, level, nir_iadd_imm(b, i, 1), 0x1);
++   }
++   nir_pop_loop(b, NULL);
++}
++
+ static void
+ lower_rq_initialize(nir_builder *b, struct hash_table *ht,
+                     nir_intrinsic_instr *intr)
+@@ -392,6 +437,13 @@ lower_rq_initialize(nir_builder *b, struct hash_table *ht,
+    /* Make sure that instance data loads don't hang in case of a miss by setting a valid initial instance. */
+    rqi_store(b, closest, instance, nir_imm_int(b, 0), 0x1);
+    rqi_store(b, candidate, instance, nir_imm_int(b, 0), 0x1);
++   if (var->levels > 1) {
++      rq_store(b, rq, tlas, tlas_base, 0x3);
++      rqi_store(b, closest, structure, tlas_base, 0x3);
++      rqi_store(b, candidate, structure, tlas_base, 0x3);
++      rqi_store(b, closest, instance_count, nir_imm_int(b, 0), 0x1);
++      rqi_store(b, candidate, instance_count, nir_imm_int(b, 0), 0x1);
++   }
+ 
+    rq_store(b, rq, root_bvh_base, root_bvh_base, 0x3);
+    rq_store(b, rq, bvh_base, root_bvh_base, 0x3);
+@@ -423,15 +475,17 @@ insert_terminate_on_first_hit(nir_builder *b, nir_deref_instr *rq)
+ static void
+ lower_rq_confirm_intersection(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+ {
+-   nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, NULL);
+-   nir_copy_deref(b, rq_deref(b, rq, closest), rq_deref(b, rq, candidate));
++   struct rq_var *var;
++   nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, &var);
++   copy_intersection(b, var, rq_deref(b, rq, closest), rq_deref(b, rq, candidate));
+    insert_terminate_on_first_hit(b, rq);
+ }
+ 
+ static void
+ lower_rq_generate_intersection(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+ {
+-   nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, NULL);
++   struct rq_var *var;
++   nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, &var);
+    nir_deref_instr *closest = rq_deref(b, rq, closest);
+    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
+ 
+@@ -440,7 +494,7 @@ lower_rq_generate_intersection(nir_builder *b, struct hash_table *ht, nir_intrin
+                            nir_fge(b, intr->src[1].ssa,
+                                    rq_load(b, rq, tmin))));
+    {
+-      nir_copy_deref(b, closest, candidate);
++      copy_intersection(b, var, closest, candidate);
+       insert_terminate_on_first_hit(b, rq);
+       rqi_store(b, closest, t, intr->src[1].ssa, 0x1);
+    }
+@@ -454,6 +508,18 @@ lower_rq_terminate(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *i
+    rq_store(b, rq, incomplete, nir_imm_false(b), 0x1);
+ }
+ 
++static nir_def *
++lower_rq_load_instance(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
++{
++   struct rq_var *var;
++   nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, &var);
++   nir_deref_instr *intersection =
++      nir_intrinsic_committed(intr) ? rq_deref(b, rq, closest) : rq_deref(b, rq, candidate);
++   if (var->levels == 1)
++      return rqi_load(b, intersection, instance);
++   return nir_load_deref(b, rq_level(b, rqi_deref(b, intersection, instances), intr->src[1].ssa));
++}
++
+ static nir_def *
+ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+ {
+@@ -470,6 +536,13 @@ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+    uint32_t column = nir_intrinsic_column(intr);
+ 
+    nir_ray_query_value value = nir_intrinsic_ray_query_value(intr);
++
++   /* What is asked of an instance is of the last. */
++   if (var->levels > 1 && value != nir_ray_query_value_structure) {
++      uav_index = NULL;
++      tlas = rqi_load(b, intersection, structure);
++   }
++
+    switch (value) {
+    case nir_ray_query_value_flags: {
+       nir_def *flags = rq_load(b, rq, flags);
+@@ -493,6 +566,10 @@ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+       nir_def *instance = rqi_load(b, intersection, instance);
+       return load_instance(b, tlas, uav_index, access, instance, user_index, 1);
+    }
++   case nir_ray_query_value_intersection_instance_count:
++      if (var->levels == 1)
++         return nir_imm_int(b, 1);
++      return rqi_load(b, intersection, instance_count);
+    case nir_ray_query_value_intersection_instance_id:
+       return rqi_load(b, intersection, instance);
+    case nir_ray_query_value_intersection_instance_sbt_index: {
+@@ -596,8 +673,58 @@ fetch_parent_node(nir_builder *b, nir_def *bvh, nir_def *node)
+       .align_mul = 4);
+ }
+ 
++/* Go on in an instance with the candidate's ray. */
++static void
++enter_instance(nir_builder *b, struct rq_var *var, nir_deref_instr *rq, nir_def *tlas,
++               nir_def *uav_index, gl_access_qualifier access, nir_def *instance)
++{
++   nir_deref_instr *candidate = rq_deref(b, rq, candidate);
++
++   nir_def *wto_matrix[3];
++   for (unsigned i = 0; i < 3; i++)
++      wto_matrix[i] = load_instance_offset(b, tlas, uav_index, access, instance,
++                                           wto_matrix.values, i * 16, 4);
++   nir_def *bvh = load_instance(b, tlas, uav_index, access, instance, bvh_ptr, 2);
++   rq_store(b, rq, bvh_base, bvh, 3);
++   if (var->levels > 1) {
++      nir_def *offset = load_instance(b, tlas, uav_index, access, instance, bvh_offset, 1);
++      rq_store(b, rq, tlas,
++               nir_unpack_64_2x32(b, nir_isub(b, nir_pack_64_2x32(b, bvh), nir_u2u64(b, offset))), 3);
++   }
++
++   /* Transform the ray into object space */
++   rqi_store(b, candidate, origin,
++             nir_build_vec3_mat_mult(b, rqi_load(b, candidate, origin), wto_matrix, true), 7);
++   rqi_store(b, candidate, direction,
++             nir_build_vec3_mat_mult(b, rqi_load(b, candidate, direction), wto_matrix, false), 7);
++}
++
++/* Back to the structure of instances that the first LEVELS of the candidate's lead to. */
++static void
++return_to_level(nir_builder *b, struct rq_var *var, nir_deref_instr *rq, nir_def *levels)
++{
++   nir_deref_instr *candidate = rq_deref(b, rq, candidate);
++
++   rq_store(b, rq, tlas, rq_load(b, rq, accel_struct_base), 0x3);
++   rq_store(b, rq, bvh_base, rq_load(b, rq, root_bvh_base), 0x3);
++   rqi_store(b, candidate, origin, rq_load(b, rq, world_origin), 0x7);
++   rqi_store(b, candidate, direction, rq_load(b, rq, world_direction), 0x7);
++
++   nir_variable *level = nir_local_variable_create(b->impl, glsl_uint_type(), "level");
++   nir_store_var(b, level, nir_imm_int(b, 0), 0x1);
++   nir_push_loop(b);
++   {
++      nir_def *i = nir_load_var(b, level);
++      nir_break_if(b, nir_uge(b, i, levels));
++      enter_instance(b, var, rq, rq_load(b, rq, tlas), NULL, (gl_access_qualifier)0,
++                     nir_load_deref(b, rq_level(b, rqi_deref(b, candidate, instances), i)));
++      nir_store_var(b, level, nir_iadd_imm(b, i, 1), 0x1);
++   }
++   nir_pop_loop(b, NULL);
++}
++
+ static nir_def *
+-build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
++build_ray_traversal(nir_builder *b, struct rq_var *var, nir_deref_instr *rq,
+                     nir_def *tlas, nir_def *uav_index,
+                     gl_access_qualifier access)
+ {
+@@ -629,7 +756,22 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+             nir_ieq(b, rq_load(b, rq, previous_node), rq_load(b, rq, instance_bottom_node));
+          nir_if *instance_exit = nir_push_if(b, nir_ior(b, stack_instance_exit, root_instance_exit));
+          instance_exit->control = nir_selection_control_dont_flatten;
+-         {
++         if (var->levels > 1) {
++            nir_def *level = nir_iadd_imm(b, rqi_load(b, candidate, instance_count), -1);
++            nir_def *outer = nir_iadd_imm(b, level, -1), *inside = nir_ine_imm(b, level, 0);
++            nir_def *zero = nir_imm_int(b, 0);
++            nir_def *outer_stack =
++               nir_load_deref(b, rq_level(b, rq_deref(b, rq, top_stacks), nir_bcsel(b, inside, outer, zero)));
++            rqi_store(b, candidate, instance_count, level, 1);
++            rq_store(b, rq, top_stack, nir_bcsel(b, inside, outer_stack, nir_imm_int(b, -1)), 1);
++            rq_store(b, rq, previous_node, nir_load_deref(b, rq_level(b, rq_deref(b, rq, top_nodes), level)), 1);
++            rq_store(b, rq, instance_bottom_node,
++                     nir_bcsel(b, inside, zero, nir_imm_int(b, TU_BVH_NO_INSTANCE_ROOT)), 1);
++            return_to_level(b, var, rq, level);
++
++            /* This may have been the end of the outer instance as well. */
++            nir_jump(b, nir_jump_continue);
++         } else {
+             rq_store(b, rq, top_stack, nir_imm_int(b, -1), 1);
+             rq_store(b, rq, previous_node, rq_load(b, rq, instance_top_node), 1);
+             rq_store(b, rq, instance_bottom_node, nir_imm_int(b, TU_BVH_NO_INSTANCE_ROOT), 1);
+@@ -773,6 +915,17 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+                                       TU_INTERSECTION_TYPE_TLAS));
+          {
+             /* instance */
++            nir_def *level = var->levels > 1 ? rqi_load(b, candidate, instance_count) :
++                             nir_b2i32(b, nir_ine_imm(b, rq_load(b, rq, top_stack), -1));
++            nir_push_if(b, nir_uge_imm(b, level, var->levels));
++            {
++               /* Deeper than the query may go. */
++               nir_jump(b, nir_jump_continue);
++            }
++            nir_pop_if(b, NULL);
++            if (var->levels > 1)
++               tlas = rq_load(b, rq, tlas);
++
+             nir_def *mask = load_instance(b, tlas, uav_index, access,
+                                           intersection_id, user_mask, 1);
+             nir_push_if(b, nir_ieq_imm(b, nir_iand(b, mask, rq_load(b, rq, cull_mask)), 0));
+@@ -783,21 +936,9 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+ 
+             rqi_store(b, candidate, instance, intersection_id, 1);
+ 
+-            nir_def *wto_matrix[3];
+-            for (unsigned i = 0; i < 3; i++)
+-               wto_matrix[i] = load_instance_offset(b, tlas, uav_index,
+-                                                    access,
+-                                                    intersection_id,
+-                                                    wto_matrix.values,
+-                                                    i * 16, 4);
+-
+             nir_def *sbt_offset_and_flags =
+                load_instance(b, tlas, uav_index, access, intersection_id,
+                              sbt_offset_and_flags, 1);
+-            nir_def *blas_bvh =
+-               load_instance(b, tlas, uav_index, access, intersection_id,
+-                             bvh_ptr, 2);
+-
+             nir_def *instance_flags = nir_iand_imm(b, sbt_offset_and_flags,
+                                                    0xff000000);
+             instance_flags = nir_ior(b, instance_flags, rq_load(b, rq, instance_flags));
+@@ -807,20 +948,20 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+             rq_store(b, rq, flags, flags, 1);
+ 
+             rq_store(b, rq, top_stack, rq_load(b, rq, stack_ptr), 1);
+-            rq_store(b, rq, bvh_base, blas_bvh, 3);
+ 
+             /* Push the instance root node onto the stack */
+             rq_store(b, rq, current_node, nir_imm_int(b, 0), 0x1);
+             rq_store(b, rq, instance_bottom_node, nir_imm_int(b, 0), 1);
+             rq_store(b, rq, instance_top_node, bvh_node, 1);
+ 
+-            /* Transform the ray into object space */
+-            rqi_store(b, candidate, origin,
+-                      nir_build_vec3_mat_mult(b, rq_load(b, rq, world_origin),
+-                                              wto_matrix, true), 7);
+-            rqi_store(b, candidate, direction,
+-                      nir_build_vec3_mat_mult(b, rq_load(b, rq, world_direction),
+-                                              wto_matrix, false), 7);
++            if (var->levels > 1) {
++               rqi_store(b, candidate, structure, tlas, 3);
++               rqi_store(b, candidate, instance_count, nir_iadd_imm(b, level, 1), 1);
++               nir_store_deref(b, rq_level(b, rqi_deref(b, candidate, instances), level), intersection_id, 1);
++               nir_store_deref(b, rq_level(b, rq_deref(b, rq, top_nodes), level), bvh_node, 1);
++               nir_store_deref(b, rq_level(b, rq_deref(b, rq, top_stacks), level), rq_load(b, rq, stack_ptr), 1);
++            }
++            enter_instance(b, var, rq, tlas, uav_index, access, intersection_id);
+          }
+          nir_push_else(b, NULL);
+          {
+@@ -870,7 +1011,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+                }
+                nir_push_else(b, NULL);
+                {
+-                  nir_copy_deref(b, closest, candidate);
++                  copy_intersection(b, var, closest, candidate);
+                   nir_def *terminate_on_first_hit =
+                      nir_test_mask(b, rq_load(b, rq, flags),
+                                    SpvRayFlagsTerminateOnFirstHitKHRMask << 4);
+@@ -999,7 +1140,7 @@ lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *int
+ 
+    nir_push_if(b, nir_load_deref(b, rq_deref(b, rq, incomplete)));
+    {
+-      nir_def *incomplete = build_ray_traversal(b, rq, tlas, uav_index, access);
++      nir_def *incomplete = build_ray_traversal(b, var, rq, tlas, uav_index, access);
+       nir_store_deref(b, rq_deref(b, rq, incomplete), incomplete, 0x1);
+    }
+    nir_pop_if(b, NULL);
+@@ -1066,6 +1207,9 @@ tu_nir_lower_ray_queries(nir_shader *shader)
+             case nir_intrinsic_rq_load:
+                new_dest = lower_rq_load(&builder, query_ht, intrinsic);
+                break;
++            case nir_intrinsic_rq_load_instance:
++               new_dest = lower_rq_load_instance(&builder, query_ht, intrinsic);
++               break;
+             case nir_intrinsic_rq_proceed:
+                new_dest = lower_rq_proceed(&builder, query_ht, intrinsic);
+                break;

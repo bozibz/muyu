@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Tue, 29 Dec 2026 13:15:00 +0800
+Subject: [PATCH] tu/autotune: keep A735 FB-fetch and compositor multi-draw passes in GMEM
+
+Live A735 telemetry showed WindowServer / Liquid Glass passes either stuck in
+SYSMEM (VSC_BUSY=3.2%) or over-forcing 24-48-tile LOAD+STORE passes into GMEM
+(VSC_BUSY=25%, VBIF_BUSY=75%). Tune both sides carefully for <= 2 MiB GMEM:
+
+1. A735 sets has_coherent_ubwc_flag_caches = true, so tu_pipeline never sets
+   rp_state->sysmem_single_prim_mode for dynamic input attachments. Track
+   rp_state->has_fb_fetch (merged across secondary command buffers) and force
+   GMEM on <= 2 MiB GMEM GPUs only when tiling is possible and !has_load &&
+   tiles <= 24, letting bandwidth_algo + 0007 FB-fetch read-bandwidth
+   accounting decide full-screen 20-tile LOAD+STORE passes instead of forcing
+   VSC binning + GMEM Load + Store overhead.
+
+2. On <= 2 MiB GMEM GPUs (A735 3 x 64 KiB = 192 KiB Color CCU; 768 KiB is
+   Depth CCU), bypass small single-sample non-transient color-only passes
+   (no depth/stencil, !has_fb_fetch, 1-2 draws, pass_bytes <= 128 KiB
+   multi-tile or <= 192 KiB single-tile) and 1-draw multi-tile color-only
+   passes to SYSMEM so they stay inside the real 192 KiB Color CCU without
+   overflowing into DRAM or paying VSC binning + CCU mode-switch flushes.
+
+3. Device.mm wraps IOSurface / compositor render targets in fresh VkImage
+   handles each frame, causing permanent rp_histories cold-start misses. Hash
+   single-layer, single-mip 2D render targets (<= 4 attachments) by shape,
+   format, sample count, load/clear/store state, pass-level has_load, and
+   draw-count tier (1, 2-4, 5+) so heavy multi-draw passes never poison
+   mean_samples_passed of light 1-2 draw LOAD+STORE passes. On cold start,
+   require !has_load and normalize half-screen coverage by drawcall_count
+   (<= 1x pass_pixel_count total) while preserving 0025 high-tile guards and
+   TU_DEBUG=sysmem/gmem overrides.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -875,6 +875,17 @@
+       *ptr++ = framebuffer->width;
+       *ptr++ = framebuffer->height;
+       *ptr++ = framebuffer->layers;
++
++      bool rp_has_load = false;
++      for (unsigned i = 0; i < pass->attachment_count; i++) {
++         if (pass->attachments[i].load || pass->attachments[i].load_stencil) {
++            rp_has_load = true;
++            break;
++         }
++      }
++      const uint32_t drawcall_count = cmd->state.rp.drawcall_count;
++      const uint32_t draw_tier =
++         drawcall_count == 0 ? 0u : (drawcall_count == 1 ? 1u : (drawcall_count <= 4 ? 2u : 3u));
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
+          const struct tu_image *image = cmd->state.attachments[i]->image;
+@@ -884,19 +895,37 @@
+           */
+          assert(image->id != 0);
+ 
+-         /* Transient images are made anew each frame, so what identifies
+-          * their pass is their shape.
++         /* Transient images and single-layer 2D compositor / IOSurface render
++          * targets are wrapped in fresh VkImage handles each frame, so what
++          * identifies their pass across frames is their shape, format, sample
++          * count, load/clear/store state, and draw-count tier (1, 2-4, 5+)
++          * rather than a churning img_id, preventing heavy multi-draw passes
++          * from poisoning mean_samples_passed of light 1-2 draw LOAD+STORE passes.
+           */
+          const bool transient =
+             image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
++         const bool compositor_rt =
++            image->vk.image_type == VK_IMAGE_TYPE_2D &&
++            image->vk.array_layers == 1 &&
++            image->vk.mip_levels == 1 &&
++            pass->attachment_count <= 4;
++         const bool use_shape_key = transient || compositor_rt;
++         const uint32_t shape_meta =
++            (static_cast<uint32_t>(image->vk.samples) << 24) ^
++            (static_cast<uint32_t>(pass->attachments[i].clear_mask != 0) << 23) ^
++            (static_cast<uint32_t>(transient) << 22) ^
++            (static_cast<uint32_t>(rp_has_load) << 21) ^
++            (draw_tier << 19);
+ 
+          packed_att_properties props = {
+-            .img_id = transient ? BITFIELD64_BIT(63) |
+-                                  (uint64_t) image->vk.format << 32 |
+-                                  image->vk.extent.width << 16 |
+-                                  image->vk.extent.height
+-                                : image->id,
+-            .view_offset = cmd->state.attachments[i]->view.offset,
++            .img_id = use_shape_key ? BITFIELD64_BIT(63) |
++                                      (uint64_t) image->vk.format << 32 |
++                                      image->vk.extent.width << 16 |
++                                      image->vk.extent.height
++                                    : image->id,
++            .view_offset = use_shape_key
++                              ? (cmd->state.attachments[i]->view.offset ^ shape_meta)
++                              : cmd->state.attachments[i]->view.offset,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,
+@@ -1093,11 +1122,13 @@
+                total_draw_call_bandwidth =
+                   (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
+             } else if (prefer_gmem_on_cold_start) {
+-               /* Cold-start multi-draw CLEAR+depth geometry pass without attachment loads: avoid defaulting to
+-                * SYSMEM before ZPASS_DONE history arrives by assuming half-screen coverage.
++               /* Cold-start multi-draw pass without attachment loads fitting cleanly in GMEM:
++                * assume half-screen total coverage (<= 1x pass_pixel_count, normalized by
++                * drawcall_count) instead of defaulting to SYSMEM before ZPASS_DONE history arrives.
+                 */
+                total_draw_call_bandwidth =
+-                  ((static_cast<uint64_t>(pass_pixel_count) / 2) * rp_state->drawcall_bandwidth_per_sample_sum) /
++                  (((static_cast<uint64_t>(pass_pixel_count) + 1) / 2) *
++                   rp_state->drawcall_bandwidth_per_sample_sum) /
+                   rp_state->drawcall_count;
+             }
+          }
+@@ -1902,7 +1933,54 @@
+     */
+    if (rp_state->sysmem_single_prim_mode)
+       return forced("Uses SINGLE_PRIM_MODE, which is expensive in sysmem", render_mode::GMEM);
++
++   bool has_clear = false;
++   bool has_depth = false;
++   bool has_stencil = false;
++   bool has_load = false;
++   bool has_transient = false;
++   bool has_msaa = false;
++   uint32_t color_att_count = 0;
++   uint32_t total_color_cpp = 0;
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (att->clear_mask)
++         has_clear = true;
++      if (att->load || att->load_stencil)
++         has_load = true;
++      const bool att_depth = vk_format_has_depth(att->format);
++      const bool att_stencil = vk_format_has_stencil(att->format);
++      if (att_depth)
++         has_depth = true;
++      if (att_stencil)
++         has_stencil = true;
++      if (att->samples > 1)
++         has_msaa = true;
++      const struct tu_image_view *iview =
++         cmd_state->attachments ? cmd_state->attachments[i] : nullptr;
++      if (iview && iview->image &&
++          (iview->image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++         has_transient = true;
++      if (!att_depth && !att_stencil) {
++         color_att_count++;
++         total_color_cpp += att->cpp;
++      }
++   }
+ 
++   /* On GPUs with coherent UBWC flag caches (e.g. A735), tu_pipeline never sets
++    * sysmem_single_prim_mode for dynamic input attachments, so framebuffer fetch
++    * passes would otherwise fall back to SYSMEM with per-draw CCU clean + UCHE
++    * invalidate + WFI stalls. On small-GMEM parts (<= 2 MiB), only force GMEM
++    * when tiling is possible and !has_load && tiles <= 24 so full-screen
++    * 20-tile LOAD+STORE passes defer to bandwidth_algo + 0007 FB-fetch
++    * read-bandwidth accounting instead of forcing VSC binning + Load + Store.
++    */
++   const bool fb_fetch_gmem_ok =
++      !small_gmem || (tiles > 0 && !has_load && tiles <= 24);
++   if (rp_state->has_fb_fetch && cmd_state->tiling && cmd_state->tiling->possible &&
++       fb_fetch_gmem_ok)
++      return forced("Uses framebuffer fetch, avoiding sysmem CCU/WFI stalls", render_mode::GMEM);
++
+    /* If the user is using a fragment density map, then this will cause less FS invocations with GMEM, which has a
+     * hard-to-measure impact on performance because it depends on how heavy the FS is in addition to how many
+     * invocations there were and the density. Let's assume the user knows what they're doing when they added the map,
+@@ -1939,6 +2017,37 @@
+       }
+    }
+ 
++   /* On small-GMEM GPUs (<= 2 MiB, e.g. A735 with 3 x 64 KiB = 192 KiB Color CCU), small
++    * single-sample non-transient color-only passes (no depth/stencil, no FB-fetch) fit inside
++    * the SYSMEM Color CCU (<= 128 KiB multi-tile or <= 192 KiB single-tile for 1-2 draws),
++    * and 1-draw multi-tile color-only passes avoid VSC binning + GMEM store/CCU mode-switch overhead.
++    */
++   if (small_gmem && !config.is_enabled(algorithm::PREFER_GMEM) &&
++       !has_depth && !has_stencil && !has_msaa && !has_transient &&
++       !rp_state->has_fb_fetch && color_att_count > 0 && total_color_cpp > 0 &&
++       rp_state->drawcall_count >= 1) {
++      uint64_t pass_pixels = 0;
++      if (cmd_state->per_layer_render_area) {
++         for (unsigned i = 0; i < pass->num_views; i++) {
++            const VkExtent2D &extent = cmd_state->render_areas[i].extent;
++            pass_pixels += static_cast<uint64_t>(extent.width) * extent.height;
++         }
++      } else {
++         const VkExtent2D &extent = cmd_state->render_areas[0].extent;
++         pass_pixels =
++            static_cast<uint64_t>(extent.width) * extent.height *
++            MAX2(pass->num_views, framebuffer->layers);
++      }
++      const uint64_t pass_bytes = pass_pixels * total_color_cpp;
++      const bool small_ccu_fit =
++         rp_state->drawcall_count <= 2 &&
++         (pass_bytes <= 131072ull || (tiles == 1 && pass_bytes <= 196608ull));
++      const bool single_draw_multitile =
++         rp_state->drawcall_count == 1 && tiles > 1;
++      if (small_ccu_fit || single_draw_multitile)
++         return forced("Small or single-draw color-only pass fits in SYSMEM Color CCU", render_mode::SYSMEM);
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+@@ -1968,31 +2077,22 @@
+     * A compositor's passes are all this small and most of what it renders. Those that could win in GMEM, by
+     * bandwidth_algo's own inequality with every draw covering the pass once, are worth tuning.
+     */
+-   bool has_clear = false;
+-   bool has_depth = false;
+-   bool has_load = false;
+-   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+-      const struct tu_render_pass_attachment *att = &pass->attachments[i];
+-      if (att->clear_mask)
+-         has_clear = true;
+-      if (att->load || att->load_stencil)
+-         has_load = true;
+-      if (vk_format_has_depth(att->format))
+-         has_depth = true;
+-   }
+-
+    /* Multi-draw CLEAR + depth-tested geometry passes whose color+depth footprint fits cleanly in GMEM
+     * (e.g. <= 48 tiles on <= 2 MiB GMEM parts) should not be bypassed to SYSMEM by ignore_small_rp.
+     */
++   const bool small_gmem_tile_ok = !small_gmem || (tiles > 0 && tiles <= 48);
+    const bool clear_depth_multi_draw =
+       rp_state->drawcall_count >= 2 && has_clear && has_depth &&
+-      cmd_state->tiling && cmd_state->tiling->possible &&
+-      (!small_gmem || (tiles > 0 && tiles <= 48));
++      cmd_state->tiling && cmd_state->tiling->possible && small_gmem_tile_ok;
+ 
+    const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
+    const bool may_prefer_gmem = rp_state->drawcall_count > 0 &&
+                                 (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
+                                    uint64_t(pass->gmem_bandwidth_per_pixel) * gmem_mult + draw_bandwidth;
++   const bool cold_start_gmem_eligible =
++      !has_load && rp_state->drawcall_count >= 2 &&
++      cmd_state->tiling && cmd_state->tiling->possible && small_gmem_tile_ok &&
++      (clear_depth_multi_draw || may_prefer_gmem);
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
+                           !may_prefer_gmem && !clear_depth_multi_draw &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+@@ -2083,7 +2183,7 @@
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+       return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state, gmem_mult,
+-                                                clear_depth_multi_draw && !has_load);
++                                                cold_start_gmem_eligible);
+ 
+    return default_mode;
+ }
+@@ -2097,7 +2197,8 @@
+    const struct tu_render_pass_state *rp_state = &cmd_state->rp;
+ 
+    if (!enabled || !active_config.load().test(mod_flag::PREEMPT_OPTIMIZE) || rp_state->sysmem_single_prim_mode ||
+-       pass->has_fdm || cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
++       rp_state->has_fb_fetch || pass->has_fdm ||
++       cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+       return 1;
+ 
+    rp_key key = cmd_buffer->autotune_ctx.generate_rp_key(pass, framebuffer, cmd_buffer, false);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6668,6 +6668,7 @@
+    dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
++   dst->has_fb_fetch |= src->has_fb_fetch;
+    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
+    dst->lrz_write_disabled |= src->lrz_write_disabled;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+@@ -9267,6 +9268,7 @@
+ 
+    bool deferred_sysmem_flush = false;
+    if (reads_attachments) {
++      rp->has_fb_fetch = true;
+       /* Overlapping primitives take turns only with others in raster order,
+        * and draw 0 in dynamic rendering must also order after generic blit clears.
+        */
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -364,6 +364,11 @@
+     */
+    bool last_draw_ordered;
+ 
++   /* Whether any draw in the render pass read an attachment it renders to
++    * (framebuffer fetch / dynamic input attachment).
++    */
++   bool has_fb_fetch;
++
+    uint32_t drawcall_count;
+ 
+    /* A calculated "draw cost" value for renderpass, which tries to

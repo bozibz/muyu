@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 15 Dec 2026 18:06:00 +0800
+Subject: [PATCH] arm64: sample interrupted PC, LR, tid, and thread name on 0%-idle CPUs
+
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 4682975..48d9bb9 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -49,6 +49,7 @@
+ #include <kern/misc_protos.h>
+ #include <kern/thread.h>
+ #include <kern/task.h>
++#include <mach/vm_param.h>
+ extern char *proc_name_address(void *);
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_topology.h>
+@@ -1270,7 +1271,11 @@ struct piano_busy_snap {
+ 	int pid;
+ 	int pri;
+ 	uint32_t done;
++	uint64_t tid;
++	uint64_t pc;
++	uint64_t lr;
+ 	char name[24];
++	char tname[64];
+ };
+ static struct piano_busy_snap piano_busy_snaps[MAX_CPUS];
+ 
+@@ -1281,9 +1286,16 @@ piano_sample_active_cb(void *arg)
+ 	thread_t th = current_thread();
+ 	s->pid = -1;
+ 	s->pri = 0;
++	s->tid = 0;
++	s->pc = 0;
++	s->lr = 0;
+ 	s->name[0] = '\0';
++	s->tname[0] = '\0';
+ 	if (th != THREAD_NULL) {
+ 		s->pri = (int)th->sched_pri;
++		s->tid = th->thread_id;
++		thread_get_thread_name(th, s->tname);
++		s->tname[sizeof(s->tname) - 1] = '\0';
+ 		task_t t = get_threadtask(th);
+ 		if (t != TASK_NULL) {
+ 			s->pid = task_pid(t);
+@@ -1296,6 +1308,20 @@ piano_sample_active_cb(void *arg)
+ 			}
+ 		}
+ 	}
++	struct arm_saved_state *st = getCpuDatap()->cpu_int_state;
++	if (st != NULL) {
++		uint64_t raw_pc = (uint64_t)VM_KERNEL_STRIP_UPTR(get_saved_state_pc(st));
++		uint64_t raw_lr = (uint64_t)VM_KERNEL_STRIP_UPTR(get_saved_state_lr(st));
++		if (!PSR64_IS_USER(get_saved_state_cpsr(st))) {
++			uint64_t upc = (uint64_t)VM_KERNEL_UNSLIDE(raw_pc);
++			uint64_t ulr = (uint64_t)VM_KERNEL_UNSLIDE(raw_lr);
++			s->pc = upc ? upc : raw_pc;
++			s->lr = ulr ? ulr : raw_lr;
++		} else {
++			s->pc = raw_pc;
++			s->lr = raw_lr;
++		}
++	}
+ 	if (s->name[0] == '\0') {
+ 		strlcpy(s->name, "kernel", sizeof(s->name));
+ 	}
+@@ -1322,7 +1348,11 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 			struct piano_busy_snap *s = &piano_busy_snaps[cpu];
+ 			s->pid = -1;
+ 			s->pri = 0;
++			s->tid = 0;
++			s->pc = 0;
++			s->lr = 0;
+ 			s->name[0] = '\0';
++			s->tname[0] = '\0';
+ 			os_atomic_store(&s->done, 0u, relaxed);
+ 			if (cpu == (unsigned)cpu_number()) {
+ 				piano_sample_active_cb(s);
+@@ -1332,7 +1362,10 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 				}
+ 			}
+ 			if (os_atomic_load(&s->done, acquire) != 0u) {
+-				printf("piano-cpuidle: cpu%u 0%% idle -> %s[%d] pri=%d\n", cpu, s->name, s->pid, s->pri);
++				printf("piano-cpuidle: cpu%u 0%% idle -> %s[%d] pri=%d tid=%llu pc=%#llx lr=%#llx%s%s\n",
++				    cpu, s->name, s->pid, s->pri, (unsigned long long)s->tid,
++				    (unsigned long long)s->pc, (unsigned long long)s->lr,
++				    s->tname[0] ? " tn=" : "", s->tname);
+ 			} else {
+ 				printf("piano-cpuidle: cpu%u 0%% idle -> (xcall timeout)\n", cpu);
+ 			}

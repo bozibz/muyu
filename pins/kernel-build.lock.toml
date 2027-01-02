@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[builder]
+url = "https://github.com/Droid-VM/macOS-DroidVM.git"
+commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
+
+[armcpu]
+url = "https://github.com/UniXNU/ArmCpu.git"
+commit = "3c8744fc103254033712706f8c45d31d4e386a72"
+
+# The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
+# of the file's SHA-256, so a changed recipe builds a new image. Change both together.
+[container]
+image = "gunyahvm-macos-kit-build:97028a05676ac1f6"
+
+[cltools]
+url = "https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_Executables.pkg"
+filename = "CLTools-052-59890.pkg"
+sha256 = "3812e6cce85d90f2a142440628a56ececd90d7fcb2ebfb35cc2faee3d81bd6ab"
+runtime = "Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a"
+runtime_sha256 = "1260c6dccc23da20a68fcd3991f74e968e00063837900b1b5bb30a0092ad1406"
+
+[kdk]
+url = "https://download.developer.apple.com/Developer_Tools/Kernel_Debug_Kit_26.5.2_build_25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+filename = "Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+sha256 = "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab"
+
+[sdk]
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.5"
+directory = "iPhoneOS26.5.sdk"
+settings_sha256 = "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0"
+
+[mac_sdk]
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.5"
+directory = "MacOSX26.5.sdk"
+settings_sha256 = "f8d005f09381389167f9e0aeaa169bc9e7dff162ef22ca2fd8e98df7ff1acafe"
+
+[display_reference]
+build = "26A434"
+member = "kernelcache.release.vma2"
+sha256 = "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203"
+
+[desktop_collection]
+build = "26C5035r"
+member = "kernelcache.release.mac17j"
+sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+
+
+# dtc and its library, for the boot step: the ADT generator compiles the board's device tree source.
+[dtc]
+url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb"
+filename = "device-tree-compiler_1.7.0-2build1_amd64.deb"
+sha256 = "b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7"
+
+[libfdt]
+url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb"
+filename = "libfdt1_1.7.0-2build1_amd64.deb"
+sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
+
+# Offsets from the linked kernel collection base.
+[mac17j_segments]
+__TEXT = 0x4000
+__DATA_CONST = 0xdc0000
+__LASTDATA_CONST = 0xf38000
+__TEXT_EXEC = 0x4a10000
+__KLD = 0x549c000
+__LAST = 0x54ac000
+__KLDDATA = 0x58a4000
+__DATA = 0x58ac000
+__BOOTDATA = 0x5a40000
+__PRELINK_TEXT = 0x54b8000
+__PRELINK_DATA = 0x5b04000
+__PRELINK_INFO = 0x5b08000
+__PLK_TEXT_EXEC = 0x5b0c000
+__PLK_DATA_CONST = 0x5b10000
+__PLK_LLVM_COV = 0x5b14000
+__PLK_LINKEDIT = 0x5b18000
+__LINKINFO = 0x5d3c000

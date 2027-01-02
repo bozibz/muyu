@@ -1,0 +1,40 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors; Erhai Contributors",
+  "name": "PianoAirLink",
+  "bundle": "com.unixnu.driver.PianoAirLink",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoAirLink/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.driver.corecapture": "1.0.0",
+    "com.apple.iokit.IO80211Family": "1.0.0",
+    "com.apple.iokit.IONetworkingFamily": "3.0.0",
+    "com.apple.iokit.IOSkywalkFamily": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.PianoWifi": "1.0.0"
+  },
+  "personalities": {
+    "PianoAirLinkController": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoAirLink",
+      "IOClass": "PianoAirLinkController",
+      "IOMatchCategory": "PianoAirLinkController",
+      "IOProbeScore": 100,
+      "IOProviderClass": "PianoWifi"
+    }
+  },
+  "vtable": {
+    "class": "PianoAirLinkController",
+    "base": "IO80211Controller",
+    "base_kext": "com.apple.iokit.IO80211Family",
+    "slots": 471,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

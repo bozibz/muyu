@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:59:53 +0800
+Subject: [PATCH] tu: Take a workgroup's size and shared memory at dispatch
+
+For shaders compiled with workgroup_size_variable, as OpenCL's are and
+Metal's: tu_dispatch() can be given the size and the shared memory, which it
+programs as fd6_launch_grid() does. The shader's own reach the hardware
+unchanged otherwise.
+
+The shader also has to see them: load_workgroup_size reads the driver
+params, which held zeroes, and an unaligned dispatch gave the grid's
+invocations as its number of workgroups.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 76 +++++++++++----------------
+ src/freedreno/vulkan/tu_cmd_buffer.h  | 34 ++++++++++++
+ src/freedreno/vulkan/tu_shader.cc     | 33 +++++++-----
+ src/freedreno/vulkan/tu_shader.h      |  6 +++
+ 4 files changed, 93 insertions(+), 56 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 9a5ce50..f373110 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10099,48 +10099,26 @@ tu_install_sw_multiview_draw_entrypoints(
+    FD_CALLX(info, tu_install_sw_multiview_draws)(dispatch_table);
+ }
+ 
+-struct tu_dispatch_info
+-{
+-   /**
+-    * Determine the layout of the grid (in block units) to be used.
+-    */
+-   uint32_t blocks[3];
+-
+-   /**
+-    * A starting offset for the grid. If unaligned is set, the offset
+-    * must still be aligned.
+-    */
+-   uint32_t offsets[3];
+-   /**
+-    * Whether it's an unaligned compute dispatch.
+-    */
+-   bool unaligned;
+-
+-   /**
+-    * Indirect compute parameters resource.
+-    */
+-   VkDeviceAddress indirect;
+-};
+-
+ static inline struct ir3_driver_params_cs
+ build_driver_params_cs(const struct ir3_shader_variant *variant,
+-                       const struct tu_dispatch_info *info)
++                       const struct tu_dispatch_info *info,
++                       const uint16_t *local_size)
+ {
+    unsigned subgroup_size = variant->info.subgroup_size;
+    unsigned subgroup_shift = util_logbase2(subgroup_size);
+ 
+    return (struct ir3_driver_params_cs) {
+-      .num_work_groups_x = info->blocks[0],
+-      .num_work_groups_y = info->blocks[1],
+-      .num_work_groups_z = info->blocks[2],
++      .num_work_groups_x = info->unaligned ? DIV_ROUND_UP(info->blocks[0], local_size[0]) : info->blocks[0],
++      .num_work_groups_y = info->unaligned ? DIV_ROUND_UP(info->blocks[1], local_size[1]) : info->blocks[1],
++      .num_work_groups_z = info->unaligned ? DIV_ROUND_UP(info->blocks[2], local_size[2]) : info->blocks[2],
+       .work_dim = 0,
+       .base_group_x = info->offsets[0],
+       .base_group_y = info->offsets[1],
+       .base_group_z = info->offsets[2],
+       .subgroup_size = subgroup_size,
+-      .local_group_size_x = 0,
+-      .local_group_size_y = 0,
+-      .local_group_size_z = 0,
++      .local_group_size_x = local_size[0],
++      .local_group_size_y = local_size[1],
++      .local_group_size_z = local_size[2],
+       .subgroup_id_shift = subgroup_shift,
+    };
+ }
+@@ -10149,7 +10127,8 @@ template <chip CHIP>
+ static void
+ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+                               struct tu_cs *cs,
+-                              const struct tu_dispatch_info *info)
++                              const struct tu_dispatch_info *info,
++                              const uint16_t *local_size)
+ {
+    mesa_shader_stage type = MESA_SHADER_COMPUTE;
+    const struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+@@ -10171,7 +10150,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+ 
+       if (!info->indirect) {
+          struct ir3_driver_params_cs driver_params =
+-            build_driver_params_cs(variant, info);
++            build_driver_params_cs(variant, info, local_size);
+ 
+          assert(num_consts <= dword_sizeof(driver_params));
+ 
+@@ -10209,7 +10188,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+          if (info->indirect && num_consts > IR3_DP_CS(base_group_x)) {
+             uint32_t indirect_driver_params[8] = {
+                0, 0, 0, subgroup_size,
+-               0, 0, 0, subgroup_shift,
++               local_size[0], local_size[1], local_size[2], subgroup_shift,
+             };
+             bool emit_local = num_consts > IR3_DP_CS(local_group_size_x);
+             uint32_t emit_size = emit_local ? 8 : 4;
+@@ -10252,7 +10231,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+ 
+       if (!info->indirect) {
+          struct ir3_driver_params_cs driver_params =
+-            build_driver_params_cs(variant, info);
++            build_driver_params_cs(variant, info, local_size);
+ 
+          assert(num_consts <= dword_sizeof(driver_params));
+ 
+@@ -10320,9 +10299,9 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+          tu_cs_emit(cs, subgroup_size);
+          if (emit_local) {
+             assert(num_consts == align(IR3_DP_CS(subgroup_id_shift), 4));
+-            tu_cs_emit(cs, 0); /* LOCAL_GROUP_SIZE_X */
+-            tu_cs_emit(cs, 0); /* LOCAL_GROUP_SIZE_Y */
+-            tu_cs_emit(cs, 0); /* LOCAL_GROUP_SIZE_Z */
++            tu_cs_emit(cs, local_size[0]); /* LOCAL_GROUP_SIZE_X */
++            tu_cs_emit(cs, local_size[1]); /* LOCAL_GROUP_SIZE_Y */
++            tu_cs_emit(cs, local_size[2]); /* LOCAL_GROUP_SIZE_Z */
+             tu_cs_emit(cs, subgroup_shift);
+          }
+       }
+@@ -10332,18 +10311,19 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+ /* num_groups is NULL when it is not known. */
+ template <chip CHIP>
+ static struct tu_reg_value
+-tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, const uint32_t *num_groups)
++tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, const uint16_t *local_size,
++               const uint32_t *num_groups)
+ {
+    enum a6xx_threadsize thrsz = v->info.double_threadsize ? THREAD128 : THREAD64;
+    enum a6xx_threadsize thrsz_cs = dev->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
+-   bool z_column_order = ir3_cs_z_column_order(v, v->local_size, num_groups);
+-   unsigned tile_height = ir3_cs_wg_tile_height(v->local_size[1], z_column_order);
++   bool z_column_order = ir3_cs_z_column_order(v, local_size, num_groups);
++   unsigned tile_height = ir3_cs_wg_tile_height(local_size[1], z_column_order);
+    return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+                          .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
+ }
+ 
+ template <chip CHIP>
+-static void
++void
+ tu_dispatch(struct tu_cmd_buffer *cmd,
+             const struct tu_dispatch_info *info)
+ {
+@@ -10353,6 +10333,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    struct tu_cs *cs = &cmd->cs;
+    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   const bool variable_size = info->local_size[0] != 0;
++   const uint16_t *local_size =
++      variable_size ? info->local_size : shader->variant->local_size;
+ 
+    bool emit_instrlen_workaround =
+       shader->variant->instrlen >
+@@ -10396,7 +10379,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    /* note: no reason to have this in a separate IB */
+    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+ 
+-   tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
++   tu_emit_compute_driver_params<CHIP>(cmd, cs, info, local_size);
+ 
+    if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
+       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+@@ -10407,12 +10390,16 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+ 
+-   const uint16_t *local_size = shader->variant->local_size;
+    const uint32_t *num_groups = info->blocks;
+ 
++   if (variable_size) {
++      with_crb (cs, 2)
++         tu6_emit_cs_shared_size<CHIP>(crb, cmd->device, shader->variant, info->shared_size);
++   }
++
+    if (CHIP >= A7XX) {
+       bool num_groups_known = !info->indirect && !info->unaligned;
+-      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, shader->variant, num_groups_known ? num_groups : NULL));
++      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, shader->variant, local_size, num_groups_known ? num_groups : NULL));
+    }
+ 
+    if (info->unaligned) {
+@@ -10618,6 +10605,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->state.total_dispatches++;
+ }
++TU_GENX(tu_dispatch);
+ 
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 521ef52..d73a0f5 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -884,6 +884,40 @@ tu_restore_suspended_pass(struct tu_cmd_buffer *cmd,
+ template <chip CHIP>
+ void tu_cmd_render(struct tu_cmd_buffer *cmd, const VkOffset2D *fdm_offsets);
+ 
++struct tu_dispatch_info
++{
++   /**
++    * Determine the layout of the grid (in block units) to be used.
++    */
++   uint32_t blocks[3];
++
++   /**
++    * A starting offset for the grid. If unaligned is set, the offset
++    * must still be aligned.
++    */
++   uint32_t offsets[3];
++   /**
++    * Whether it's an unaligned compute dispatch.
++    */
++   bool unaligned;
++
++   /**
++    * Indirect compute parameters resource.
++    */
++   VkDeviceAddress indirect;
++
++   /**
++    * The workgroup's size and all of its shared memory in bytes, for a shader
++    * compiled with a variable workgroup size. Without a size both are the
++    * shader's.
++    */
++   uint16_t local_size[3];
++   uint32_t shared_size;
++};
++
++template <chip CHIP>
++void tu_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info);
++
+ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                            uint32_t x, uint32_t y, uint32_t z);
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index af4dfd0..5346bb6 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2493,6 +2493,26 @@ tu6_emit_xs_constants(
+    }
+ }
+ 
++template <chip CHIP>
++void
++tu6_emit_cs_shared_size(struct tu_crb &crb, struct tu_device *dev,
++                        const struct ir3_shader_variant *v, uint32_t bytes)
++{
++   uint32_t shared_size = MAX2((static_cast<int>(bytes) - 1) / 1024, 1);
++   enum a6xx_const_ram_mode mode =
++      v->constlen > 256 ? CONSTLEN_512 :
++      (v->constlen > 192 ? CONSTLEN_256 :
++      (v->constlen > 128 ? CONSTLEN_192 : CONSTLEN_128));
++   crb.add(
++      A6XX_SP_CS_CNTL_1(.shared_size = shared_size, .constantrammode = mode));
++
++   if (CHIP == A6XX && dev->physical_device->info->props.has_lpac) {
++      crb.add(HLSQ_CS_CTRL_REG1(CHIP, .shared_size = shared_size,
++                                .constantrammode = mode));
++   }
++}
++TU_GENX(tu6_emit_cs_shared_size);
++
+ template <chip CHIP>
+ static void
+ tu6_emit_cs_config(struct tu_cs *cs,
+@@ -2516,18 +2536,7 @@ tu6_emit_cs_config(struct tu_cs *cs,
+ 
+    tu_crb crb = cs->crb(0);
+ 
+-   uint32_t shared_size = MAX2((static_cast<int>(v->shared_size) - 1) / 1024, 1);
+-   enum a6xx_const_ram_mode mode =
+-      v->constlen > 256 ? CONSTLEN_512 :
+-      (v->constlen > 192 ? CONSTLEN_256 :
+-      (v->constlen > 128 ? CONSTLEN_192 : CONSTLEN_128));
+-   crb.add(
+-      A6XX_SP_CS_CNTL_1(.shared_size = shared_size, .constantrammode = mode));
+-
+-   if (CHIP == A6XX && cs->device->physical_device->info->props.has_lpac) {
+-      crb.add(HLSQ_CS_CTRL_REG1(CHIP, .shared_size = shared_size,
+-                                .constantrammode = mode));
+-   }
++   tu6_emit_cs_shared_size<CHIP>(crb, cs->device, v, v->shared_size);
+ 
+    uint32_t local_invocation_id =
+       ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index c0245c4..cad6a01 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -223,6 +223,12 @@ template <chip CHIP>
+ void
+ tu6_emit_fs(struct tu_cs *cs, const struct ir3_shader_variant *fs);
+ 
++/* bytes is all of the workgroup's shared memory. */
++template <chip CHIP>
++void
++tu6_emit_cs_shared_size(struct tu_crb &crb, struct tu_device *dev,
++                        const struct ir3_shader_variant *v, uint32_t bytes);
++
+ void
+ tu_lower_nir(struct tu_compiler *tc,
+              nir_shader *nir,

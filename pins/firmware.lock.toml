@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[muyu]
+base = 0xA7100000
+size = 0x300000
+ramoops_base = 0xA7000000
+console_offset = 0x0
+console_size = 0x100000
+
+[unixnu]
+url = "https://github.com/UniXNU/UniXNU.git"
+commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"
+
+[ext4]
+url = "https://github.com/tianocore/edk2-platforms.git"
+commit = "107b4f8442488915c8a7b45666aead787aa27ca4"
+directory = "Features/Ext4Pkg/Ext4Dxe"
+license = "BSD-2-Clause-Patent"
+
+[ext4.sha256]
+"BlockGroup.c" = "821a698e40ffdb3e349db19b87e338c73c119255d7e396a3b6440b1058c94a74"
+"BlockMap.c" = "af908abcca16c7ea909c455984d33ac3098a065f47cd0c2d261cb48a13b7b1ed"
+"Collation.c" = "457d48e25b2f39bace4432d7151f6f45d49c302588f8e651b24da16a1402f0da"
+"Directory.c" = "d40b91089c7ddd349558ed5a5df4d3854245660f9725281905f744d3d142b595"
+"DiskUtil.c" = "769bfa9ecc8c2924226d42d9dac6cbf1e22685c27216151d4c363fdd4c12b224"
+"Ext4Disk.h" = "29e9823e45d02ca1f4f3a3c26527e745ec764343a1f54ab26ba1ea9afe1a4923"
+"Ext4Dxe.c" = "4d4ab0e5a2e3eb3c938f94bfa4feb0802d46a25f17243d4e3bbe499519f7e16d"
+"Ext4Dxe.h" = "ca3d98b047571a777b48631c9ebfd54fabaff78c11d991dc1e7945c6cda511aa"
+"Ext4Dxe.inf" = "13be411e974b060c497c53d116ecd642453e62573be77a91c95f338910bd0b90"
+"Ext4Dxe.uni" = "413a478843562b20bfbf1978bd2fc635a1e9141857f8c1b21b0e098ed9ebe6ce"
+"Extents.c" = "4304fdf2f855481ea3a0695a652ac8460dd0a8ce195c72a9bec0bda2789ffa9a"
+"File.c" = "f0d9cd8808148fdd34a734b6126da356664a7561f6f76471f0c42db19e027cae"
+"Inode.c" = "8bebfc5d92a34645632f00ea99f2731c145854f690b27402f9a0b142dce32636"
+"Partition.c" = "c163f75e78b0268ab8e9747ef77ead522dfe0a36e27758b6a67f0e267ba88638"
+"Superblock.c" = "2245bfe62bdb8cc6ec9e1b0469c0543929a1f2144727f565838689dc169e02bd"
+"Symlink.c" = "9b594c3295d8cd3fba2f258b1291bd6889e2cd55a21b084135c37ffb1d209385"
+
+[[tree]]
+path = "."
+url = "https://github.com/UniXNU/uefi-sheng.git"
+commit = "66421cb7bb5694843aec8de1ca3d1de4c20cca38"
+
+[[tree]]
+path = "Mu_Basecore"
+url = "https://github.com/microsoft/mu_basecore.git"
+commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+
+[[tree]]
+path = "Common/Mu"
+url = "https://github.com/microsoft/mu_plus.git"
+commit = "b8d46c71610318e36a661819e1e3c0b8bdda413a"
+
+[[tree]]
+path = "Common/Mu_OEM_Sample"
+url = "https://github.com/microsoft/mu_oem_sample.git"
+commit = "b70b4b7bb02c43bf9db2172dfb3ed0457e2361d6"
+
+[[tree]]
+path = "Mu_Basecore/MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"
+url = "https://github.com/google/brotli"
+commit = "e230f474b87134e8c6c85b630084c612057f253e"
+
+[[tree]]
+path = "Mu_Basecore/MdePkg/Library/MipiSysTLib/mipisyst"
+url = "https://github.com/MIPI-Alliance/public-mipi-sys-t.git"
+commit = "370b5944c046bab043dd8b133727b2135af7747a"
+
+[[tree]]
+path = "Mu_Basecore/MdePkg/Library/BaseFdtLib/libfdt"
+url = "https://github.com/devicetree-org/pylibfdt.git"
+commit = "cfff805481bdea27f900c32698171286542b8d3c"
+
+# Local vendor inputs extracted from the official Xiaomi/Qualcomm base package.
+# There is no independent open-source upstream release page for these blobs, so
+# this lock deliberately records names only.  Do not invent a commit or SHA-256
+# here.  The files remain external, read-only build inputs and are never copied
+# into the repository or CI artifacts.  Local content hashes used by tools/build
+# are cache keys, not provenance or release attestations.
+[unverified_vendor]
+files = ["novatek_nt36532_o81_fw_csot.bin", "gen71100_gmu.bin", "gen71100_sqe.fw",
+         "gen71100_zap.mbn", "aw882xx_acf.bin"]

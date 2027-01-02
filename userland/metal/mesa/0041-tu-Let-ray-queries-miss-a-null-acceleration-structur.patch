@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:12:28 +0800
+Subject: [PATCH] tu: Let ray queries miss a null acceleration structure
+
+One that a shader has by its address may be null. Its header was read from
+address 0 then, where Vulkan with nullDescriptor and Metal say that nothing
+is hit.
+
+Based on a patch of AetherMetal.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_nir_lower_ray_query.cc | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+--- a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
++++ b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+@@ -342,9 +342,15 @@ lower_rq_initialize(nir_builder *b, struct hash_table *ht,
+ 
+    rq_store(b, rq, accel_struct_base, tlas_base, 0x3);
+ 
++   /* A null acceleration structure has no header, and every ray misses it. */
++   nir_def *no_bvh = nir_imm_zero(b, 2, 32);
++   nir_def *valid = nir_ine_imm(b, nir_pack_64_2x32(b, tlas_base), 0);
++   nir_push_if(b, valid);
+    nir_def *root_bvh_base = load_tlas(b, tlas_base, uav_index, access, nir_imm_int(b, 0),
+                                       offsetof(struct tu_accel_struct_header,
+                                                bvh_ptr), 2);
++   nir_pop_if(b, NULL);
++   root_bvh_base = nir_if_phi(b, root_bvh_base, no_bvh);
+ 
+    nir_deref_instr *closest = rq_deref(b, rq, closest);
+    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
+@@ -381,7 +387,7 @@ lower_rq_initialize(nir_builder *b, struct hash_table *ht,
+    rq_store(b, rq, instance_top_node, nir_imm_int(b, VK_BVH_INVALID_NODE), 0x1);
+    rq_store(b, rq, instance_bottom_node, nir_imm_int(b, VK_BVH_INVALID_NODE), 0x1);
+ 
+-   rq_store(b, rq, incomplete, nir_imm_true(b), 0x1);
++   rq_store(b, rq, incomplete, valid, 0x1);
+ }
+ 
+ static void

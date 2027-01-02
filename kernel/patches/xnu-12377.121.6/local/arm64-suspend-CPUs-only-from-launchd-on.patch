@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 21:56:00 +0800
+Subject: [PATCH] arm64: suspend CPUs only from launchd on
+
+Adapted from erhai commits c0db519e5a9eabc086234542cad5d1f5600a1b50 and
+afa79040fdaec9a2fbef19bb718f8410ef0c78a8 (APSL-2.0) to SM8635 (muyu)
+piano_pm.c / piano_pm.h / bsd_init.c on top of the 227-patch series:
+
+Entering PSCI CPU_SUSPEND within a millisecond of another CPU's initial
+power-on during SMP bringup can lose a CPU wakeup permanently. Defer both
+PSCI_SET_SUSPEND_MODE(OS-initiated) and raising piano_cpuidle_cur from 0 (WFI)
+to piano_cpuidle_max until bsdinit_task() right before launchd starts:
+
+- bsd/kern/bsd_init.c: invoke piano_cpuidle_start() after
+  vm_init_before_launchd() under #if defined(XNU_VM_GUEST) && defined(__arm64__).
+- osfmk/arm64/piano_pm.h: declare piano_cpuidle_start().
+- osfmk/arm64/piano_pm.c:
+  - Replace piano_osi_result with piano_osi_wanted; keep SM8635 deepest < 3
+    OSI domain threshold, piano-cpuidle-apc1-railpc cap, and all Z53b #227
+    s2idle SPI-park and secondary-CPU IRQ swallow invariants untouched.
+  - Handle piano_osi_wanted even when piano-cpuidle=0 and piano-sleep=1 so
+    s2idle still configures OS-initiated mode before launchd.
+  - Pair release store in piano_cpuidle_start() with acquire load in
+    piano_cpuidle_enter() so cores observing piano_cpuidle_cur > 0 also
+    observe the finalized piano_osi state.
+  - Include current level and OSI/PC mode in piano_cpuidle_tick() summary and
+    update early-boot piano_cpuidle_init()/piano_sleep_init() messages.
+
+SM8635 Gunyah PSCI early-boot wakeup race incidence 待对照 muyu 实时 FDT/厂商模块核实.
+
+SPDX-License-Identifier: APSL-2.0
+---
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5362b32..7c6fac8 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1293,6 +1293,11 @@ bsdinit_task(void)
+ 
+ 	vm_init_before_launchd();
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	extern void piano_cpuidle_start(void);
++	piano_cpuidle_start();
++#endif
++
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+ 	result = bsd_do_post();
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index d06d72d..c6d07c7 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -289,8 +289,8 @@ static thread_call_t piano_cpuidle_call;
+ static _Atomic uint32_t piano_idle_mask;
+ static uint64_t piano_idle_until[MAX_CPUS];
+ static uint32_t piano_all_mask;
++static bool piano_osi_wanted;              /* a domain state is allowed and the firmware has the mode */
+ static bool piano_osi;                     /* OS-initiated mode in force */
+-static int piano_osi_result = 1;           /* PSCI_SET_SUSPEND_MODE's answer (1: not asked) */
+ 
+ /* Exit-latency holds (piano_cpuidle_latency_hold): the tightest one, in us. */
+ #define PIANO_LATENCY_SLOTS     8
+@@ -1181,6 +1181,34 @@ piano_pm_probe(void)
+ 
+ /* ---- the choice ---- */
+ 
++/*
++ * bsdinit_task, before launchd: allow the PSCI states. The firmware can lose the wakeup of a CPU that is suspended within a
++ * millisecond or so of another one's first power-on: that CPU never runs again. Linux leaves at least 30 ms, stock Android waits
++ * until it has booted.
++ */
++void
++piano_cpuidle_start(void)
++{
++	if (!piano_cpuidle_on && !piano_osi_wanted) {
++		return;
++	}
++	if (piano_osi_wanted && !piano_osi) {
++		int osi_rc = (int)(int64_t)piano_pm_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
++		piano_osi = osi_rc == 0;
++		if (!piano_osi) {
++			printf("piano-pm: PSCI_SET_SUSPEND_MODE(OS-initiated) = %d: refused, domain states as platform-coordinated votes\n",
++			    osi_rc);
++		}
++	}
++	if (piano_cpuidle_on) {
++		os_atomic_store(&piano_cpuidle_cur, piano_cpuidle_max, release);
++		printf("piano-cpuidle: level %d allowed, %s\n", piano_cpuidle_max,
++		    piano_osi ? "OS-initiated" : "platform-coordinated");
++	} else {
++		printf("piano-pm: %s\n", piano_osi ? "OS-initiated" : "platform-coordinated");
++	}
++}
++
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+@@ -1612,7 +1640,7 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 		(void)piano_idle_do(cdp, pc, 0, 0, t0, true);
+ 		return;
+ 	}
+-	int max_level = os_atomic_load(&piano_cpuidle_cur, relaxed);
++	int max_level = os_atomic_load(&piano_cpuidle_cur, acquire);
+ 	if (max_level > piano_cpuidle_max) {
+ 		max_level = piano_cpuidle_max;
+ 	}
+@@ -1981,7 +2009,8 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	    (unsigned long long)ast_d[3], (unsigned long long)ast_d[4],
+ 	    (unsigned long long)d_es, (unsigned long long)d_ss, (unsigned long long)d_ps);
+ 	piano_rpmh_line(line, sizeof(line));
+-	printf("piano-cpuidle: RPMh sleep %s\n", line);
++	printf("piano-cpuidle: level %d, %s; RPMh sleep %s\n", os_atomic_load(&piano_cpuidle_cur, relaxed),
++	    piano_osi ? "OS-initiated" : "platform-coordinated", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(piano_cpuidle_period, NSEC_PER_SEC, &deadline);
+@@ -2109,7 +2138,7 @@ piano_cpuidle_set_level(int level)
+ 
+ /* ---- boot ---- */
+ 
+-/* The domain bookkeeping and, for domain states, OS-initiated mode: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
++/* The domain bookkeeping: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
+ static void
+ piano_pm_domains_setup(int deepest)
+ {
+@@ -2123,7 +2152,7 @@ piano_pm_domains_setup(int deepest)
+ 	piano_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("piano-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+-	if (deepest < 3 || piano_osi || piano_osi_result != 1 || pc_mode == 1) {
++	if (deepest < 3 || pc_mode == 1) {
+ 		return;
+ 	}
+ 	if (!piano_pm_osi_supported(piano_psci_suspend_features) || piano_psci_set_mode < 0) {
+@@ -2131,11 +2160,7 @@ piano_pm_domains_setup(int deepest)
+ 		    piano_psci_suspend_features, piano_psci_set_mode);
+ 		return;
+ 	}
+-	piano_osi_result = (int)(int64_t)piano_pm_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
+-	piano_osi = piano_osi_result == 0;
+-	printf("piano-pm: PSCI_SET_SUSPEND_MODE(OS-initiated) = %d: %s\n", piano_osi_result, piano_osi ?
+-	    "the last CPU of a cluster or of the system asks for its domain's state" :
+-	    "refused, domain states as platform-coordinated votes");
++	piano_osi_wanted = true;
+ }
+ 
+ static void
+@@ -2185,10 +2210,9 @@ piano_cpuidle_init(void)
+ 	piano_cpuidle_apc1_railpc = apc1_railpc == 1u ? 1u : 0u;
+ 	piano_pm_domains_setup((int)level);
+ 	piano_cpuidle_max = (int)level;
+-	os_atomic_store(&piano_cpuidle_cur, (int)level, relaxed);
+-	printf("piano-cpuidle: level %u (%s%s%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s%s; summary every %u s\n",
++	printf("piano-cpuidle: level %u (%s%s%s%s%s) from launchd on, the deepest state that fits before the next timer, else WFI%s%s; summary every %u s\n",
+ 	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "",
+-	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
++	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "",
+ 	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "",
+ 	    piano_cpuidle_apc1_railpc ? "; APC1 rail-pc opt-in (piano-cpuidle-apc1-railpc=1)" :
+ 	    "; APC1 (cpu3..7) capped at pc (piano-cpuidle-apc1-railpc=0)",
+@@ -4537,10 +4561,10 @@ piano_sleep_init(void)
+ 	piano_wdt_call = thread_call_allocate_with_options(piano_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	piano_sleep_on = true;
+-	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s (pd=%u pdc=%u disp_rsc=%u rpmh_flush=%u) while suspended (%s), wake mask %#x (1 power key, "
++	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s (pd=%u pdc=%u disp_rsc=%u rpmh_flush=%u) while suspended, wake mask %#x (1 power key, "
+ 	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms, max %u s%s\n", piano_idle_e[level].name,
+ 	    piano_sleep_pd, piano_sleep_pdc, piano_sleep_disp_rsc, piano_sleep_rpmh_flush,
+-	    piano_osi ? "OS-initiated" : "platform-coordinated", piano_sleep_wake, piano_sleep_poll_ms,
++	    piano_sleep_wake, piano_sleep_poll_ms,
+ 	    piano_sleep_max_s, piano_sleep_test_s ? ", test sleeps (piano-sleep-test)" : "");
+ 	if (piano_llcc_live && piano_sleep_state >= 3 && level < 3) {
+ 		printf("piano-sleep: ss3 while suspended once the LLCC island reads reserved at a suspend's entry (piano-llcc-island-live=1)\n");
+@@ -4584,6 +4608,11 @@ piano_cpuidle_set_level(int level __unused)
+ 	return EINVAL;
+ }
+ 
++void
++piano_cpuidle_start(void)
++{
++}
++
+ int
+ piano_cpuidle_latency_hold(uint32_t max_exit_us __unused)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 67736c2..1d330ec 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -63,6 +63,8 @@ size_t piano_cpuidle_format(char *buf, size_t len);
+ size_t piano_cpuidle_format_raw(char *buf, size_t len);
+ int piano_cpuidle_level(void);
+ int piano_cpuidle_set_level(int level);
++/* bsdinit_task, just before launchd: set PSCI OS-initiated mode and allow PSCI cpuidle states. */
++void piano_cpuidle_start(void);
+ /*
+  * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered (PianoTouch's DMA reads: 2000,
+  * which keeps the CPU subsystem out of ss3 and its 4400 us exit). Returns a handle for the release, -1 when the 8 slots are

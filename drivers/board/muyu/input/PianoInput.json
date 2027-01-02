@@ -1,0 +1,75 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors; macOS-DroidVM contributors; Leo Zhang",
+  "name": "PianoInput",
+  "bundle": "com.unixnu.driver.PianoInput",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoInput/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0"
+  },
+  "personalities": {
+    "PianoInput": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "PianoInput",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "PianoInput"
+    },
+    "MuyuKeyboardActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuKeyboardActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuKeyboardActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 6}
+    },
+    "MuyuMouseActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuMouseActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 2}
+    },
+    "MuyuPointerActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuPointerActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 1}
+    },
+    "MuyuTrackpadActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuTrackpadActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 13, "PrimaryUsage": 5}
+    },
+    "PianoInputButtonsEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 20546,
+      "IOProbeScore": 3000
+    }
+  },
+  "vtable": [
+    {
+      "class": "PianoHIDDevice",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ]
+}

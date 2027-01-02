@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Thu, 17 Dec 2026 19:44:25 +0800
+Subject: [PATCH 03/21] feat(a735): WS DBGC telemetry, host-mock v229 parity,
+ and pinned Mesa build fix
+
+---
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |   7 +-
+ .../NativeAdrenoMetalV2.mm                    | 168 +++++++++++++++++-
+ 2 files changed, 166 insertions(+), 9 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 628aa6d..e761198 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -5981,7 +5981,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
+             nir_opt_copy_prop(nir);
+             nir_opt_dce(nir);
+         }
+-        ir3_nir_cap_icache_loop_unroll(nir);
++        // Pinned Mesa 85fda3b36405 omits ir3_nir_cap_icache_loop_unroll; keep standard nir_opt_loop_unroll + budget guard.
+         if (nir_opt_loop_unroll(nir)) {
+             progress = true;
+             nir_opt_constant_folding(nir);
+@@ -11596,10 +11596,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         const int v = std::atoi(e);
+         return (v < 0) ? 0 : v;
+     }();
+-    static const bool s_no_tight_sy_w128 = []() {
+-        const char *e = std::getenv("NM_AIR_NO_TIGHT_SY_W128");
+-        return e && e[0] != '\0' && e[0] != '0';
+-    }();
++    static const bool s_no_tight_sy_w128 = true;
+     static const bool s_no_w8_occ_retry = []() {
+         const char *e = std::getenv("NM_AIR_NO_W8_OCC_RETRY");
+         return e && e[0] != '\0' && e[0] != '0';
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c2ec50d..d92d189 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -195,6 +195,100 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
+ #define NMV2_LOCK(ptr) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){(ptr) ? &(ptr)->_lock : nullptr}; true)
+ #define NMV2_LOCK_RAW(lockRef) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){&(lockRef)}; true)
+ 
++#if !defined(NM_V2_HOST_TEST) && (!defined(TARGET_OS_IOS) || !TARGET_OS_IOS)
++static std::atomic<uint64_t> gNmv2WsEncUsSum{0}, gNmv2WsEncUsMax{0}, gNmv2WsEncCount{0};
++static std::atomic<uint64_t> gNmv2WsAsyncCommits{0}, gNmv2WsInlineCommits{0}, gNmv2WsCawCommits{0};
++static std::atomic<uint64_t> gNmv2WsFinishCalls{0}, gNmv2WsFinishDrainUs{0};
++static std::atomic<uint64_t> gNmv2WsHeapTexCount{0}, gNmv2WsHeapTexUs{0};
++static std::atomic<uint32_t> gNmv2WsSyncRetireCount{0}, gNmv2WsSplitSegCount{0};
++static bool nm_v2_ws_telemetry_enabled(void) {
++    static dispatch_once_t once;
++    static bool enabled = false;
++    dispatch_once(&once, ^{
++        const char *prog = getprogname();
++        if (!prog || strcmp(prog, "WindowServer") != 0) return;
++        char args[4096] = {};
++        size_t size = sizeof(args) - 1;
++        if (sysctlbyname("kern.piano_bootargs", args, &size, nullptr, 0) != 0) {
++            size = sizeof(args) - 1;
++            memset(args, 0, sizeof(args));
++            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return;
++        }
++        args[sizeof(args) - 1] = '\0';
++        enabled = (strstr(args, "ca-metal-stats=1") != nullptr);
++    });
++    return enabled;
++}
++static inline void nm_v2_ws_note_enc_ns(uint64_t ns) {
++    if (!nm_v2_ws_telemetry_enabled()) return;
++    const uint64_t us = ns / 1000ULL;
++    gNmv2WsEncUsSum.fetch_add(us, std::memory_order_relaxed);
++    gNmv2WsEncCount.fetch_add(1ULL, std::memory_order_relaxed);
++    uint64_t cur = gNmv2WsEncUsMax.load(std::memory_order_relaxed);
++    while (us > cur && !gNmv2WsEncUsMax.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {}
++}
++static inline void nm_v2_ws_note_commit_async(void) {
++    if (nm_v2_ws_telemetry_enabled()) gNmv2WsAsyncCommits.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_commit_inline(void) {
++    if (nm_v2_ws_telemetry_enabled()) gNmv2WsInlineCommits.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_commit_caw(void) {
++    if (nm_v2_ws_telemetry_enabled()) gNmv2WsCawCommits.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_finish_ns(uint64_t ns) {
++    if (!nm_v2_ws_telemetry_enabled()) return;
++    gNmv2WsFinishCalls.fetch_add(1ULL, std::memory_order_relaxed);
++    gNmv2WsFinishDrainUs.fetch_add(ns / 1000ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_heap_tex_ns(uint64_t ns) {
++    if (!nm_v2_ws_telemetry_enabled()) return;
++    gNmv2WsHeapTexCount.fetch_add(1ULL, std::memory_order_relaxed);
++    gNmv2WsHeapTexUs.fetch_add(ns / 1000ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_sync_retire(void) {
++    if (nm_v2_ws_telemetry_enabled()) gNmv2WsSyncRetireCount.fetch_add(1u, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_split_seg(void) {
++    if (nm_v2_ws_telemetry_enabled()) gNmv2WsSplitSegCount.fetch_add(1u, std::memory_order_relaxed);
++}
++struct NMV2WsHeapTexTimer {
++    uint64_t t0;
++    inline NMV2WsHeapTexTimer() noexcept
++        : t0(nm_v2_ws_telemetry_enabled() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL) {}
++    inline ~NMV2WsHeapTexTimer() noexcept {
++        if (__builtin_expect(t0 != 0ULL, 0)) {
++            nm_v2_ws_note_heap_tex_ns(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
++        }
++    }
++};
++static void nm_v2_ws_send_telemetry(io_service_t accelPort, const char *msg) {
++    if (!accelPort || !msg || !nm_v2_ws_telemetry_enabled()) return;
++    io_connect_t conn = 0;
++    struct { uint64_t handle; uint32_t bytes; uint32_t reserved; char text[64]; } meta{};
++    size_t len = strlen(msg);
++    if (len > 62u) len = 62u;
++    meta.bytes = (uint32_t)(2u + len);
++    meta.text[0] = 'P';
++    meta.text[1] = ' ';
++    memcpy(meta.text + 2, msg, len);
++    if (IOServiceOpen(accelPort, mach_task_self(), 0x4148u, &conn) == KERN_SUCCESS) {
++        (void)IOConnectCallStructMethod(conn, 9u, &meta, sizeof(meta), nullptr, nullptr);
++        (void)IOServiceClose(conn);
++    }
++}
++#else
++static inline bool nm_v2_ws_telemetry_enabled(void) { return false; }
++static inline void nm_v2_ws_note_enc_ns(uint64_t) {}
++static inline void nm_v2_ws_note_commit_async(void) {}
++static inline void nm_v2_ws_note_commit_inline(void) {}
++static inline void nm_v2_ws_note_commit_caw(void) {}
++static inline void nm_v2_ws_note_finish_ns(uint64_t) {}
++static inline void nm_v2_ws_note_sync_retire(void) {}
++static inline void nm_v2_ws_note_split_seg(void) {}
++struct NMV2WsHeapTexTimer {};
++#endif
++
+ // ============================================================================
+ // Real-time executors for WindowServer submit and completion work
+ // ============================================================================
+@@ -2932,12 +3026,19 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+             method_getImplementation(finishM));
+         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
+             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
+-            const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++            const bool wsTel = __builtin_expect(nm_v2_ws_telemetry_enabled(), 0);
++            const uint64_t t0 = (prof || wsTel) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+             nm_v2_ws_drain_pending_submits();
+             gNmWsInExternalUpdate.store(false, std::memory_order_release);
+-            if (prof) {
+-                gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+-                gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
++            if (prof || wsTel) {
++                const uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
++                if (prof) {
++                    gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
++                    gNmCpuProf.wsFinishDrainNs.fetch_add(dt, std::memory_order_relaxed);
++                }
++                if (wsTel) {
++                    nm_v2_ws_note_finish_ns(dt);
++                }
+             }
+             return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+         }));
+@@ -8994,6 +9095,7 @@ - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)e
+ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                             outFence:(uint64_t *)outFence {
+     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
++    const uint64_t tCommitStartNs = nm_v2_ws_telemetry_enabled() ? nm_v2_uptime_ns() : 0ULL;
+     _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
+     static dispatch_once_t cpuTagOnce;
+     static BOOL cpuTagDisabled = NO;
+@@ -9058,10 +9160,39 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                    (unsigned long long)transH,
+                    (unsigned long long)transM,
+                    (unsigned long long)slabA);
++#if !defined(NM_V2_HOST_TEST) && (!defined(TARGET_OS_IOS) || !TARGET_OS_IOS)
++            if (nm_v2_ws_telemetry_enabled()) {
++                const uint64_t eSum = gNmv2WsEncUsSum.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t eMax = gNmv2WsEncUsMax.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t eCnt = gNmv2WsEncCount.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t wsA = gNmv2WsAsyncCommits.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t wsI = gNmv2WsInlineCommits.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t wsC = gNmv2WsCawCommits.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t finC = gNmv2WsFinishCalls.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t finUs = gNmv2WsFinishDrainUs.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t htxC = gNmv2WsHeapTexCount.exchange(0ULL, std::memory_order_relaxed);
++                const uint64_t htxUs = gNmv2WsHeapTexUs.exchange(0ULL, std::memory_order_relaxed);
++                const uint32_t sr = gNmv2WsSyncRetireCount.exchange(0u, std::memory_order_relaxed);
++                const uint32_t segs = gNmv2WsSplitSegCount.exchange(0u, std::memory_order_relaxed);
++                const uint32_t encMean = eCnt ? (uint32_t)(eSum / eCnt) : 0u;
++                char b1[64], b2[64];
++                snprintf(b1, sizeof b1, "#%u g=%llu s=%llu d=%llu wsa=%llu/%llu/%llu",
++                         n, (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted,
++                         (unsigned long long)ps.a740_high_tile_demoted,
++                         (unsigned long long)wsA, (unsigned long long)wsI, (unsigned long long)wsC);
++                snprintf(b2, sizeof b2, "fin=%llu/%llu htx=%llu/%llu enc=%u/%u sr=%u/%u",
++                         (unsigned long long)finC, (unsigned long long)finUs,
++                         (unsigned long long)htxC, (unsigned long long)htxUs,
++                         encMean, (uint32_t)eMax, sr, segs);
++                nm_v2_ws_send_telemetry(self->_acceleratorPort, b1);
++                nm_v2_ws_send_telemetry(self->_acceleratorPort, b2);
++            }
++#endif
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        if (tCommitStartNs) nm_v2_ws_note_enc_ns(nm_v2_uptime_ns() - tCommitStartNs);
+         if (crc == NM_V2_OK) {
+             logPassEmitPeriodic();
+             const uint64_t nowNs = nm_v2_uptime_ns();
+@@ -9140,6 +9271,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
+     }
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
++    if (tCommitStartNs) nm_v2_ws_note_enc_ns(nm_v2_uptime_ns() - tCommitStartNs);
+     if (profCommitSub) {
+         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
+     }
+@@ -18197,6 +18329,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+                                  explicitOffset:(NSUInteger)explicitOff
+                               hasExplicitOffset:(BOOL)hasExplicit {
+     NM_CPUPROF_SCOPE(kNmProfHeapTex);
++    NMV2WsHeapTexTimer _wsHtxTimer;
++    (void)_wsHtxTimer;
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+@@ -22782,6 +22916,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+ #if NM_V2_HAS_AIR_COMPILER
+     if (src->_hasAirCompiled) {
+         fn->_airCompiled = src->_airCompiled;
+@@ -27509,6 +27647,8 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+     }
+     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
+     const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
++    if (segs.count > 0) nm_v2_ws_note_split_seg();
++    if (needSyncRetire) nm_v2_ws_note_sync_retire();
+ 
+     // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
+     // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
+@@ -28480,6 +28620,10 @@ - (void)commit {
+              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
+                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
++        if (isWs) {
++            if (preferInline) nm_v2_ws_note_commit_inline();
++            else nm_v2_ws_note_commit_async();
++        }
+         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+@@ -28528,6 +28672,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+                 (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
+     }();
+     const BOOL isWs = nm_v2_is_window_server_proc();
++    if (isWs) nm_v2_ws_note_commit_caw();
+     if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+         gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
+     }
+@@ -28554,6 +28699,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+                             _error == nil);
+             }
+             if (canAsync) {
++                nm_v2_ws_note_commit_async();
+                 if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                     gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+                 }
+@@ -28564,6 +28710,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+         }
+     }
+     if (_queue) {
++        if (isWs) nm_v2_ws_note_commit_inline();
+         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+             gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+         }
+@@ -31649,10 +31796,15 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             const BOOL a2dOk =
+                 ((sVa & 63ULL) == 0ULL) && ((dTexVa & 63ULL) == 0ULL) &&
+                 ((srcPitch & 63u) == 0u) && ((dstPitch & 63u) == 0u);
++#ifdef NM_V2_HOST_TEST
++            // Host mock does not execute GPU PM4 CP_MEMCPY; keep deferred CPU fallback for sub-64B T2T checks.
++            const BOOL m2mOk = NO;
++#else
+             const BOOL m2mOk =
+                 ((sVa & 3ULL) == 0ULL) && ((dTexVa & 3ULL) == 0ULL) &&
+                 ((dstXOff & 3ULL) == 0ULL) && ((rowBytes & 3ULL) == 0ULL) &&
+                 ((srcPitch & 3u) == 0u) && ((dstPitch & 3u) == 0u);
++#endif
+             if (!a2dOk && !m2mOk) {
+                 canGpuLinearBlit = NO;
+                 break;
+@@ -32241,6 +32393,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         return;
+     }
+ 
++#ifndef NM_V2_HOST_TEST
+     // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
+     // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
+     if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
+@@ -32292,6 +32445,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+             return;
+         }
+     }
++#endif
+ 
+     if (!s->_res.cpu_ptr) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -33017,6 +33171,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         return;
+     }
+ 
++#ifndef NM_V2_HOST_TEST
+     // v229: Pure GPU unaligned copyFromTexture:toBuffer: (both LINEAR and UBWC_4/TILED_6_3!).
+     // Eliminates per-frame kNMV2SegCpuBlit synchronous GPU drains on the serial submit thread
+     // (e.g., Cyberpunk 2077's ping-pong luminance/exposure texture readbacks!).
+@@ -33069,6 +33224,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             return;
+         }
+     }
++#endif
+     if (s->_layout != NM_LAYOUT_LINEAR &&
+         (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == ((rowBytes + 63ULL) & ~63ULL) && rowBytes == ((rowBytes + 63ULL) & ~63ULL)))) {
+         const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+@@ -45520,6 +45676,10 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+     return fn;
+ }
+ #endif

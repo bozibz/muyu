@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Persist the runtime NVRAM variable subset (display brightness, audio volume,
+  prev-lang:kbd, and Wi-Fi preferred-networks) across reboots under
+  /private/var/db/muyu-nvram-persist (root-only, umask 077).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.nvram-persist</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/Library/Application Support/Muyu/bin/muyu-nvram-persist.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/muyu-nvram-persist.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/muyu-nvram-persist.log</string>
+</dict>
+</plist>

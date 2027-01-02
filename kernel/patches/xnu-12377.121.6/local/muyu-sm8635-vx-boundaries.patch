@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: preserve both stable cliffs VX windows at CPU park
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -435,6 +435,7 @@
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
+ static uint32_t piano_sleep_wdt_suspend;          /* piano-sleep-wdt-suspend=0/1: opt-in Gunyah WDT pause across llcc-off (default 0) */
+ static uint32_t piano_s2idle_allow_wdt_suspend;   /* set only inside piano_s2idle_loop() when WDT is on and a PDC wake is armed */
++static uint32_t piano_vx_monitor;
+ static const volatile uint8_t *piano_sys_pm_vx;
+ static struct piano_sys_pm_vx_snap piano_sys_pm_vx_snap;
+ 
+@@ -490,6 +491,10 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("piano-sleep-vx", &v, sizeof(v))) {
+ 		piano_sleep_vx = piano_s2idle_gate_norm(v);
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-vx-mon", &v, sizeof(v))) {
++		piano_vx_monitor = v == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("piano-sleep-wdt-suspend", &v, sizeof(v))) {
+@@ -1007,6 +1012,8 @@
+ 	uint64_t start, end;
+ 	struct piano_raw_stat stat[PIANO_TRACE_COUNT];
+ 	struct piano_bank_sample bank[PIANO_TRACE_TCS];
++	bool vx_valid;
++	uint32_t vx[PIANO_SYS_PM_VX_WORDS];
+ };
+ static struct piano_trace_edge piano_trace[2];
+ static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
+@@ -1097,6 +1104,22 @@
+ 			}
+ 		}
+ 	}
++	/* The firmware writes this shared window asynchronously. Preserve only
++	 * two identical observations of the entire page fragment. Do not touch
++	 * the AOP command channel or allocate memory in the parked path. */
++	edge->vx_valid = false;
++	if (piano_vx_monitor && piano_sys_pm_vx != NULL) {
++		for (unsigned i = 0; i < PIANO_SYS_PM_VX_WORDS; ++i) {
++			edge->vx[i] = piano_sys_pm_vx_rd32(NULL, i * 4u);
++		}
++		edge->vx_valid = true;
++		for (unsigned i = 0; i < PIANO_SYS_PM_VX_WORDS; ++i) {
++			if (edge->vx[i] != piano_sys_pm_vx_rd32(NULL, i * 4u)) {
++				edge->vx_valid = false;
++				break;
++			}
++		}
++	}
+ 	edge->end = piano_counter();
+ }
+ 
+@@ -1139,6 +1162,27 @@
+ 	const size_t used = piano_rpmh_append_str(buf, len, 0, text);
+ 	os_atomic_store(&piano_votes_busy, 0u, release);
+ 	return used;
++}
++
++/* Preserve the raw words and ordering. The driver-name table comes from
++ * the matching cliffs vendor module and is interpreted off-device. */
++static void
++piano_vx_edge_emit(size_t *used, const struct piano_trace_edge *edge, const char *tag)
++{
++	char text[180];
++	if (!edge->vx_valid) {
++		(void)snprintf(text, sizeof(text), "vx-window %s unavailable", tag);
++		piano_votes_append(used, text);
++		return;
++	}
++	_Static_assert(PIANO_SYS_PM_VX_WORDS == 256u, "unexpected cliffs VX window");
++	for (unsigned i = 0; i < PIANO_SYS_PM_VX_WORDS; i += 16u) {
++		size_t n = (size_t)snprintf(text, sizeof(text), "vx-window %s %03u", tag, i);
++		for (unsigned j = 0; j < 16u; ++j) {
++			n += (size_t)snprintf(text + n, sizeof(text) - n, " %08x", edge->vx[i + j]);
++		}
++		piano_votes_append(used, text);
++	}
+ }
+ 
+ static void
+@@ -1198,6 +1242,10 @@
+ 	piano_votes_append(&used, piano_vote_adsp_accepted ? "adsp-at-park accepted=1" : "adsp-at-park accepted=0");
+ 	piano_votes_append(&used, piano_vote_loop);
+ 	piano_trace_emit(&used);
++	if (piano_vx_monitor) {
++		piano_vx_edge_emit(&used, &piano_trace[0], "entry");
++		piano_vx_edge_emit(&used, &piano_trace[1], "wake");
++	}
+ 	for (unsigned edge = 0; edge < 2; edge++) {
+ 		for (unsigned i = 0; i < PIANO_SMEM_SUBSYS_COUNT; i++) {
+ 			if (piano_vote_smem[edge][i][0]) {

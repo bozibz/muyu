@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:47:39 +0800
+Subject: [PATCH] bsd/net: match Darwin 26/27 360-byte nstat_tcp_descriptor ABI
+
+Adapted from breezeczz/UniXNU-caihong@83d6ea5b9251d26afcfd7d17043fa1d9a4d85dca
+(patches/xnu/opd2404-ntstat-tcp-v26.patch, BSD-2-Clause-Patent).
+
+Match macOS 27.3 (26C5035r / Darwin 26+) nstat_tcp_descriptor layout (360 bytes,
+making nstat_msg_src_details_tcp 848 bytes instead of XNU 12377's 832 bytes) by
+inserting the 16-byte reserved_v26_uuid field between fuuid (offset 308) and
+persona_id (shifted from 324 to 340).
+
+diff --git a/bsd/net/ntstat.h b/bsd/net/ntstat.h
+index 96fb469..da1f63c 100644
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,7 @@ typedef struct nstat_tcp_descriptor {
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	uuid_t          reserved_v26_uuid;
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {

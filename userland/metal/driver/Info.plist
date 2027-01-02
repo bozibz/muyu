@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>TurnipMetal</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.muyu.TurnipMetal</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>MuyuGeometryPolicy</key>
+	<integer>1</integer>
+	<key>NSPrincipalClass</key>
+	<string>TurnipMetalDevice</string>
+</dict>
+</plist>

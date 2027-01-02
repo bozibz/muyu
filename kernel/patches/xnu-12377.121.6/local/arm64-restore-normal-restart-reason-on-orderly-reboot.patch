@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:05:48 +0800
+Subject: [PATCH] arm64: restore normal restart reason on orderly reboot
+
+Extend piano_reboot_begin to restore the PMIC restart reason to normal on orderly reboot(2) under an armed boot guard while preserving piano-reboot-grace.
+
+Based on lenzhang/UniXNU-xiaomipad8pro e6b67916.
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index ceafab4..d895825 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -71,7 +71,7 @@
+ 
+ #include <sys/kdebug.h>
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+-extern void piano_reboot_begin(int halt);
++extern void piano_reboot_begin(int halt, int panic);
+ #endif
+ 
+ uint32_t system_inshutdown = 0;
+@@ -203,7 +203,7 @@ reboot_kernel(int howto, char *message)
+ 	}
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ 	/* The boot guard ends a restart or power-off that never reaches the firmware (osfmk/arm64/machine_routines.c) */
+-	piano_reboot_begin((howto & RB_HALT) != 0);
++	piano_reboot_begin((howto & RB_HALT) != 0, (howto & RB_PANIC) != 0);
+ #endif
+ 
+ 	lck_mtx_lock(&vm_swap_data_lock);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 3cd6fca..5609773 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -975,6 +975,7 @@ ml_read_psci_conduit(void)
+ #include <arm64/piano_pm.h>
+ #include "piano_guard_policy.h"
+ #include "piano_halt_policy.h"
++#include "piano_orderly_policy.h"
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1565,20 +1566,71 @@ piano_guard_healthy(uint64_t now)
+ 
+ /*
+  * reboot(2) has begun (bsd/kern/kern_shutdown.c reboot_kernel, once system_inshutdown is set): userland is torn down and nobody is
+- * left to finish it but the kernel. On 2026-12-01 one hung after launchd's reboot(2) (after four WindowServer restarts): the kernel
+- * ran on, the guard kept pinging the watchdog, and only the debug console's reset brought the tablet back; without that it waits for
+- * a long press of the power key. The guard now gives it piano-reboot-grace seconds (default 120) and then does what was asked
+- * itself: PSCI SYSTEM_RESET, or SYSTEM_OFF for a power-off, and stops pinging, so the watchdog bites within 32 s if the firmware
+- * refuses. The restart reason is left as it is (piano_restart_begin).
++ * left to finish it but the kernel. If the armed boot guard holds bootloader until its health decision, an orderly restart or
++ * power-off restores the restart reason to normal (after the milestone exec, never for RB_PANIC or piano-reset-to=bootloader)
++ * before starting the piano-reboot-grace watchdog deadline.
+  */
+-void piano_reboot_begin(int halt);
+-
+ void
+-piano_reboot_begin(int halt)
++piano_reboot_begin(int halt, int panic)
+ {
++	const uint64_t now = piano_guard_uptime_ns();
++	const uint64_t milestone = os_atomic_load(&piano_guard_milestone_ns, relaxed);
++	const char *why = NULL;
++	int err;
++
++	switch (piano_orderly_decide(piano_guard_state == PIANO_GUARD_ARMED,
++	    piano_guard_keep_reason, piano_guard_need_exec, milestone,
++	    panic != 0, piano_guard_reason)) {
++	case PIANO_ORDERLY_NONE:
++	case PIANO_ORDERLY_ALREADY_NORMAL:
++		piano_restart_begin("reboot(2)", 0);
++		break;
++	case PIANO_ORDERLY_NORMAL:
++		if (!piano_orderly_claim(&piano_restart_word)) {
++			printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms, but a restart began (%s) or a guard write "
++			    "is in flight: the restart reason is left as it is\n",
++			    halt ? "power-off" : "restart", now / NSEC_PER_MSEC, piano_restart_who);
++			piano_restart_begin("reboot(2)", 0);
++			break;
++		}
++		piano_restart_ns = now;
++		piano_restart_who = "reboot(2)";
++		err = piano_set_restart_reason(0, "piano-boot-guard");
++		piano_orderly_release(&piano_restart_word);
++		piano_guard_reason_err = err;
++		if (err == 0) {
++			piano_guard_reason = 0;
++		}
++		piano_guard_decided_ns = now;
++		piano_guard_state = PIANO_GUARD_HEALTHY;
++		if (err == 0) {
++			printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms after the exec of %s: restart reason normal\n",
++			    halt ? "power-off" : "restart",
++			    milestone != 0 ? (now - milestone) / NSEC_PER_MSEC : now / NSEC_PER_MSEC,
++			    milestone != 0 ? piano_guard_exec_name : "nothing (uptime)");
++		} else {
++			printf("piano-boot-guard: an orderly %s (reboot(2)): the restart reason write failed (%d): it stays %s\n",
++			    halt ? "power-off" : "restart", err, piano_guard_reason_name(piano_guard_reason));
++		}
++		break;
++	case PIANO_ORDERLY_PANIC:
++		why = "RB_PANIC";
++		break;
++	case PIANO_ORDERLY_KEEP:
++		why = "piano-reset-to";
++		break;
++	default:
++		why = "no exec of the milestone yet";
++		break;
++	}
++	if (why != NULL) {
++		printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms: %s, the restart reason stays %s\n",
++		    halt ? "power-off" : "restart", now / NSEC_PER_MSEC, why,
++		    piano_guard_reason_name(piano_guard_reason));
++		piano_restart_begin("reboot(2)", 0);
++	}
+ 	piano_reboot_halt = halt != 0;
+-	piano_reboot_ns = piano_guard_uptime_ns();
+-	piano_restart_begin("reboot(2)", 0);
++	piano_reboot_ns = now;
+ 	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
+ 	    piano_reboot_ns / NSEC_PER_MSEC, piano_reboot_halt ? "power-off" : "restart", piano_reboot_grace_s);
+ }
+diff --git a/osfmk/arm64/piano_orderly_policy.h b/osfmk/arm64/piano_orderly_policy.h
+new file mode 100644
+index 0000000..294cae8
+--- /dev/null
++++ b/osfmk/arm64/piano_orderly_policy.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * Boot guard decision on the orderly reboot(2) path (osfmk/arm64/machine_routines.c,
++ * piano_reboot_begin), written in plain inline C so host tests compile the same bytes.
++ */
++#ifndef PIANO_ORDERLY_POLICY_H
++#define PIANO_ORDERLY_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "piano_halt_policy.h"
++
++enum piano_orderly_action {
++	PIANO_ORDERLY_NONE = 0,         /* guard is not armed */
++	PIANO_ORDERLY_NORMAL,           /* restore restart reason to normal (0) */
++	PIANO_ORDERLY_ALREADY_NORMAL,   /* restart reason is already normal (0) */
++	PIANO_ORDERLY_PANIC,            /* RB_PANIC: keep current restart reason */
++	PIANO_ORDERLY_KEEP,             /* piano-reset-to=bootloader keeps bootloader */
++	PIANO_ORDERLY_NO_MILESTONE,     /* milestone exec not seen yet */
++};
++
++/*
++ * Decide whether an orderly reboot(2) under an armed boot guard should restore
++ * the PMIC restart reason to normal (0). If piano-reset-to=normal already set
++ * current_reason == 0 at boot, no extra SPMI write is needed.
++ */
++static inline enum piano_orderly_action
++piano_orderly_decide(bool armed, bool keep_reason, bool need_exec,
++    uint64_t milestone_ns, bool panic, int current_reason)
++{
++	if (!armed) {
++		return PIANO_ORDERLY_NONE;
++	}
++	if (panic) {
++		return PIANO_ORDERLY_PANIC;
++	}
++	if (keep_reason) {
++		return PIANO_ORDERLY_KEEP;
++	}
++	if (current_reason == 0) {
++		return PIANO_ORDERLY_ALREADY_NORMAL;
++	}
++	if (need_exec && milestone_ns == 0) {
++		return PIANO_ORDERLY_NO_MILESTONE;
++	}
++	return PIANO_ORDERLY_NORMAL;
++}
++
++static inline bool
++piano_orderly_claim(uint32_t *word)
++{
++	return piano_restart_guard_enter(word);
++}
++
++static inline void
++piano_orderly_release(uint32_t *word)
++{
++	(void)piano_restart_mark(word);
++	piano_restart_guard_leave(word);
++}
++
++#endif /* PIANO_ORDERLY_POLICY_H */
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 624c067..02f3f97 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -80,6 +80,7 @@ size_t piano_boot_guard_format(char *buf, size_t len);
+  */
+ void piano_restart_begin(const char *who, int wait);
+ int piano_restart_started(void);
++void piano_reboot_begin(int halt, int panic);
+ /* k27 0069: piano-psci-halt, PE_halt_restart through PSCI; machdep.piano_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int piano_psci_halt_get(void);
+ int piano_psci_halt_set(int on);

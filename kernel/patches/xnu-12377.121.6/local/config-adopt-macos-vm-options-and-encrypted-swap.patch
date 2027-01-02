@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0800
+Subject: [PATCH] config: adopt macOS VM options and encrypted swap in
+ MASTER.arm64.bcm2837
+
+MASTER.arm64.bcm2837 started from MASTER.arm64.iPhoneOS and kept its
+iOS VM_BASE: jetsam, freeze, vps_dynamic_prio, phantom_cache,
+config_secluded_memory, config_cs_validation_bitmap and
+config_map_ranges, without encrypted_swap.
+
+With macOS desktop swap enabled (vm_compressor=4), that iOS VM_BASE
+breaks three desktop behaviors:
+
+1. ENCRYPTED_SWAP is compiled out: vm_swap_encrypt() / vm_swap_decrypt()
+   and swap_crypt_initialize() do not exist in the kernel, so compressed
+   pages are written to /System/Volumes/VM/swapfile* in plaintext while
+   macx_swapinfo() still reports "(encrypted)" to sysctl vm.swapusage.
+   Under CONFIG_FREEZE, vm_swapfile_preallocate() only sets iOS
+   PROTECTION_CLASS_C, which has no SEP backing here.
+2. CONFIG_JETSAM leaves ~170 iOS-only jetsam and pageout paths active
+   beyond the two vm_pageout.c blocks gated earlier: percentage-based
+   page-shortage thresholds trigger idle/hiwater/aggressive/top-process
+   kills while swap is still available, vm_compressor_low_on_space()
+   clears should_swap instead of spilling to disk, and external-page
+   starvation triggers jetsam kills instead of forcing anonymous pageout.
+3. CONFIG_FREEZE adds vm_swap_get_max_configured_space() on top of
+   compressor_pool_size in vm_compressor_set_size(), which bloated the
+   compressor KVA reservation and forced VM_MAX_SWAP_FILE_NUM down to 5.
+
+VM policy and swap encryption are operating system policy, not
+properties of the SoC. Take VM_BASE directly from MASTER.arm64.MacOSX:
+enable encrypted_swap (which uses ephemeral per-boot 256-bit keys via
+corecrypto AES-XTS with no SEP dependency) and drop the iOS-only VM
+options. Guard the port-added compressor_is_thrashing stub in
+vm_compressor.c with #if CONFIG_JETSAM so it compiles cleanly without
+-Wunused-variable once CONFIG_JETSAM is disabled.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index ac6d2de..8aaf894 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -14,8 +14,8 @@
+ #  BCM2837 (non-Apple ARMv8 SoC) configuration: MASTER.arm64.iPhoneOS of
+ #  this release without the Apple CPU counters (Apple PMU registers) and
+ #  without paravirtualization. Resource sizing follows arm64.MacOSX. It keeps the PPL-era pmap (config_pmap_ppl);
+-#  doconf is never given -sptm or -exclaves for this SoC. The code signing and security options are
+-#  those of arm64.MacOSX: they are operating system policy, not properties of the SoC.
++#  doconf is never given -sptm or -exclaves for this SoC. The code signing, security and VM options
++#  are those of arm64.MacOSX: they are operating system policy, not properties of the SoC.
+ #
+ ######################################################################
+ #
+@@ -89,7 +89,7 @@
+ #  VM_EXTRA =       [ ]
+ #  VM_EXTRA_DEV =   [ ]
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index f57713e..5666b8b 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2860,7 +2860,9 @@ compressor_needs_to_swap()
+ 	/*
+ 	 * Thrashing detection disabled.
+ 	 */
++#if CONFIG_JETSAM
+ 	bool compressor_is_thrashing = false; /* port: still read after the label below */
++#endif /* CONFIG_JETSAM */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
+ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();

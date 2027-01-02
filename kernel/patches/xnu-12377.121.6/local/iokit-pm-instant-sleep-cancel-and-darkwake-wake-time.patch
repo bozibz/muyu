@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 29 Dec 2026 15:10:00 +0800
+Subject: [PATCH] iokit/pm: instant sleep-cancel and darkwake wake-time
+ tracking
+
+Port four IOKit PM sleep-cancel and darkwake wake-time fixes (from
+Snapdragon8Elite-Hackintosh v0.7.6.1 467ef50 k27/patches/k273/0032, MIT):
+
+- Update gIOLastWakeAbsTime in IOPMrootDomain::systemDidNotSleep() so
+  cancelled sleeps and darkwake exits advance kern.wake_abs_time.
+- Track gPianoToldKernelWillSleep across handleOurPowerChangeStart(),
+  systemMessageFilter(), and tellChangeUp(ON_STATE) so kernel priority
+  clients that already received kIOMessageSystemWillSleep still receive
+  kIOMessageSystemWillPowerOn / kIOMessageSystemHasPoweredOn on cancel.
+- Handle callPlatformFunction("piano-sleep-cancel") NotReady (case 2)
+  on gIOPMWorkLoop via runActionBlock() to abort pre-sleep/darkwake
+  transitions (cancelIdlePowerDown, sustain full wake, reportUserInput).
+- Unconditionally call stop_ack_timer() and cleanClientResponses(false)
+  in IOService::handleCancelIdlePowerDown() so cancellation completes
+  immediately without waiting for pending ack timers.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ iokit/Kernel/IOPMrootDomain.cpp | 55 +++++++++++++++++++++++++--------
+ iokit/Kernel/IOServicePM.cpp    | 10 ++----
+ 2 files changed, 45 insertions(+), 20 deletions(-)
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 398c9a6..0716f73 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3957,6 +3957,9 @@ IOPMrootDomain::systemDidNotSleep( void )
+ 	preventTransitionToUserActive(false);
+ 	IOService::setAdvisoryTickleEnable( true );
+ 	idleSleepRevertible = true;
++	clock_get_uptime(&gIOLastWakeAbsTime);
++	IOLog("IOPMrootDomain: systemDidNotSleep updated gIOLastWakeAbsTime=%llu\n",
++	    (unsigned long long) gIOLastWakeAbsTime);
+ 
+ 	// After idle revert and cancel, send a did-change message to powerd
+ 	// to balance the previous will-change message. Kernel clients do not
+@@ -4016,6 +4019,8 @@ IOPMrootDomain::tellNoChangeDown( unsigned long stateNum )
+ // type to the client or application being notified.
+ //******************************************************************************
+ 
++static bool gPianoToldKernelWillSleep = false;
++
+ void
+ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ {
+@@ -4036,23 +4041,18 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ 			NULL, NULL, NULL);
+ 
+ 		if (getPowerState() == ON_STATE) {
+-			// Sleep was cancelled by idle cancel or revert
+-			if (!CAP_CURRENT(kIOPMSystemCapabilityGraphics)) {
+-				// rdar://problem/50363791
+-				// If system is in dark wake and sleep is cancelled, do not
+-				// send SystemWillPowerOn/HasPoweredOn messages to kernel
+-				// priority clients. They haven't yet seen a SystemWillSleep
+-				// message before the cancellation. So make sure the kernel
+-				// client bit is cleared in _systemMessageClientMask before
+-				// invoking the tellClients() below. This bit may have been
+-				// set by handleOurPowerChangeStart() anticipating a successful
+-				// sleep and setting the filter mask ahead of time allows the
+-				// SystemWillSleep message to go through.
++			// Sleep was cancelled by idle cancel or revert. Only mask out kernel
++			// priority clients if tellChangeDown2 has NOT already dispatched
++			// kIOMessageSystemWillSleep to them (rdar://problem/50363791).
++			if (!gPianoToldKernelWillSleep) {
+ 				_systemMessageClientMask &= ~kSystemMessageClientKernel;
+ 			}
++			gPianoToldKernelWillSleep = false;
+ 
+ 			systemDidNotSleep();
+ 			tellClients( kIOMessageSystemWillPowerOn );
++		} else {
++			gPianoToldKernelWillSleep = false;
+ 		}
+ 
+ 		tracePoint( kIOPMTracePointWakeApplications );
+@@ -6753,6 +6753,7 @@ IOPMrootDomain::handleOurPowerChangeStart(
+ 		// Beginning of a system sleep transition.
+ 		// Cancellation is still possible.
+ 		tracePoint( kIOPMTracePointSleepStarted );
++		gPianoToldKernelWillSleep = false;
+ 
+ 		_systemMessageClientMask = kSystemMessageClientAll;
+ 		if ((_currentCapability & kIOPMSystemCapabilityGraphics) == 0) {
+@@ -7654,6 +7655,10 @@ IOPMrootDomain::systemMessageFilter(
+ 
+ 		// Check sleep/wake message ordering
+ 		if (allow) {
++			if (context->notifyType == kNotifyPriority &&
++			    context->messageType == kIOMessageSystemWillSleep) {
++				gPianoToldKernelWillSleep = true;
++			}
+ 			if (context->messageType == kIOMessageSystemWillSleep ||
+ 			    context->messageType == kIOMessageSystemWillPowerOn ||
+ 			    context->messageType == kIOMessageSystemHasPoweredOn) {
+@@ -10063,7 +10068,31 @@ IOPMrootDomain::callPlatformFunction(
+ 		switch (piano_s2idle_cancel((const char *) param1, (const char *) param2)) {
+ 		case 0: return kIOReturnSuccess;
+ 		case 1: return kIOReturnUnsupported;
+-		case 2: return kIOReturnNotReady;
++		case 2:
++			if (!gIOPMWorkLoop) {
++				return kIOReturnNotReady;
++			}
++			return gIOPMWorkLoop->runActionBlock(^IOReturn (void) {
++				if (piano_sleep_enabled() &&
++				    (_systemTransitionType == kSystemTransitionSleep ||
++				     (_systemTransitionType == kSystemTransitionCapability &&
++				      (_pendingCapability & kIOPMSystemCapabilityGraphics) == 0) ||
++				     systemDarkWake ||
++				     !CAP_CURRENT(kIOPMSystemCapabilityGraphics)) &&
++				    (lastSleepReason == kIOPMSleepReasonSoftware ||
++				     lastSleepReason == kIOPMSleepReasonIdle ||
++				     lastSleepReason == 0)) {
++					clock_get_uptime(&gIOLastWakeAbsTime);
++					IOLog("IOPMrootDomain: piano-sleep-cancel aborting pre-sleep/darkwake (trans=%u dw=%d reason=%u cap=%x->%x wake_abs=%llu)\n",
++					    _systemTransitionType, systemDarkWake ? 1 : 0, lastSleepReason, _currentCapability, _pendingCapability,
++					    (unsigned long long) gIOLastWakeAbsTime);
++					cancelIdlePowerDown(this);
++					changePowerStateWithOverrideTo(getRUN_STATE(), kCPSReasonSustainFullWake);
++					reportUserInput();
++					return kIOReturnSuccess;
++				}
++				return kIOReturnNotReady;
++			});
+ 		default: return kIOReturnBusy;
+ 		}
+ 	}
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index 3660f16..87b74d9 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -7384,13 +7384,9 @@ IOService::handleCancelIdlePowerDown( void )
+ 		PM_LOG2("%s: cancel from machine state %d\n",
+ 		    getName(), fMachineState);
+ 		fDoNotPowerDown = true;
+-		// Stop waiting for app replys.
+-		if ((fMachineState == kIOPM_OurChangeTellPriorityClientsPowerDown) ||
+-		    (fMachineState == kIOPM_OurChangeTellUserPMPolicyPowerDown) ||
+-		    (fMachineState == kIOPM_SyncTellPriorityClientsPowerDown) ||
+-		    (fMachineState == kIOPM_SyncTellClientsPowerDown)) {
+-			cleanClientResponses(false);
+-		}
++		// Stop ack timer and pending app/client replies so cancellation completes immediately.
++		stop_ack_timer();
++		cleanClientResponses(false);
+ 		more = true;
+ 	}
+ 	return more;

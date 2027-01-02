@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 15 Dec 2026 15:35:00 +0800
+Subject: [PATCH] arm64: support SM8635 PSCI power-down cpuidle and safe LLCC defaults
+
+Replace SM8750 retention idle states in piano_pm_policy.h / piano_pm.c with
+SM8635 (muyu) live-DT PSCI idle states:
+  level 1: pc      (0x40000003, per-CPU power-down)
+  level 2: rail-pc (0x40000004, per-CPU power-down)
+  level 3: l3-off  (0x41000044, all-CPU domain idle, no CX collapse)
+
+Ensure clean_dcache() + ICC_* save/pd_pending state flush runs for every
+PIANO_PM_POWER_DOWN entry (so warm-reset resumes cleanly via LowResetVectorBase
+-> arm_init_idle_cpu -> piano_cpuidle_reset_resume), and set SM8635 LLCC
+broadcast/TRP_ATTR defaults with piano_llcc_early = 0 so SM8750 LLCC v6 writes
+never fire on SM8635.
+
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 0000000..1111111 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -50,6 +50,7 @@
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_topology.h>
+ #include <arm/machine_routines.h>
++#include <arm/caches_internal.h>
+ #include <arm/rtclock.h>
+ #include <arm64/proc_reg.h>
+ #include <pexpert/pexpert.h>
+@@ -734,14 +735,14 @@
+  * TRP_ATTR0 (reserved ways) at 0x41000 + 64 n and TRP_ATTR1 (bonus ways) at +8, through the broadcast base 0x26800000;
+  * ISLAND1 is SCID 12 and needs reserved ways 0x7fffffff and no bonus ways. Read only.
+  */
+-#define PIANO_LLCC_BROADCAST    0x26800000ULL
+-#define PIANO_LLCC_TRP_ATTR     0x41000ULL
++#define PIANO_LLCC_BROADCAST    0x25800000ULL
++#define PIANO_LLCC_TRP_ATTR     0x21000ULL
+ #define PIANO_LLCC_ISLAND1      12
+ 
+ static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+ static uint32_t piano_llcc_res, piano_llcc_bonus;
+ static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+-static uint32_t piano_llcc_early = 1; /* pre-ADSP SCID 12 reservation at EARLY_BOOT; piano-llcc-early=0 skips it */
++static uint32_t piano_llcc_early = 0; /* SM8635: skip SM8750 v6 pre-ADSP SCID 12 programming by default */
+ static bool piano_llcc_early_programmed;
+ static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
+ 
+@@ -1044,15 +1045,8 @@
+ 	}
+ 	os_atomic_store(&piano_idle_until[cpu], until, relaxed);
+ 	p.idle = os_atomic_or_orig(&piano_idle_mask, 1u << cpu, acq_rel) | (1u << cpu);
+-	if (max >= 2 && (p.idle & p.cluster_mask) == p.cluster_mask) {
+-		p.cluster_until = piano_domain_until(p.cluster_mask);
+-		if (max >= 3 && (p.idle & p.all_mask) == p.all_mask) {
+-			p.all_until = piano_domain_until(p.all_mask);
+-		}
+-	}
+-	if (max >= 3 && piano_llcc_live) {
+-		/* k27 0064: the island read at the ss3 decision itself, and only there */
+-		return piano_pm_pick_domain_island(&p, param, piano_llcc_island_cb, NULL);
++	if (max >= 3 && (p.idle & p.all_mask) == p.all_mask) {
++		p.all_until = piano_domain_until(p.all_mask);
+ 	}
+ 	return piano_pm_pick_domain(&p, param);
+ }
+@@ -1065,10 +1059,13 @@
+ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0, bool allow_pd)
+ {
+ 	const int cpu = cdp->cpu_number;
+-	if (level > 0) {
++	if (level > 0 && (allow_pd || (power_state & PIANO_PM_POWER_DOWN) == 0)) {
+ 		uint32_t param = power_state;
+ 		if (allow_pd && piano_cpuidle_pd && level == 1) {
+ 			param |= PIANO_PM_POWER_DOWN;
++		}
++		const bool is_pd = allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0);
++		if (is_pd) {
+ 			pc->icc_pmr = __builtin_arm_rsr64(ICC_PMR_EL1);
+ 			pc->icc_bpr1 = __builtin_arm_rsr64(ICC_BPR1_EL1);
+ 			pc->icc_ctlr = __builtin_arm_rsr64(ICC_CTLR_EL1);
+@@ -1077,6 +1074,7 @@
+ 			pc->pd_level = (uint32_t)level;
+ 			pc->pd_t0 = t0;
+ 			pc->pd_pending = 1;
++			clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
+ 			__builtin_arm_dsb(DSB_SY);
+ 		}
+ 		uint64_t called = piano_counter();
+@@ -1085,8 +1083,18 @@
+ 			/* OSI: a CPU of the domain was not suspended after all; this CPU's own state instead */
+ 			pc->denied[level]++;
+ 			level = 1;
++			param = pc->table[1].param;
++			if (allow_pd && piano_cpuidle_pd) {
++				param |= PIANO_PM_POWER_DOWN;
++			}
++			if (allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0)) {
++				pc->pd_level = 1;
++				pc->pd_pending = 1;
++				clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
++				__builtin_arm_dsb(DSB_SY);
++			}
+ 			called = piano_counter();
+-			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, pc->table[1].param, piano_resume_pa, (uint64_t)cpu);
++			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 		}
+ 		pc->pd_pending = 0;
+ 		os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+@@ -1112,6 +1120,7 @@
+ 			pc->quick[level] = 0;
+ 		}
+ 	} else {
++		level = 0;
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
+@@ -1243,7 +1252,8 @@
+ 		denied += pc->denied[l];
+ 	}
+ 	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, " (denied %llu, rejected %llu, last error %lld%s%s%s", denied, rejected,
+-	    pc->last_error, pc->disabled[1] ? ", ret off" : "", pc->disabled[2] ? ", cl5 off" : "", pc->disabled[3] ? ", ss3 off" : "");
++	    pc->last_error, pc->disabled[1] ? ", pc off" : "", pc->disabled[2] ? ", rail-pc off" : "", pc->disabled[3] ? ", l3-off off" : "");
++	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "%s%s", pc->disabled[4] ? ", cx-ret off" : "", pc->disabled[5] ? ", llcc-off off" : "");
+ 	if (pc->reset_resumes) {
+ 		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ", %llu through the reset vector", pc->reset_resumes);
+ 	}
+@@ -1329,7 +1338,7 @@
+ 	piano_quick_ticks = __builtin_arm_rsr64("CNTFRQ_EL0") / 100000;
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("piano-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+-	if (deepest < 2 || piano_osi || piano_osi_result != 1 || pc_mode == 1) {
++	if (deepest < 3 || piano_osi || piano_osi_result != 1 || pc_mode == 1) {
+ 		return;
+ 	}
+ 	if (!piano_pm_osi_supported(piano_psci_suspend_features) || piano_psci_set_mode < 0) {
+@@ -1358,7 +1367,7 @@
+ 		return;
+ 	}
+ 	piano_pm_probe();
+-	if (probe != 0 || level >= 3) {
++	if (probe != 0) {
+ 		(void)piano_llcc_island_ok();
+ 	}
+ 	piano_llcc_live_init();   /* k27 0064 */
+@@ -1371,15 +1380,6 @@
+ 	}
+ 	if (level > PIANO_IDLE_LEVELS - 1) {
+ 		level = PIANO_IDLE_LEVELS - 1;
+-	}
+-	if (level == 3 && !piano_llcc_island_ok()) {
+-		if (piano_llcc_live) {
+-			printf("piano-cpuidle: level 3 with the LLCC island slice not reserved now: ss3 waits for it (read at each ss3 decision, "
+-			    "piano-llcc-island-live=1)\n");
+-		} else {
+-			level = 2;
+-			printf("piano-cpuidle: level 3 refused (the LLCC island slice is not reserved): level 2\n");
+-		}
+ 	}
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
+@@ -1388,8 +1388,9 @@
+ 	piano_cpuidle_max = (int)level;
+ 	os_atomic_store(&piano_cpuidle_cur, (int)level, relaxed);
+-	printf("piano-cpuidle: level %u (%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
+-	    level, "ret", level >= 2 ? ", cl5" : "", level >= 3 ? ", ss3" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
+-	    piano_cpuidle_pd ? "; ret requested as power-down (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
++	printf("piano-cpuidle: level %u (%s%s%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
++	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "",
++	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
++	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
+ 	__builtin_arm_dmb(DMB_ISH);
+ 	piano_cpuidle_on = true;
+ 	if (piano_cpuidle_period != 0) {
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index 0000000..1111111 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -16,18 +16,20 @@
+ 	uint32_t    entry_us, exit_us, residency_us;
+ };
+ 
+-/* piano's states (its Linux DT, idle-states and domain-idle-states): cores 0-5 (E) and cores 6-7 (P). */
++/* SM8635 (muyu) states from live DT: cores 0-2 (E) and cores 3-7 (P/X).
++ * pc (0x40000003) and rail-pc (0x40000004) are per-CPU power-down states (StateType bit 30 set);
++ * l3-off (0x41000044) is an all-CPU domain idle state (CX remains on). */
+ static const struct piano_pm_state piano_pm_states_e[PIANO_PM_LEVELS] = {
+-	{ "wfi", 0, 0, 0, 0 },
+-	{ "ret", 0x00000004, 93, 129, 560 },
+-	{ "cl5", 0x01000054, 2150, 1983, 9144 },
+-	{ "ss3", 0x0200c354, 2800, 4400, 10150 },
++	{ "wfi",     0,          0,   0,    0 },
++	{ "pc",      0x40000003, 250, 900,  3200 },
++	{ "rail-pc", 0x40000004, 550, 750,  6700 },
++	{ "l3-off",  0x41000044, 750, 2350, 9144 },
+ };
+ static const struct piano_pm_state piano_pm_states_p[PIANO_PM_LEVELS] = {
+-	{ "wfi", 0, 0, 0, 0 },
+-	{ "ret", 0x00000004, 172, 130, 686 },
+-	{ "cl5", 0x01000054, 2150, 1983, 9144 },
+-	{ "ss3", 0x0200c354, 2800, 4400, 10150 },
++	{ "wfi",     0,          0,   0,    0 },
++	{ "pc",      0x40000003, 400, 1100, 4011 },
++	{ "rail-pc", 0x40000004, 550, 1050, 7951 },
++	{ "l3-off",  0x41000044, 750, 2350, 9144 },
+ };
+ 
+ #define PIANO_PM_POWER_DOWN     (1u << 30)  /* StateType in the extended format */
+@@ -66,12 +68,12 @@
+ piano_pm_pick_domain(const struct piano_pm_pick *p, uint32_t *param)
+ {
+ 	*param = p->table[1].param;
+-	if (p->max < 2 || (p->idle & p->cluster_mask) != p->cluster_mask || p->disabled[2] || p->table[2].exit_us > p->latency_us ||
+-	    !piano_pm_fits(p->now, p->cluster_until, p->residency[2])) {
++	if (p->max < 2 || p->disabled[2] || p->table[2].exit_us > p->latency_us ||
++	    !piano_pm_fits(p->now, p->until, p->residency[2])) {
+ 		return 1;
+ 	}
+ 	*param = p->table[2].param;
+-	if (p->max < 3 || !p->ss3_ok || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
++	if (p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
+ 	    p->table[3].exit_us > p->latency_us || !piano_pm_fits(p->now, p->all_until, p->residency[3])) {
+ 		return 2;
+ 	}
+@@ -86,11 +88,11 @@
+ 	return features >= 0 && (features & 1) != 0;
+ }
+ 
+-/* The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it: reserved ways 0x7fffffff, no bonus ways. */
++/* The LLCC ISLAND1 slice (SCID 12) on SM8635 (13 ways): reserved ways 0x1fff, no bonus ways. */
+ static inline bool
+ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ {
+-	return reserved_ways == 0x7fffffffu && bonus_ways == 0;
++	return reserved_ways == 0x1fffu && bonus_ways == 0;
+ }
+ 
+ /* ---- k27 0062: the wake sources ---- */
+-- 
+2.43.0

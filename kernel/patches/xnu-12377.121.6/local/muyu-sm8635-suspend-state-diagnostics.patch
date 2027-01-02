@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: report DRV2 controls and subsystem sleep boundaries
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -894,7 +894,17 @@
+ static struct piano_ddr_stats_snap piano_ddr_stats_entry, piano_ddr_stats_wake;
+ static bool piano_smem_absent_logged;
+ 
+-/* Read back actual APPS DRV2 SLEEP/WAKE TCS slots (sm8750.dtsi apps_rsc@16500000 drv-2) with IRQs off. */
++/* SM8635 apps_rsc@17a00000 DRV-2. The stock v3.0 offset table puts
++ * CMD_WAIT_FOR_CMPL at +0x20. Diagnostics never program the controller. */
++#define PIANO_RSC_CMD_WAIT_FOR_CMPL 0x20u
++struct piano_vote_control {
++	uint32_t enable, wait, control, response, invalid;
++};
++static struct piano_vote_control piano_vote_controls[PIANO_RPMH_FAST_PATH_TCS_BASE];
++static char piano_vote_smem[2][PIANO_SMEM_SUBSYS_COUNT][48];
++static char piano_vote_loop[128];
++
++/* Read back APPS DRV2 SLEEP/WAKE slots with IRQs off. */
+ static void
+ piano_rpmh_capture_snap_irqs_off(void)
+ {
+@@ -905,6 +915,14 @@
+ 	if (piano_rsc_drv2 != NULL) {
+ 		for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
+ 			const uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++			struct piano_vote_control *ctrl = NULL;
++			if (piano_sleep_vx && t < PIANO_RPMH_FAST_PATH_TCS_BASE) {
++				ctrl = &piano_vote_controls[t];
++				ctrl->enable = en;
++				ctrl->wait = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_CMD_WAIT_FOR_CMPL));
++				ctrl->control = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL));
++				ctrl->response = ctrl->invalid = 0;
++			}
+ 			if (en == 0u) {
+ 				continue;
+ 			}
+@@ -913,6 +931,15 @@
+ 			for (uint32_t idx = 0u; idx < piano_rpmh_ncpt; idx++) {
+ 				if ((en & (1u << idx)) == 0u) {
+ 					continue;
++				}
++				if (ctrl != NULL) {
++					const uint32_t id = piano_rsc_rd32(piano_tcs_cmd_off(t, idx, PIANO_RSC_TCS_CMD_MSGID));
++					if (id & PIANO_RSC_CMD_MSGID_RESP) {
++						ctrl->response |= 1u << idx;
++					}
++					if ((id & ~PIANO_RSC_CMD_MSGID_RESP) != (PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE)) {
++						ctrl->invalid |= 1u << idx;
++					}
+ 				}
+ 				const uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, idx, PIANO_RSC_TCS_CMD_ADDR));
+ 				const uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, idx, PIANO_RSC_TCS_CMD_DATA));
+@@ -952,8 +979,8 @@
+ 	printf("%s\n", line);
+ }
+ 
+-/* Only publish a completed wake. No new MMIO or allocation in the suspend
+- * path. A contended reader cannot delay resume; check the suspend number. */
++/* Only publish a completed wake. A contended reader cannot delay resume;
++ * check the suspend number. Formatting never runs in the frozen CPU loop. */
+ static _Atomic uint32_t piano_votes_busy;
+ static char piano_votes_text[16384];
+ 
+@@ -1000,9 +1027,26 @@
+ 		return;
+ 	}
+ 	size_t used = 0;
+-	char line[96];
++	char line[160];
+ 	(void)snprintf(line, sizeof(line), "suspend=%u drv2=%u", n, piano_rsc_drv2 != NULL ? 1u : 0u);
+ 	piano_votes_append(&used, line);
++	if (piano_rsc_drv2 != NULL) {
++		for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_FAST_PATH_TCS_BASE; t++) {
++			const struct piano_vote_control *v = &piano_vote_controls[t];
++			(void)snprintf(line, sizeof(line), "tcs%u enable=%#x wait=%#x control=%#x response=%#x invalid=%#x",
++			    t, v->enable, v->wait, v->control, v->response, v->invalid);
++			piano_votes_append(&used, line);
++		}
++	}
++	piano_votes_append(&used, piano_vote_loop);
++	for (unsigned edge = 0; edge < 2; edge++) {
++		for (unsigned i = 0; i < PIANO_SMEM_SUBSYS_COUNT; i++) {
++			if (piano_vote_smem[edge][i][0]) {
++				(void)snprintf(line, sizeof(line), "smem %s %s", edge ? "wake" : "entry", piano_vote_smem[edge][i]);
++				piano_votes_append(&used, line);
++			}
++		}
++	}
+ 	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, n, piano_votes_append, &used);
+ 	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, n, piano_votes_append, &used);
+ 	(void)piano_sys_pm_vx_emit_log(&piano_sys_pm_vx_snap, "wake", piano_votes_append, &used);
+@@ -4174,6 +4218,19 @@
+ 		}
+ 	}
+ 
++	/* Reuse the two existing SMEM observations immediately outside CPU park.
++	 * Clear unused rows on every pass, including absent partitions. */
++	if (piano_sleep_vx) {
++		const unsigned edge = strcmp(when, "wake") == 0;
++		for (unsigned i = 0; i < PIANO_SMEM_SUBSYS_COUNT; i++) {
++			strlcpy(piano_vote_smem[edge][i], i < item_cnt ? items[i] : "", sizeof(piano_vote_smem[edge][i]));
++		}
++		if (edge) {
++			(void)snprintf(piano_vote_loop, sizeof(piano_vote_loop),
++			    "loop polls=%llu ipis=%llu spurious=%llu ipcc=%llu",
++			    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious, piano_sleep_last_ipcc);
++		}
++	}
+ 	piano_rpmh_emit_sleep_status(n, when, rpmh, items, item_cnt, fallback, piano_rpmh_emit_printf, NULL);
+ 	if (!piano_smem_absent_logged) {
+ 		piano_smem_absent_logged = true;

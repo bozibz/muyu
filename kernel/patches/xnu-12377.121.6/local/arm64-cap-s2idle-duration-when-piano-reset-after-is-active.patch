@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 01:47:00 +0800
+Subject: [PATCH] arm64: cap s2idle duration when piano-reset-after is active
+
+Unattended RAM-boot runs pass piano-reset-after=N whose thread_call is
+frozen during s2idle while piano_s2idle_loop continues pinging the
+watchdog. Apply the same 30-second default sleep ceiling as
+piano-sleep-test whenever piano-reset-after is nonzero and
+piano-sleep-max is unset; installed runs (--reset-after 0) keep
+unlimited s2idle sleep.
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index ba4a170..8b08979 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1765,7 +1765,9 @@ piano_sleep_init(void)
+ 	} else if (piano_sleep_poll_ms > 1000) {
+ 		piano_sleep_poll_ms = 1000;
+ 	}
+-	if (piano_sleep_test_s != 0 && piano_sleep_max_s == 0) {
++	uint32_t reset_after = 0;
++	if (piano_sleep_max_s == 0 && (piano_sleep_test_s != 0 ||
++	    (PE_parse_boot_argn("piano-reset-after", &reset_after, sizeof(reset_after)) && reset_after != 0))) {
+ 		piano_sleep_max_s = 30;                   /* an unattended test always comes back */
+ 	}
+ 	piano_pm_probe();

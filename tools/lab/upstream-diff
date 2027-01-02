@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Show what upstream changed in an imported tree since the revision its ORIGIN.toml records, or merge it.
+
+  tools/lab/upstream-diff MODULE [COMMIT] [--apply] [--repo CLONE]
+
+MODULE is a directory holding an ORIGIN.toml (drivers/soc/usb/host/PianoDwc3), or the end of its path when
+only one tree ends so (crypto, PianoDwc3). COMMIT is the upstream revision to compare with, by default the
+upstream default branch. Adopted from erhai (onepluspad-2pro-macos) tools/upstream-diff and extended to
+scan drivers/, userland/, image/, and tools/ as well as [files] rename maps used by this repository.
+--apply merges three-way into the working tree and index (git apply --3way) and records COMMIT in ORIGIN.toml;
+conflicts are left marked for review. Upstream revisions are fetched from ORIGIN.toml url, or read from --repo.
+"""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+SEARCH_ROOTS = ("drivers", "userland", "image", "tools")
+
+
+def git(cwd, *args, **kwargs):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, **kwargs).stdout
+
+
+def find_tree(name):
+    name = name.strip("/")
+    trees = sorted(
+        p.parent.relative_to(ROOT).as_posix()
+        for top in SEARCH_ROOTS
+        if (ROOT / top).is_dir()
+        for p in ROOT.glob(top + "/**/ORIGIN.toml")
+    )
+    found = [t for t in trees if t == name or t.endswith("/" + name)]
+    if len(found) != 1:
+        sys.exit(f"upstream-diff: {name} names {len(found)} imported trees; trees: {', '.join(trees)}")
+    return found[0]
+
+
+def rewrite_patch_paths(patch_bytes: bytes, tree: str, file_map: dict[str, str]) -> bytes:
+    """Rewrite upstream paths in a git diff to local paths when ORIGIN.toml defines [files]."""
+    if not file_map:
+        return patch_bytes
+    rev_map = {up: local for local, up in file_map.items()}
+    out_lines = []
+    for line in patch_bytes.splitlines(keepends=True):
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError:
+            out_lines.append(line)
+            continue
+        for prefix in ("diff --git ", "--- ", "+++ "):
+            if text.startswith(prefix):
+                for up_path, local_path in rev_map.items():
+                    text = text.replace(f"a/{tree}/{up_path}", f"a/{tree}/{local_path}")
+                    text = text.replace(f"b/{tree}/{up_path}", f"b/{tree}/{local_path}")
+                break
+        out_lines.append(text.encode("utf-8"))
+    return b"".join(out_lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("module")
+    parser.add_argument("commit", nargs="?", default="HEAD")
+    parser.add_argument("--apply", action="store_true", help="merge the change into the tree and record COMMIT")
+    parser.add_argument("--repo", type=Path, help="a local clone of the upstream repository")
+    args = parser.parse_intermixed_args()
+    tree = find_tree(args.module)
+    origin_file = ROOT / tree / "ORIGIN.toml"
+    origin = tomllib.loads(origin_file.read_text(encoding="utf-8"))
+    if "url" not in origin or "commit" not in origin or "paths" not in origin:
+        sys.exit(f"upstream-diff: {origin_file.relative_to(ROOT)} lacks url/commit/paths for diffing")
+    repo = args.repo
+    if repo is None:
+        # A bare cache beside this repository's objects, so the fetch leaves the repository itself unchanged.
+        repo = Path(git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir", text=True).strip())
+        repo = repo / "upstream" / re.sub(r"\W+", "-", origin["url"])
+        if not repo.is_dir():
+            git(ROOT, "init", "-q", "--bare", repo)
+        for rev in (origin["commit"], args.commit):
+            git(repo, "fetch", "-q", "--depth=1", origin["url"], rev)
+        args.commit = "FETCH_HEAD"
+    new = git(repo, "rev-parse", "--verify", args.commit + "^{commit}", text=True).strip()
+    patch = b""
+    file_map = origin.get("files") if isinstance(origin.get("files"), dict) else {}
+    for path in origin["paths"]:
+        relative = ["--relative=package"] if path.startswith("package/") and not file_map else []
+        chunk = git(
+            repo,
+            "diff",
+            "--binary",
+            "--full-index",
+            *relative,
+            f"--src-prefix=a/{tree}/",
+            f"--dst-prefix=b/{tree}/",
+            origin["commit"],
+            new,
+            "--",
+            path,
+        )
+        patch += rewrite_patch_paths(chunk, tree, file_map)
+    if not args.apply:
+        print(f"# {tree}: upstream {origin['commit'][:12]}..{new[:12]}", flush=True)
+        if patch:
+            sys.stdout.buffer.write(git(ROOT, "apply", "--stat", input=patch) + b"\n" + patch)
+        return
+    if patch:
+        result = subprocess.run(["git", "-C", str(ROOT), "apply", "--3way", "--index"], input=patch)
+        if result.returncode:
+            sys.exit(
+                f"upstream-diff: conflicts in {tree}; resolve the marked files, then set "
+                f'commit = "{new}" in {tree}/ORIGIN.toml'
+            )
+    text = re.sub(r'(?m)^commit = "[0-9a-f]+"$', f'commit = "{new}"', origin_file.read_text(encoding="utf-8"))
+    origin_file.write_text(text, encoding="utf-8")
+    git(ROOT, "add", origin_file)
+    print(f"{tree}: merged upstream {origin['commit'][:12]}..{new[:12]}; review and commit")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Thu, 31 Dec 2026 23:29:23 +0800
+Subject: [PATCH] sched_edge: prefer A720 for fixed and realtime work on request
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index aa3c720..9ab6e87 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -6350,6 +6350,8 @@ sched_edge_pset_made_schedulable(
+ #if CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS
+ static LCK_GRP_DECLARE(sched_edge_mcore_lck_grp, "sched_edge_mcore");
+ static LCK_MTX_DECLARE(sched_edge_mcore_lck, &sched_edge_mcore_lck_grp);
++#include <kern/sched_edge_x4.h>
++static _Atomic uint32_t muyu_x4_isolate;
+ static _Atomic uint32_t sched_edge_mcore_dynamic = 1u;
+ static _Atomic uint32_t sched_edge_mcore_cur_profile = SCHED_EDGE_MCORE_PROFILE_BALANCED;
+ static _Atomic uint64_t sched_edge_mcore_updates = 0ULL;
+@@ -6531,6 +6533,12 @@ sched_edge_cpu_init_completed(void)
+ 	splx(s);
+ #if CONFIG_SCHED_EDGE && HAS_MCORE && defined(ARM64_BOARD_CONFIG_BCM2837) && !SCHED_TEST_HARNESS
+ 	{
++		uint32_t isolate = 0u;
++		pset_node_t m = pset_node_for_pset_type(PSET_AMP_M);
++		if (m != PSET_NODE_NULL && !pset_node_is_empty(m) &&
++		    PE_parse_boot_argn("muyu-x4-isolate", &isolate, sizeof(isolate)) && isolate == 1u) {
++			os_atomic_store(&muyu_x4_isolate, 1u, release);
++		}
+ 		uint32_t dyn_arg = 1u;
+ 		if (PE_parse_boot_argn("armcpu-edge-dynamic", &dyn_arg, sizeof(dyn_arg))) {
+ 			os_atomic_store(&sched_edge_mcore_dynamic, dyn_arg != 0u ? 1u : 0u, release);
+@@ -6762,8 +6770,14 @@ sched_edge_mcore_apply_tg_defaults(struct thread_group *tg, bool is_isolated_con
+ 	uint64_t tg_id = thread_group_get_id(tg);
+ 	uint32_t tg_flags = thread_group_get_flags(tg);
+ 	pset_id_t tg_bucket_preferred_pset[TH_BUCKET_SCHED_MAX];
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	const bool isolate = os_atomic_load(&muyu_x4_isolate, acquire) != 0u;
++#endif
+ 	for (sched_bucket_t bucket = TH_BUCKET_FIXPRI; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 		uint32_t target = sched_edge_mcore_bucket_pset_type(tg_id, tg_flags, is_isolated_conn, (uint32_t)bucket);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		target = sched_edge_x4_target(target, (uint32_t)bucket, isolate);
++#endif
+ 		tg_bucket_preferred_pset[bucket] = sched_edge_mcore_pset_for_type((pset_type_t)target);
+ 	}
+ 	if (migrate && sched_is_cpu_init_completed()) {
+diff --git a/osfmk/kern/sched_edge_x4.h b/osfmk/kern/sched_edge_x4.h
+new file mode 100644
+index 0000000..2af967a
+--- /dev/null
++++ b/osfmk/kern/sched_edge_x4.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef _KERN_SCHED_EDGE_X4_H_
++#define _KERN_SCHED_EDGE_X4_H_
++
++#include <kern/sched_edge_mcore_policy.h>
++
++/* RT maps to FIXPRI. Keep FG/IN on X4 and preserve both RT spill directions. */
++static inline uint32_t
++sched_edge_x4_target(uint32_t target, uint32_t bucket, bool isolate)
++{
++	if (isolate && bucket == SCHED_EDGE_MCORE_BUCKET_FIXPRI &&
++	    target == SCHED_EDGE_MCORE_PSET_P) {
++		return SCHED_EDGE_MCORE_PSET_M;
++	}
++	return target;
++}
++
++#endif

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "patches/k27-kc/0001-kc-build-native-placement-largest-first-best-fit.patch",
+    "patches/k27-kc/0002-kc_native-relocation-free-const-in-__TEXT.patch",
+]
+modifications = "Removed space-only context prefixes on blank patch lines. git apply produces the same tree. Local paths and license sidecars added."
+
+[files]
+"0001-kc-build-native-placement-largest-first-best-fit.patch" = "patches/k27-kc/0001-kc-build-native-placement-largest-first-best-fit.patch"
+"0002-kc_native-relocation-free-const-in-__TEXT.patch" = "patches/k27-kc/0002-kc_native-relocation-free-const-in-__TEXT.patch"

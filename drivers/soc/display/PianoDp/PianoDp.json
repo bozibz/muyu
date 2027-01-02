@@ -1,0 +1,28 @@
+{
+  "copyright": "Copyright © 2026 UniXNU contributors",
+  "name": "PianoDp",
+  "bundle": "com.unixnu.driver.PianoDp",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoDp/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOSurface": "1.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0"
+  },
+  "personalities": {
+    "PianoDp": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoDp",
+      "IOClass": "PianoDp",
+      "IOMatchCategory": "PianoDp",
+      "IOProbeScore": 100,
+      "IOProviderClass": "IOPlatformExpertDevice"
+    }
+  }
+}

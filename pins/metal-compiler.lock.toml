@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# LLVM as the shader compiler reads bitcode with it (userland/metal/build-macos.py): native llvm-tblgen is built from the
+# same source archive for the arm64e cross-build. cmake and third-party hold files the llvm archive's own build needs.
+
+[llvm]
+version = "21.1.8"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/{name}-21.1.8.src.tar.xz"
+
+[llvm.sha256]
+llvm = "d9022ddadb40a15015f6b27e6549a7144704ded8828ba036ffe4b8165707de21"
+cmake = "85735f20fd8c81ecb0a09abb0c267018475420e93b65050cc5b7634eab744de9"
+third-party = "7fe99424384aea529ffaeec9cc9dfb8b451fd1852c03fc109e426fe208a1f1a7"

@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:00:19 +0800
+Subject: [PATCH] tu: Map attachments in secondaries that continue a pass
+
+vkCmdSetRenderingAttachmentLocations() and
+vkCmdSetRenderingInputAttachmentIndices() write registers and descriptors of
+the attachments, which only the primary knows; Vulkan forbids them in a
+secondary that was not begun with vkCmdBeginRendering(). A driver that records
+all of its draws in such secondaries needs them there. Leave room for these
+commands and write them when a primary executes the secondary, which it then
+may do once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 131 +++++++++++++++++++++-----
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  14 +++
+ 2 files changed, 121 insertions(+), 24 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3175,10 +3175,9 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+ 
+ template <chip CHIP>
+ static void
+-tu_set_input_attachments(struct tu_cmd_buffer *cmd, const struct tu_subpass *subpass)
++tu_set_input_attachments(struct tu_cmd_buffer *cmd, const struct tu_subpass *subpass,
++                         struct tu_cs *cs)
+ {
+-   struct tu_cs *cs = &cmd->draw_cs;
+-
+    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 6);
+    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM,
+                          tu_emit_input_attachments<CHIP>(cmd, subpass, true));
+@@ -4535,6 +4534,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_fini(&cmd_buffer->cb_control_points);
+    util_dynarray_fini(&cmd_buffer->set0_base_points);
++   util_dynarray_fini(&cmd_buffer->attachment_map_patchpoints);
+ 
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -4635,6 +4635,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_clear(&cmd_buffer->cb_control_points);
+    util_dynarray_clear(&cmd_buffer->set0_base_points);
++   util_dynarray_clear(&cmd_buffer->attachment_map_patchpoints);
+ 
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -6671,6 +6672,74 @@ tu_save_pre_chain(struct tu_cmd_buffer *cmd)
+    cmd->patchpoints_ctx = NULL;
+ }
+ 
++/* The color attachments' registers and RB_RENDER_CNTL, or the draw states of
++ * the input attachments.
++ */
++#define TU_COLOR_ATTACHMENT_MAP_DWORDS (1 + 2 * (10 * MAX_RTS + 6) + 7)
++#define TU_INPUT_ATTACHMENT_MAP_DWORDS 7
++
++/* A secondary that continues a render pass does not know where the attachments
++ * are. It leaves room for the commands that say so, which are written when it
++ * is executed. False if this is no such secondary.
++ */
++static bool
++tu_defer_attachment_map(struct tu_cmd_buffer *cmd, uint32_t size, bool inputs)
++{
++   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
++       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
++      return false;
++
++   struct tu_cs *cs = &cmd->draw_cs;
++   if (tu_cs_reserve_space(cs, size) != VK_SUCCESS)
++      return true;
++
++   struct tu_attachment_map_patchpoint patchpoint = {
++      .data = cs->cur,
++      .iova = tu_cs_get_cur_iova(cs),
++      .size = size,
++      .inputs = inputs,
++      .cal = cmd->vk.dynamic_graphics_state.cal,
++      .ial = cmd->vk.dynamic_graphics_state.ial,
++   };
++   util_dynarray_append(&cmd->attachment_map_patchpoints, patchpoint);
++
++   tu_cs_emit_pkt7(cs, CP_NOP, size - 1);
++   cs->cur += size - 1;
++   return true;
++}
++
++static void
++tu_map_input_attachments(struct tu_cmd_buffer *cmd);
++
++/* The maps stay in place after the secondary, as state of the primary. */
++template <chip CHIP>
++static void
++tu_emit_attachment_maps(struct tu_cmd_buffer *cmd,
++                        const struct tu_cmd_buffer *secondary)
++{
++   util_dynarray_foreach (&secondary->attachment_map_patchpoints,
++                          struct tu_attachment_map_patchpoint, patchpoint) {
++      struct tu_cs cs;
++      tu_cs_init_external(&cs, cmd->device, patchpoint->data,
++                          patchpoint->data + patchpoint->size,
++                          patchpoint->iova, false);
++      tu_cs_reserve_space(&cs, patchpoint->size);
++
++      if (patchpoint->inputs) {
++         cmd->vk.dynamic_graphics_state.ial = patchpoint->ial;
++         tu_map_input_attachments(cmd);
++         tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass, &cs);
++      } else {
++         cmd->vk.dynamic_graphics_state.cal = patchpoint->cal;
++         tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cs);
++         tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, &cs, false);
++      }
++
++      if (tu_cs_get_space(&cs))
++         tu_cs_emit_pkt7(&cs, CP_NOP, tu_cs_get_space(&cs) - 1);
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                       uint32_t commandBufferCount,
+@@ -6727,6 +6796,8 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+ 
+          TU_CALLX(cmd->device, tu_lrz_flush_valid_at_secondary_rp_boundary)(cmd, secondary->state.lrz, &cmd->draw_cs);
+ 
++         TU_CALLX(cmd->device, tu_emit_attachment_maps)(cmd, secondary);
++
+          result = tu_cs_add_entries(&cmd->draw_cs, &secondary->draw_cs);
+          if (result != VK_SUCCESS) {
+             vk_command_buffer_set_error(&cmd->vk, result);
+@@ -7338,7 +7409,7 @@ tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
+       tu7_emit_subpass_shading_rate<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+    }
+ 
+-   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+ 
+    vk_cmd_set_cb_attachment_count(&cmd->vk, cmd->state.subpass->color_count);
+ 
+@@ -7496,8 +7567,10 @@ template <chip CHIP>
+ static void
+ tu_emit_rendering_attachment_locations(struct tu_cmd_buffer *cmd)
+ {
+-   tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+-   tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, false);
++   if (!tu_defer_attachment_map(cmd, TU_COLOR_ATTACHMENT_MAP_DWORDS, false)) {
++      tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
++      tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, false);
++   }
+ 
+    bool skips_att = false;
+    for (unsigned i = 0; i < cmd->state.subpass->color_count; i++) {
+@@ -7821,7 +7894,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    } else {
+       /* Even resuming vkCmdBeginRendering resets RT and input attachment locations, so we have to re-emit them. */
+       tu_emit_rendering_attachment_locations<CHIP>(cmd);
+-      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+    }
+ 
+    if (suspending && !resuming) {
+@@ -7860,25 +7933,11 @@ tu_CmdSetRenderingAttachmentLocationsKHR(
+ }
+ TU_GENX(tu_CmdSetRenderingAttachmentLocationsKHR);
+ 
+-template <chip CHIP>
+-VKAPI_ATTR void VKAPI_CALL
+-tu_CmdSetRenderingInputAttachmentIndicesKHR(
+-   VkCommandBuffer commandBuffer,
+-   const VkRenderingInputAttachmentIndexInfoKHR *pLocationInfo)
++static void
++tu_map_input_attachments(struct tu_cmd_buffer *cmd)
+ {
+-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+-   const uint8_t old_depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
+-   const uint8_t old_stencil_att = cmd->vk.dynamic_graphics_state.ial.stencil_att;
+-
+-   vk_common_CmdSetRenderingInputAttachmentIndicesKHR(commandBuffer, pLocationInfo);
+-
+    const struct vk_input_attachment_location_state *ial =
+       &cmd->vk.dynamic_graphics_state.ial;
+-
+-   if (old_depth_att != ial->depth_att ||
+-       old_stencil_att != ial->stencil_att)
+-      cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+-
+    struct tu_subpass *subpass = &cmd->dynamic_subpasses[0];
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(cmd->dynamic_input_attachments); i++) {
+@@ -7925,8 +7984,32 @@ tu_CmdSetRenderingInputAttachmentIndicesKHR(
+    if (cmd->dynamic_pass.subpass_count > 1) {
+       cmd->dynamic_subpasses[1].input_count = input_count;
+    }
++}
++
++template <chip CHIP>
++VKAPI_ATTR void VKAPI_CALL
++tu_CmdSetRenderingInputAttachmentIndicesKHR(
++   VkCommandBuffer commandBuffer,
++   const VkRenderingInputAttachmentIndexInfoKHR *pLocationInfo)
++{
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   const uint8_t old_depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
++   const uint8_t old_stencil_att = cmd->vk.dynamic_graphics_state.ial.stencil_att;
++
++   vk_common_CmdSetRenderingInputAttachmentIndicesKHR(commandBuffer, pLocationInfo);
++
++   const struct vk_input_attachment_location_state *ial =
++      &cmd->vk.dynamic_graphics_state.ial;
++
++   if (old_depth_att != ial->depth_att ||
++       old_stencil_att != ial->stencil_att)
++      cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
++
++   if (tu_defer_attachment_map(cmd, TU_INPUT_ATTACHMENT_MAP_DWORDS, true))
++      return;
+ 
+-   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   tu_map_input_attachments(cmd);
++   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+ }
+ TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -702,6 +702,18 @@ struct tu_vis_stream_patchpoint {
+    uint32_t offset;
+ };
+ 
++/* Room in a secondary's draw_cs for commands that say where the attachments
++ * are, which only the primary that executes it can write.
++ */
++struct tu_attachment_map_patchpoint {
++   uint32_t *data;
++   uint64_t iova;
++   uint32_t size;
++   bool inputs;
++   struct vk_color_attachment_location_state cal;
++   struct vk_input_attachment_location_state ial;
++};
++
+ enum tu_cb_control_type {
+    TU_CB_CONTROL_TYPE_PATCHPOINT,
+    TU_CB_CONTROL_TYPE_BARRIER,
+@@ -742,6 +754,8 @@ struct tu_cmd_buffer
+     */
+    struct util_dynarray set0_base_points;
+ 
++   struct util_dynarray attachment_map_patchpoints;
++
+    VkCommandBufferUsageFlags usage_flags;
+ 
+    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;

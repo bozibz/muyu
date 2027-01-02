@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:00:00 +0800
+Subject: [PATCH] tu: Dispatch with packets from memory
+
+As the draws of Metal's indirect command buffers, their dispatches are packets
+that the CPU and shaders write and the CP runs where they lie. Which shader
+each has may only be known when they run, so none has to be bound.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 30 ++++++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  3 +++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10798,6 +10798,36 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ }
+ TU_GENX(tu_dispatch);
+ 
++/* Runs dispatches that lie in memory as packets, from the entry that calls or
++ * ends with them. They bring the state of a compute shader, all that
++ * tu_dispatch() sets after it and the push constants.
++ */
++template <chip CHIP>
++void
++tu_dispatch_memory(struct tu_cmd_buffer *cmd, const struct tu_cs_entry *packets)
++{
++   struct tu_cs *cs = &cmd->cs;
++
++   cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
++
++   if (cmd->state.cache.flush_bits)
++      cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++   tu_emit_cache_flush<CHIP>(cmd);
++
++   /* It stays dirty, for the load state of the next shader that is bound. */
++   if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS)
++      tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
++
++   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++   tu_cs_emit_ib(cs, packets);
++
++   /* As after the workaround in tu_dispatch(), which they may contain. */
++   tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
++
++   cmd->state.total_dispatches++;
++}
++TU_GENX(tu_dispatch_memory);
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -930,6 +930,9 @@ struct tu_dispatch_info
+ template <chip CHIP>
+ void tu_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info);
+ 
++template <chip CHIP>
++void tu_dispatch_memory(struct tu_cmd_buffer *cmd, const struct tu_cs_entry *packets);
++
+ template <chip CHIP>
+ void tu_draw_memory(struct tu_cmd_buffer *cmd, uint64_t packets, uint32_t bytes,
+                     uint32_t draw_count);

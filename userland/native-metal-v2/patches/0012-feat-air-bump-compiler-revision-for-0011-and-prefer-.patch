@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 09:25:00 +0800
+Subject: [PATCH 12/21] feat(air): bump compiler revision for 0011 and prefer
+ read-only caches
+
+Append -nospill1 to the default nm_air_compiler_revision() tag so caches
+built before 0011 (no-spill-guard) auto-invalidate. In NativeAdrenoMetalV2,
+check immutable read-only caches (seedPack -> sysCacheDir -> seedDir) before
+the per-process writable cacheDir so a built-in system cache always wins
+while cold compiles still fall back to writable storage.
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  2 +-
+ .../NativeAdrenoMetalV2.mm                    | 19 +++++++++++--------
+ 2 files changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 956191d..d10d3eb 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -613,7 +613,7 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v121-nospill1-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 361622d..90e2b18 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -20854,14 +20854,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 haveKey = true;
+             }
+         }
+-        if (haveKey && cacheDir) {
+-            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+-                ast = NM_AIR_OK;
+-                cacheHit = true;
+-                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+-            }
+-        }
+-        if (!cacheHit && haveKey && seedPack) {
++        // Prefer immutable read-only caches (built-in bundle pack, system read-only dir,
++        // bundle seed dir) before the per-process writable cache so versioned system caches
++        // always take precedence; cold compiles still fall back to writable cacheDir.
++        if (haveKey && seedPack) {
+             if (nm_air_cache_load_pack_ex(seedPack, cacheChipId, &cacheKey,
+                                           seedPackAllowMmap ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+@@ -20894,6 +20890,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+             }
+         }
++        if (!cacheHit && haveKey && cacheDir) {
++            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }
+         if (!cacheHit && haveKey) {
+             // Read-only fallback across legacy pre-sandbox cache directories; promote hits into
+             // writable cacheDir when available without ever deleting legacy read-only entries.

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TurnipMetal Z76 <muyu@localhost>
+Date: Mon, 28 Dec 2026 16:45:00 +0800
+Subject: [PATCH] nir: skip fmad fusion when multi-use const fmul feeds const fadds
+
+On Adreno GPUs, mad.f32/mad.f16 can only read one constant operand from
+the constant file. When a scalar fmul(x, K1) feeds two or more fadd(m, K2_i)
+instructions (e.g. a + vec4(fi) where fi = (f32(i) - 63.5) * 1e-6), fusing
+fmul into k separate 2-constant fmad(x, K1, K2_i) instructions saves zero
+instructions, forces a mov + nop + GPR materialization of K1, and under
+0030-ir3-mark-loop-fmad-divergent moves wave-uniform SALU work onto the
+VALU. Keep such multi-use const-fmul + const-fadd fans unfused so mul.f
+and add.f stay in SALU with native constant-file operands.
+---
+diff --git a/src/compiler/nir/nir_search_helpers.h b/src/compiler/nir/nir_search_helpers.h
+--- a/src/compiler/nir/nir_search_helpers.h
++++ b/src/compiler/nir/nir_search_helpers.h
+@@ -524,6 +524,11 @@
+ static inline bool
+ is_only_used_by_fadd(const nir_alu_instr *instr)
+ {
++   unsigned fadd_uses = 0;
++   unsigned const_fadd_uses = 0;
++   const bool mul_has_const =
++      (instr->op == nir_op_fmul || instr->op == nir_op_fmulz) &&
++      (nir_src_is_const(instr->src[0].src) || nir_src_is_const(instr->src[1].src));
+    nir_foreach_use(src, &instr->def) {
+       const nir_instr *const user_instr = nir_src_use_instr(src);
+       if (user_instr->type != nir_instr_type_alu)
+@@ -537,9 +542,17 @@
+             return false;
+       } else if (user_alu->op != nir_op_fadd) {
+          return false;
++      } else {
++         fadd_uses++;
++         if (mul_has_const &&
++             (nir_src_is_const(user_alu->src[0].src) || nir_src_is_const(user_alu->src[1].src)))
++            const_fadd_uses++;
+       }
+    }
+ 
++   if (fadd_uses >= 2 && const_fadd_uses >= 2)
++      return false;
++
+    return true;
+ }
+ 

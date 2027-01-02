@@ -1,0 +1,29 @@
+{
+  "name": "ARMPlatformStandIn",
+  "bundle": "com.unixnu.driver.ARMPlatformStandIn",
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU-droidvm contributors; Copyright © 2026 NativeKeyStoreEvents contributors; Copyright © 2026 MinimalAppleACM contributors; Copyright © 2026 MinimalAppleSEP contributors",
+  "personalities": {
+    "Erhai read-only SysCfg": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "AppleDiagnosticDataAccessReadOnly",
+      "IOProviderClass": "IOPlatformDevice",
+      "IONameMatch": "chosen",
+      "IOMatchCategory": "AppleDiagnosticDataAccessReadOnly"
+    },
+    "MuyuAuthBridge": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "MuyuAuthBridge",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "MuyuAuthBridge"
+    },
+    "AppleSMC": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "AppleSMC",
+      "IOMatchCategory": "AppleSMC",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOUserClientClass": "AppleSMCClient"
+    }
+  }
+}

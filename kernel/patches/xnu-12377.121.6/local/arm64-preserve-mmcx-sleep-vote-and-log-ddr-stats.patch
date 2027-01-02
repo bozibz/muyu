@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:15:00 +0800
+Subject: [PATCH] arm64: preserve mmcx.lvl across sleep and log DDR_STATS deltas
+
+Withdraw of mmcx.lvl to 0x0 in APPS DRV2 SLEEP TCS collapses MMCX on ss3
+entry and wipes DPU/DSI/PHY/DISPCC state on SM8750. Preserve mmcx.lvl across
+sleep unconditionally (until full display-pipeline resume re-init exists) and
+log global DDR_STATS (PIANO_RPMH_STATS + 0xb8) count and duration deltas across
+each s2idle suspend/wake cycle.
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -348,6 +348,13 @@
+ 			}
+ 		}
+ 	}
++	/*
++	 * Hardware limit (Linux sm8750.dtsi RPMHPD_MMCX: dispcc/mdss_mdp/dsi0/dsi1/dp0):
++	 * display pipeline registers live under MMCX and XNU relies on UEFI state across
++	 * s2idle rather than re-initializing DPU/DSI/PHY on resume; drop once resume re-init exists.
++	 */
++	piano_rpmh_preserve_mmcx_sleep(&piano_rpmh_cache);
++	printf("piano-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
+ 	os_atomic_store(&piano_rpmh_init_state, 2u, release);
+ }
+ 
+@@ -569,6 +574,7 @@
+ 
+ static struct piano_rpmh_suspend_snap piano_rpmh_snap;
+ static struct piano_disp_rsc_snap piano_disp_rsc_snap;
++static struct piano_ddr_stats_snap piano_ddr_stats_entry, piano_ddr_stats_wake;
+ static bool piano_smem_absent_logged;
+ 
+ /* Read back actual APPS DRV2 SLEEP/WAKE TCS slots (sm8750.dtsi apps_rsc@16500000 drv-2) with IRQs off. */
+@@ -614,6 +620,7 @@
+ 	} else {
+ 		piano_disp_rsc_capture(NULL, NULL, NULL, NULL, &piano_disp_rsc_snap);
+ 	}
++	piano_ddr_stats_capture(piano_rpmh_stats, &piano_ddr_stats_entry);
+ }
+ 
+ static void
+@@ -627,6 +634,8 @@
+ {
+ 	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, n, piano_rpmh_emit_printf, NULL);
+ 	piano_disp_rsc_format_snap(&piano_rpmh_cache, &piano_disp_rsc_snap, n, piano_rpmh_emit_printf, NULL);
++	piano_ddr_stats_capture(piano_rpmh_stats, &piano_ddr_stats_wake);
++	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, n, piano_rpmh_emit_printf, NULL);
+ }
+ 
+ static inline void
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -192,6 +192,7 @@
+ 	uint32_t                      bcm_count;
+ 	struct piano_rpmh_cache_entry entries[PIANO_RPMH_MAX_CACHE];
+ 	uint32_t                      count;
++	uint32_t                      mmcx_addr;
+ 	struct piano_rpmh_name       names[PIANO_RPMH_MAX_NAMES];
+ 	uint32_t                      name_count;
+ 	bool                          dirty;
+@@ -340,6 +341,27 @@
+ }
+ 
+ static inline size_t
++piano_rpmh_append_u64(char *out, size_t cap, size_t pos, uint64_t val)
++{
++	char tmp[20];
++	size_t n = 0u;
++	if (val == 0ULL) {
++		return piano_rpmh_append_str(out, cap, pos, "0");
++	}
++	while (val != 0ULL && n < sizeof(tmp)) {
++		tmp[n++] = (char)('0' + (val % 10ULL));
++		val /= 10ULL;
++	}
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (cap > 0u) {
++		out[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
+ piano_rpmh_append_hex(char *out, size_t cap, size_t pos, uint32_t val)
+ {
+ 	static const char hex[] = "0123456789abcdef";
+@@ -855,6 +877,9 @@
+ 					}
+ 				}
+ 			} else if (slv_id == PIANO_CMD_DB_SLV_ARC) {
++				if (piano_rpmh_name_eq8(ent_id, "mmcx.lvl")) {
++					c->mmcx_addr = ent_addr;
++				}
+ 				bool adsp_proxy = false;
+ 				if (piano_rpmh_is_sm8750_arc_name(ent_id, &adsp_proxy)) {
+ 					struct piano_rpmh_cache_entry *e =
+@@ -1496,4 +1521,183 @@
+ 	piano_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
+ }
+ 
++static inline void
++piano_rpmh_preserve_mmcx_sleep(struct piano_rpmh_cache *c)
++{
++	/*
++	 * Hardware limit (Linux sm8750.dtsi:4081,4181,4290,4377,4450 RPMHPD_MMCX):
++	 * dispcc, mdss_mdp, mdss_dsi0/1, and mdss_dp0 sit on MMCX and lose register state
++	 * when APPS SLEEP TCS withdraws mmcx.lvl to 0. Keep it preserved until resume rebuilds display.
++	 */
++	if (c == NULL || c->mmcx_addr == 0u) {
++		return;
++	}
++	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, c->mmcx_addr, PIANO_CMD_DB_SLV_ARC);
++	if (e == NULL) {
++		return;
++	}
++	e->arc_withdraw = false;
++	e->sleep_val = UINT32_MAX;
++	c->dirty = true;
++}
++
++/* Linux drivers/soc/qcom/qcom_stats.c rpmh_data.ddr_stats_offset = 0xb8 (PIANO_RPMH_STATS + 0xb8). */
++#define PIANO_DDR_STATS_OFF        0xB8u
++#define PIANO_DDR_STATS_MAGIC      0xA1157A75u
++#define PIANO_DDR_STATS_MAX_MODES  20u
++#define PIANO_DDR_STATS_TYPE_LPM   0u
++#define PIANO_DDR_STATS_TYPE_FREQ  1u
++
++struct piano_ddr_stats_entry {
++	uint32_t name;
++	uint32_t count;
++	uint64_t duration;
++};
++
++struct piano_ddr_stats_snap {
++	bool                         valid;
++	uint32_t                     magic;
++	uint32_t                     count;
++	struct piano_ddr_stats_entry entries[PIANO_DDR_STATS_MAX_MODES];
++};
++
++static inline void
++piano_ddr_stats_capture(const volatile uint32_t *rpmh_stats, struct piano_ddr_stats_snap *out)
++{
++	if (out == NULL) {
++		return;
++	}
++	memset(out, 0, sizeof(*out));
++	if (rpmh_stats == NULL) {
++		return;
++	}
++	const uint32_t base32 = PIANO_DDR_STATS_OFF / 4u;
++	out->magic = rpmh_stats[base32 + 0u];
++	out->count = rpmh_stats[base32 + 1u];
++	if (out->magic != PIANO_DDR_STATS_MAGIC || out->count > PIANO_DDR_STATS_MAX_MODES) {
++		return;
++	}
++	for (uint32_t i = 0u; i < out->count; i++) {
++		const uint32_t off = base32 + 2u + i * 4u;
++		out->entries[i].name = rpmh_stats[off + 0u];
++		out->entries[i].count = rpmh_stats[off + 1u];
++		const uint32_t lo = rpmh_stats[off + 2u];
++		const uint32_t hi = rpmh_stats[off + 3u];
++		out->entries[i].duration = ((uint64_t)hi << 32) | (uint64_t)lo;
++	}
++	out->valid = true;
++}
++
++/* Pair the entire table by mode ID before emitting any deltas. A change in
++ * membership or a counter reset invalidates the window, even for modes that
++ * would be printed in later chunks. Row order may change between snapshots. */
++static inline const char *
++piano_ddr_stats_match(const struct piano_ddr_stats_snap *before,
++    const struct piano_ddr_stats_snap *after, uint8_t *old_index)
++{
++	if (!before->count || before->count != after->count || before->count > PIANO_DDR_STATS_MAX_MODES) {
++		return "missing or changed modes";
++	}
++	bool used[PIANO_DDR_STATS_MAX_MODES] = { false };
++	for (uint32_t i = 0; i < after->count; ++i) {
++		const struct piano_ddr_stats_entry *a = &after->entries[i];
++		uint32_t j = 0;
++		while (j < before->count && before->entries[j].name != a->name) {
++			++j;
++		}
++		if (j == before->count || used[j]) {
++			return "unmatched or duplicate mode";
++		}
++		const struct piano_ddr_stats_entry *b = &before->entries[j];
++		if (a->count < b->count || a->duration < b->duration) {
++			return "counter decreased";
++		}
++		used[j] = true;
++		old_index[i] = (uint8_t)j;
++	}
++	return NULL;
++}
++
++static inline void
++piano_ddr_stats_format_delta(const struct piano_ddr_stats_snap *before,
++    const struct piano_ddr_stats_snap *after, uint32_t n, piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	char prefix[64];
++	size_t pp = piano_rpmh_append_str(prefix, sizeof(prefix), 0u, "piano-rpmh: suspend ");
++	pp = piano_rpmh_append_u32(prefix, sizeof(prefix), pp, n);
++	(void)piano_rpmh_append_str(prefix, sizeof(prefix), pp, " delta ddr-stats: ");
++
++	if (before == NULL || after == NULL || !before->valid || !after->valid) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, prefix);
++		p = piano_rpmh_append_str(line, sizeof(line), p, "unavailable (magic=");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, before ? before->magic : 0u);
++		p = piano_rpmh_append_str(line, sizeof(line), p, "/");
++		p = piano_rpmh_append_hex(line, sizeof(line), p, after ? after->magic : 0u);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " n=");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, before ? before->count : 0u);
++		p = piano_rpmh_append_str(line, sizeof(line), p, "/");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, after ? after->count : 0u);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, ")");
++		emit(ctx, line);
++		return;
++	}
++
++	uint8_t old_index[PIANO_DDR_STATS_MAX_MODES];
++	const char *error = piano_ddr_stats_match(before, after, old_index);
++	if (error) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, prefix);
++		p = piano_rpmh_append_str(line, sizeof(line), p, "unavailable (");
++		p = piano_rpmh_append_str(line, sizeof(line), p, error);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, ")");
++		emit(ctx, line);
++		return;
++	}
++
++	struct piano_line_packer packer;
++	piano_line_packer_init_fixed(&packer, prefix, emit, ctx);
++	uint32_t emitted = 0u;
++	for (uint32_t i = 0; i < after->count; ++i) {
++		const struct piano_ddr_stats_entry *a = &after->entries[i];
++		const struct piano_ddr_stats_entry *b = &before->entries[old_index[i]];
++		const uint32_t type = (a->name >> 8) & 0xffu;
++		const uint32_t dcnt = a->count - b->count;
++		const uint64_t ddur = a->duration - b->duration;
++		char item[64];
++		size_t p = 0u;
++		if (type == PIANO_DDR_STATS_TYPE_LPM) {
++			const uint32_t lpm = a->name & 0xffu;
++			p = piano_rpmh_append_str(item, sizeof(item), 0u, "lpm");
++			p = piano_rpmh_append_hex(item, sizeof(item), p, lpm);
++			p = piano_rpmh_append_str(item, sizeof(item), p, ":+");
++			p = piano_rpmh_append_u32(item, sizeof(item), p, dcnt);
++		} else if (type == PIANO_DDR_STATS_TYPE_FREQ && (dcnt != 0u || ddur != 0ULL)) {
++			const uint32_t mhz = (a->name >> 16) & 0xffffu;
++			if (mhz == 0u) {
++				continue;
++			}
++			p = piano_rpmh_append_u32(item, sizeof(item), 0u, mhz);
++			p = piano_rpmh_append_str(item, sizeof(item), p, "MHz:+");
++			p = piano_rpmh_append_u32(item, sizeof(item), p, dcnt);
++		} else {
++			continue;
++		}
++		if (ddur != 0ULL) {
++			p = piano_rpmh_append_str(item, sizeof(item), p, "/+");
++			p = piano_rpmh_append_u64(item, sizeof(item), p, ddur);
++			(void)piano_rpmh_append_str(item, sizeof(item), p, "t");
++		}
++		piano_line_packer_add(&packer, item, " ");
++		emitted++;
++	}
++	if (emitted == 0u) {
++		piano_line_packer_add(&packer, "none", " ");
++	}
++	piano_line_packer_finish(&packer);
++}
++
+ #endif /* _ARM64_PIANO_RPMH_H_ */

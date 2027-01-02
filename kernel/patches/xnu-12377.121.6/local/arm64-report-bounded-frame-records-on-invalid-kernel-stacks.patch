@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:26:08 +0800
+Subject: [PATCH] arm64: report bounded frame records on invalid kernel stacks
+
+Report the faulting process and frame chain within its allocated kernel stack before the exception-stack panic. This preserves the original callers when saving a nested exception frame overflows.
+
+Co-Authored-By: gpt-6-astra <noreply@openai.com>
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d8f1b19..fdc8d4a 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3460,6 +3460,29 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
+ 	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
+ 	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
+ 
++#if defined(BCM2837)
++	/* The exception frame may fault before the ordinary panic backtrace exists.
++	 * Read only frame records within this thread's allocated kernel stack. */
++	vm_offset_t fp = get_saved_state_fp(&context->ss);
++	vm_offset_t low = thread->kernel_stack;
++	vm_offset_t high = low + KERNEL_STACK_SIZE;
++	struct proc *proc = current_proc();
++	printf("KSTACK: process %s pid %d tid %llu low 0x%llx high 0x%llx sp 0x%llx fp 0x%llx\n",
++	    proc ? proc_best_name(proc) : "kernel", proc ? proc_pid(proc) : 0,
++	    (unsigned long long)thread_tid(thread), (unsigned long long)low,
++	    (unsigned long long)high, (unsigned long long)sp, (unsigned long long)fp);
++	for (unsigned i = 0; low && i < 32 && !(fp & 7) && fp >= low && fp <= high - 16; i++) {
++		const uint64_t *record = (const uint64_t *)fp;
++		uint64_t parent = record[0];
++		printf("KSTACK: frame %u fp 0x%llx lr 0x%llx\n", i,
++		    (unsigned long long)fp, (unsigned long long)VM_KERNEL_STRIP_PTR(record[1]));
++		if (parent <= fp) {
++			break;
++		}
++		fp = parent;
++	}
++#endif
++
+ 	if ((sp < kernel_stack_bottom) && (sp >= (kernel_stack_bottom - PAGE_SIZE))) {
+ 		panic_with_thread_kernel_state("Invalid kernel stack pointer (probable overflow).", &context->ss);
+ 	}

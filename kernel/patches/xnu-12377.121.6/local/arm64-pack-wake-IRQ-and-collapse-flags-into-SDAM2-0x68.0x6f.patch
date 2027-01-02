@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:10:00 +0800
+Subject: [PATCH] arm64: pack wake IRQ and collapse flags into SDAM2 0x68..0x6f
+
+Repack the existing 8-byte PMK8550 SDAM2 slot at PIANO_SLEEP_SDAM_OFFSET (0x68..0x6f, touching no extra SDAM bytes) as little-endian (u16 elapsed_s, u16 poll_count, u16 wake_irq, u8 wake_reason, u8 flags) with v1 tag 0x10 and cxsd/ddr/aosd/exited bits updated at entry, every 10 s WDT feed, and exit.
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index cc177ae..1e44190 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2251,22 +2251,70 @@ piano_handle_spmi_irq(void)
+ }
+ 
+ static void
+-piano_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count)
++piano_rpmh_read_counts(uint32_t out[3])
++{
++	out[0] = 0u;
++	out[1] = 0u;
++	out[2] = 0u;
++	if (piano_rpmh_stats == NULL) {
++		return;
++	}
++	for (int r = 0; r < 3; r++) {
++		const volatile uint32_t *rec = piano_rpmh_stats + (PIANO_RPMH_RECORDS + 32 * r) / 4;
++		const uint32_t name = rec[0];
++		const uint32_t count = rec[1];
++		if (name == 0x64736f61u) {        /* "aosd" */
++			out[0] = count;
++		} else if (name == 0x64737863u) { /* "cxsd" */
++			out[1] = count;
++		} else if ((name & 0x00ffffffu) == 0x00726464u) { /* "ddr" */
++			out[2] = count;
++		}
++	}
++}
++
++static uint8_t
++piano_sdam2_collapse_flags(const uint32_t rpmh0[3], bool exited)
++{
++	uint32_t rpmh1[3] = { 0u, 0u, 0u };
++	piano_rpmh_read_counts(rpmh1);
++	uint8_t flags = 0x10u; /* v1 packed layout in existing 0x68..0x6f slot */
++	if (rpmh1[1] > rpmh0[1]) {
++		flags |= 0x01u; /* cxsd_inc */
++	}
++	if (rpmh1[2] > rpmh0[2]) {
++		flags |= 0x02u; /* ddr_inc */
++	}
++	if (rpmh1[0] > rpmh0[0]) {
++		flags |= 0x04u; /* aosd_inc */
++	}
++	if (exited) {
++		flags |= 0x08u; /* clean loop exit */
++	}
++	return flags;
++}
++
++static void
++piano_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t wake_irq, int reason, uint8_t flags)
+ {
+ 	if (!piano_sdam2_ready) {
+ 		return;
+ 	}
++	const uint16_t e16 = elapsed_s > 0xffffu ? 0xffffu : (uint16_t)elapsed_s;
++	const uint16_t p16 = poll_count > 0xffffu ? 0xffffu : (uint16_t)poll_count;
++	const uint16_t q16 = wake_irq > 0xffffu ? 0xffffu : (uint16_t)wake_irq;
++	const uint8_t r8 = reason > 0 && reason <= 0xff ? (uint8_t)reason : 0u;
+ 	const uint8_t buf[8] = {
+-		(uint8_t)(elapsed_s & 0xffu),
+-		(uint8_t)((elapsed_s >> 8) & 0xffu),
+-		(uint8_t)((elapsed_s >> 16) & 0xffu),
+-		(uint8_t)((elapsed_s >> 24) & 0xffu),
+-		(uint8_t)(poll_count & 0xffu),
+-		(uint8_t)((poll_count >> 8) & 0xffu),
+-		(uint8_t)((poll_count >> 16) & 0xffu),
+-		(uint8_t)((poll_count >> 24) & 0xffu),
++		(uint8_t)(e16 & 0xffu),
++		(uint8_t)((e16 >> 8) & 0xffu),
++		(uint8_t)(p16 & 0xffu),
++		(uint8_t)((p16 >> 8) & 0xffu),
++		(uint8_t)(q16 & 0xffu),
++		(uint8_t)((q16 >> 8) & 0xffu),
++		r8,
++		flags,
+ 	};
+-	/* drivers/nvmem/qcom-spmi-sdam.c: persist (elapsed_s, poll_count) in PMK8550 SDAM2 before WDT reset. */
++	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. */
+ 	for (unsigned i = 0; i < sizeof(buf); i++) {
+ 		(void)piano_sdam_write8(PIANO_SDAM2_PPID, (uint8_t)(PIANO_SLEEP_SDAM_OFFSET + i), buf[i]);
+ 	}
+@@ -2288,10 +2336,12 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	const bool need_fast_poll = (b->src & (PIANO_SRC_KEYBOARD | PIANO_SRC_USB | PIANO_SRC_VOLUME_DOWN)) != 0u ||
+ 	    ((b->src & PIANO_SRC_POWER) != 0u && !piano_pdc_pon_armed) ||
+ 	    ((b->src & PIANO_SRC_LID) != 0u && !piano_pdc_hall_armed);
++	uint32_t rpmh0[3] = { 0u, 0u, 0u };
++	piano_rpmh_read_counts(rpmh0);
+ 	uint64_t pinged = start;
+ 	int reason = 0;
+ 	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
+-	piano_sdam2_write_forensics(0u, 0u);
++	piano_sdam2_write_forensics(0u, 0u, 0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
+ 	for (;;) {
+ 		int r = piano_wake_poll(b);
+ 		if (r != 0) {
+@@ -2306,7 +2356,8 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		if (now - pinged >= wdt_ticks) {
+ 			piano_wdt_ping();
+ 			pinged = now;
+-			piano_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)piano_sleep_last_polls);
++			piano_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)piano_sleep_last_polls,
++			    0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
+ 		}
+ 		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+@@ -2347,7 +2398,9 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			break;
+ 		}
+ 	}
+-	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls);
++	const uint32_t exit_irq = (reason == PIANO_WAKE_IRQ) ? piano_sleep_last_irq : 0u;
++	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls,
++	    exit_irq, reason, piano_sdam2_collapse_flags(rpmh0, true));
+ 	return reason;
+ }
+ 

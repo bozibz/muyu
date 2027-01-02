@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Xiaomi Pad 7 Pro (muyu, 24091RPADC, SM8635 cliffs, 12 GB + 256 GB).
+// Reserved-memory intervals verified directly against live /sys/firmware/fdt
+// (HyperOS OS4.0.4.0.XOYCNXM).
+/dts-v1/;
+/include/ "sm8635.dtsi"
+
+/ {
+	model = "Xiaomi Pad 7 Pro";
+	compatible = "xiaomi,muyu", "qcom,sm8635", "qcom,cliffs";
+
+	memory@0 {
+		device_type = "memory";
+		// Staging fills in the DDR banks from the target unit's muyu-memory.json.
+		/* XNU_RAM_REG */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gunyah-hyp@80000000  { reg = <0 0x80000000 0 0x00e00000>; no-map; };
+		framebuffer@e3940000 { reg = <0 0xe3940000 0 0x02b00000>; no-map; };
+		llcc-lpi@ff800000    { reg = <0 0xff800000 0 0x00380000>; no-map; };
+		ramoops@a7000000     { compatible = "ramoops"; reg = <0 0xa7000000 0 0x00100000>; no-map; };
+		uefi-fd@a7100000     { reg = <0 0xa7100000 0 0x00300000>; no-map; };
+	};
+
+	// SM8635 LLCC v50 telemetry windows (read-only in MuyuDevProxy; matches MuyuGpuLlcc.h).
+	// Intentionally omits unixnu,adt-name so arm-io ranges remain unchanged.
+	cache-controller@25000000 {
+		compatible = "qcom,cliffs-llcc", "qcom,llcc-v50";
+		reg = <0x0 0x25034000 0x0 0x00001000>,
+		      <0x0 0x25800000 0x0 0x00022000>;
+		reg-names = "llcc0_common", "llcc_broadcast";
+		status = "okay";
+	};
+
+	// SM8635 apps_rsc DRV-2 (32-bit read-only via MuyuDevProxy kSelRpmhRead; matches
+	// muyu-sm8635-rpmh-drv2-pa.patch and MuyuAdspHw.h). Intentionally omits unixnu,adt-name.
+	rsc@17a00000 {
+		compatible = "qcom,rpmh-rsc";
+		reg = <0x0 0x17a20000 0x0 0x00010000>;
+		reg-names = "drv-2";
+		status = "okay";
+	};
+
+	// SM8635 s2idle / PM read-only audit windows (matches MuyuAdspHw.h, board.toml, PianoIrq.h).
+	// Excludes reserved TLMM GPIOs 8..11 and 56..60, SMEM@0x81d00000 (DRAM carveout),
+	// unverified PDC base, and SPMI-only PMK8550 peripherals.
+	aoss-qmp@c300000 {
+		compatible = "muyu,audit-ro-aoss-qmp";
+		reg = <0x0 0x0c300000 0x0 0x00000400>;
+		status = "okay";
+	};
+
+	ipcc@406000 {
+		compatible = "muyu,audit-ro-ipcc";
+		reg = <0x0 0x00406000 0x0 0x00001000>;
+		status = "okay";
+	};
+
+	tlmm-wake-audit@f100000 {
+		compatible = "muyu,audit-ro-tlmm-wake";
+		reg = <0x0 0x0f150000 0x0 0x00001000>,  // GPIO80 (WLAN SW_CTRL; verify not Hall)
+		      <0x0 0x0f15f000 0x0 0x00001000>,  // GPIO95 (KBD_STATUS)
+		      <0x0 0x0f161000 0x0 0x00001000>,  // GPIO97 (Hall candidate)
+		      <0x0 0x0f163000 0x0 0x00001000>,  // GPIO99 (lidGpio candidate)
+		      <0x0 0x0f164000 0x0 0x00001000>;  // GPIO100 (tableGpio candidate)
+		reg-names = "tlmm-wake-gpio80", "tlmm-wake-gpio95", "tlmm-wake-gpio97",
+		            "tlmm-wake-gpio99", "tlmm-wake-gpio100";
+		status = "okay";
+	};
+
+	// SM8635 s2idle round-2 read-only audit windows.
+	// Intentionally omits unixnu,adt-name so arm-io ranges remain unchanged.
+	rpmh-stats-sram@c3f0000 {
+		compatible = "qcom,rpmh-stats-v4";
+		reg = <0x0 0x0c3f0000 0x0 0x00000400>;
+		reg-names = "rpmh-stats-sram";
+		status = "okay";
+	};
+
+	// Read-only 4 KiB PCIe0 DBI+ELBI page (matches PianoWifi/WifiHw.h kDbi=0x60000000, kDbiBytes=0x1000).
+	// Contains ELBI at 0x60000f20+0xa8 (ELBI+0x04 candidate SYS_CTRL at 0x60000f24) and DBI
+	// PORT_DEBUG0/1 at 0x60000728/0x6000072c. Read ONLY while PCIe0 clocks are up (en0 enabled).
+	pcie0-elbi@60000000 {
+		compatible = "muyu,audit-ro-pcie0-elbi";
+		reg = <0x0 0x60000000 0x0 0x00001000>;
+		reg-names = "pcie0-elbi";
+		status = "okay";
+	};
+
+	// Read-only PCIe0 PARF window (matches board.toml qcom,pcie@1c00000 and WifiHw.h kParf=0x01c00000,
+	// kParfBytes=0x3000; contains PARF+0x1b0 LTSSM [5:0], +0x24 PM_STTS, +0x230 STATUS).
+	// Read ONLY while PCIe0 clocks are up (en0 enabled).
+	pcie0-parf@1c00000 {
+		compatible = "muyu,audit-ro-pcie0-parf";
+		reg = <0x0 0x01c00000 0x0 0x00003000>;
+		reg-names = "pcie0-parf";
+		status = "okay";
+	};
+
+	// Read-only DISP_RSC DRV-0 window covering 0x0af20000..0x0af23fff (incl. tcs-offset 0x1c00..).
+	// Read ONLY while display is lit (DISPCC clocks/power up).
+	disp-rsc-drv0@af20000 {
+		compatible = "muyu,audit-ro-disp-rsc";
+		reg = <0x0 0x0af20000 0x0 0x00004000>;
+		reg-names = "disp-rsc-drv0";
+		status = "okay";
+	};
+
+	// SM8635 DPU 10.x cursor / pipe read-only audit windows (matches DpuHw.h / DpuCursor.h).
+	// Intentionally omits unixnu,adt-name so arm-io ranges remain unchanged.
+	mdss-audit@ae00000 {
+		compatible = "muyu,audit-ro-dpu";
+		reg = <0x0 0x0ae00000 0x0 0x00002000>,  // MDSS top + DPU top
+		      <0x0 0x0ae05000 0x0 0x00001000>,  // VIG0
+		      <0x0 0x0ae07000 0x0 0x00001000>,  // VIG1
+		      <0x0 0x0ae16000 0x0 0x00004000>,  // CTL0..3
+		      <0x0 0x0ae25000 0x0 0x00001000>,  // DMA0
+		      <0x0 0x0ae27000 0x0 0x00001000>,  // DMA1
+		      <0x0 0x0ae29000 0x0 0x00001000>,  // DMA2
+		      <0x0 0x0ae2b000 0x0 0x00001000>,  // DMA3
+		      <0x0 0x0ae2d000 0x0 0x00001000>,  // DMA4
+		      <0x0 0x0ae45000 0x0 0x00004000>;  // LM0..3
+		reg-names = "dpu-mdss-top", "dpu-vig0", "dpu-vig1", "dpu-ctl",
+		            "dpu-dma0", "dpu-dma1", "dpu-dma2", "dpu-dma3", "dpu-dma4", "dpu-lm";
+		status = "okay";
+	};
+};
+
+// CPU 0..2: Cortex-A520 (E=Efficiency), CPU 3..6: Cortex-A720 (M=Performance), CPU 7: Cortex-X4 (P=Super).
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "M"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
+&cpu7 { unixnu,cluster-type = "P"; };

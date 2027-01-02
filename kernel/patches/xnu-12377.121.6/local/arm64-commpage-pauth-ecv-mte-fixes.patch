@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 09:31:33 +0800
+Subject: [PATCH] arm64: fix commpage PAuth APA/APA3 detection and mask ECV/MTE
+
+Check ID_AA64ISAR1_EL1.APA and ID_AA64ISAR2_EL1.APA3 in addition to API
+so FEAT_PAuth/PAuth2/FPAC/FPACCOMBINE report accurately on SM8635.
+Mask FEAT_ECV on BCM2837/Gunyah guests (CNTVCTSS_EL0 traps and
+virt_compat_patch() is disabled, preventing EL0 SIGILL) and guard
+FEAT_MTE* reporting behind HAS_MTE.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 802a6bf..fefd618 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -516,17 +516,29 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++	uint64_t isar2 = __builtin_arm_rsr64("ID_AA64ISAR2_EL1");
++	uint64_t api = (isar1 & ID_AA64ISAR1_EL1_API_MASK) >> ID_AA64ISAR1_EL1_API_OFFSET;
++	uint64_t apa = (isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
++	/* ID_AA64ISAR2_EL1.APA3 occupies bits [15:12] (QARMA3 on ARMv8.7+/SM8635). */
++	uint64_t apa3 = (isar2 >> 12) & 0xfull;
++	uint64_t pauth = api;
++	if (apa > pauth) {
++		pauth = apa;
++	}
++	if (apa3 > pauth) {
++		pauth = apa3;
++	}
++	if (pauth >= 1) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++	if (pauth >= 3) {
+ 		gARM_FEAT_PAuth2 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++	if (pauth >= 4) {
+ 		gARM_FEAT_FPAC = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++	if (pauth >= 5) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
+@@ -583,7 +595,13 @@ commpage_init_arm_optional_features_mmfr0(uint64_t *commpage_bits)
+ 	uint64_t mmfr0 = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
+ 
+ 	if ((mmfr0 & ID_AA64MMFR0_EL1_ECV_MASK) >= ID_AA64MMFR0_EL1_ECV_EN) {
++#if !defined(BCM2837)
++		/*
++		 * Gunyah EL2 guests trap CNTVCTSS_EL0 and virt_compat_patch() is
++		 * disabled, so do not advertise FEAT_ECV to EL0.
++		 */
+ 		gARM_FEAT_ECV = 1;
++#endif
+ 	}
+ 
+ 	*commpage_bits |= bits;
+@@ -673,6 +691,7 @@ commpage_init_arm_optional_features_pfr1(uint64_t *commpage_bits)
+ 		*commpage_bits |= kHasFeatSME2p1;
+ 	}
+ 
++#if defined(HAS_MTE) && HAS_MTE
+ 	uint64_t mte_ver = (pfr1 & ID_AA64PFR1_EL1_MTE_MASK) >> ID_AA64PFR1_EL1_MTE_OFFSET;
+ 	if (mte_ver >= 1) {
+ 		gARM_FEAT_MTE = 1;
+@@ -689,6 +708,7 @@ commpage_init_arm_optional_features_pfr1(uint64_t *commpage_bits)
+ 	if (mte_ver >= 3) {
+ 		gARM_FEAT_MTE3 = 1;
+ 	}
++#endif /* defined(HAS_MTE) && HAS_MTE */
+ }
+ 
+ /**
+@@ -699,9 +719,11 @@ commpage_init_arm_optional_features_pfr2(__unused uint64_t *commpage_bits)
+ {
+ 	uint64_t pfr2 __unused = __builtin_arm_rsr64("ID_AA64PFR2_EL1");
+ 
++#if defined(HAS_MTE) && HAS_MTE
+ 	if ((pfr2 & ID_AA64PFR2_EL1_MTE_STORE_ONLY_MASK) >= ID_AA64PFR2_EL1_MTE_STORE_ONLY_EN) {
+ 		gARM_FEAT_MTE_STORE_ONLY = 1;
+ 	}
++#endif /* defined(HAS_MTE) && HAS_MTE */
+ 
+ }
+ 

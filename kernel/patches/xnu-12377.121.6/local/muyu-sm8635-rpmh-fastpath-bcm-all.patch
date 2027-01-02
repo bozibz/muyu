@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Wed, 23 Dec 2026 23:41:13 +0800
+Subject: [PATCH] arm64: inspect SM8635 FAST_PATH TCS 7 and expand bcm-all
+ cmd-db discovery
+
+Cross-checked against muyu-stock-dtb.dtb (apps_rsc@17a00000 drv-2):
+- qcom,tcs-config = <ACTIVE 3>, <SLEEP 2>, <WAKE 2>, <CTRL 0>, <FAST_PATH 1>
+  -> bump PIANO_RPMH_TOTAL_TCS from 7u to 8u with PIANO_RPMH_FAST_PATH_TCS_BASE=7u,
+     PIANO_RPMH_FAST_PATH_TCS_CNT=1u. Capture TCS 7 read-only into piano_boot_active
+     and suspend snapshot fast_slots[]; never apply TCS 7 words to piano_rpmh_cache,
+     never seed TCS 7 as WAKE, and never clear it in piano_rpmh_flush_irqs_off().
+- dcvs_fp (qcom,dcvs-fp) uses DDR BCM MC4 and LLCC BCM SH5: reserve MC4/SH5 via
+  piano_rpmh_is_fastpath_reserved_bcm_name() (never added to keepalives[], which
+  emits SLEEP=0/WAKE=1, and never withdrawn in candidate_hlos_bcms()) until live
+  TCS 7 readout proves withdrawal safe. Add IP0 to candidate_hlos_bcms() (18
+  entries); remove SM8750 leftovers QUP2/UBW0 (also remove QUP2 from keepalives)
+  and gmxc.lvl/nsp2.lvl from piano_rpmh_candidate_arcs() (11 entries).
+- Enumerate all SLV_BCM and SLV_ARC cmd-db entries in piano_rpmh_emit_bcm_all_report()
+  and explicitly report qphy.lvl presence/absence.
+
+License: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 4737994..d53b0ed 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -501,6 +501,10 @@ piano_rpmh_ensure_init(void)
+ 			(void)piano_rpmh_apply_boot_active_words(&piano_rpmh_cache, &piano_boot_active);
+ 		}
+ 		for (uint32_t t = 0; t < PIANO_RPMH_TOTAL_TCS; t++) {
++			if (t >= PIANO_RPMH_FAST_PATH_TCS_BASE) {
++				/* FAST_PATH TCS 7 is captured read-only in piano_boot_active; never seed as WAKE. */
++				continue;
++			}
+ 			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
+ 			if (en == 0u) {
+ 				continue;
+@@ -542,6 +546,7 @@ piano_rpmh_ensure_init(void)
+ 	piano_rpmh_cache.bcm_all_boot_words = piano_rpmh_count_bcm_boot_words(&piano_rpmh_cache);
+ 	if (bcm_all) {
+ 		piano_rpmh_emit_bcm_all_report(&piano_rpmh_cache, piano_rpmh_emit_printf, NULL);
++		piano_rpmh_emit_fast_path_cap(&piano_rpmh_cache, &piano_boot_active, piano_rpmh_emit_printf, NULL);
+ 	}
+ 	os_atomic_store(&piano_rpmh_init_state, 2u, release);
+ }
+@@ -762,8 +767,8 @@ piano_rpmh_flush_irqs_off(void)
+ 		piano_rpmh_flush_err++;
+ 		return;
+ 	}
+-	/* Linux rpmh-rsc.c rpmh_rsc_invalidate: clear CMD_ENABLE on SLEEP (3..4) and WAKE (5..6) TCSes. */
+-	for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
++	/* Linux rpmh-rsc.c rpmh_rsc_invalidate: clear CMD_ENABLE on SLEEP (3..4) and WAKE (5..6) TCSes only; preserve FAST_PATH (7). */
++	for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_WAKE_TCS_BASE + PIANO_RPMH_WAKE_TCS_CNT; t++) {
+ 		piano_tcs_wr32_sync(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE), 0u);
+ 		piano_rsc_wr32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL), 0u);
+ 	}
+@@ -790,6 +795,7 @@ piano_rpmh_capture_snap_irqs_off(void)
+ {
+ 	piano_rpmh_snap.sleep_count = 0u;
+ 	piano_rpmh_snap.wake_count = 0u;
++	piano_rpmh_snap.fast_count = 0u;
+ 	piano_rpmh_snap.cache_count = 0u;
+ 	if (piano_rsc_drv2 != NULL) {
+ 		for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
+@@ -798,6 +804,7 @@ piano_rpmh_capture_snap_irqs_off(void)
+ 				continue;
+ 			}
+ 			const bool is_sleep = t < PIANO_RPMH_WAKE_TCS_BASE;
++			const bool is_fast = t >= PIANO_RPMH_FAST_PATH_TCS_BASE;
+ 			for (uint32_t idx = 0u; idx < piano_rpmh_ncpt; idx++) {
+ 				if ((en & (1u << idx)) == 0u) {
+ 					continue;
+@@ -807,7 +814,10 @@ piano_rpmh_capture_snap_irqs_off(void)
+ 				if (is_sleep && piano_rpmh_snap.sleep_count < PIANO_RPMH_SLEEP_SLOTS_MAX) {
+ 					piano_rpmh_snap.sleep_slots[piano_rpmh_snap.sleep_count++] =
+ 					    (struct piano_rpmh_tcs_slot_snap){ (uint8_t)t, (uint8_t)idx, a, d };
+-				} else if (!is_sleep && piano_rpmh_snap.wake_count < PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT) {
++				} else if (is_fast && piano_rpmh_snap.fast_count < PIANO_RPMH_FAST_PATH_SLOTS_MAX) {
++					piano_rpmh_snap.fast_slots[piano_rpmh_snap.fast_count++] =
++					    (struct piano_rpmh_tcs_slot_snap){ (uint8_t)t, (uint8_t)idx, a, d };
++				} else if (!is_sleep && !is_fast && piano_rpmh_snap.wake_count < PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT) {
+ 					piano_rpmh_snap.wake_slots[piano_rpmh_snap.wake_count++] =
+ 					    (struct piano_rpmh_tcs_slot_snap){ (uint8_t)t, (uint8_t)idx, a, d };
+ 				}
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index fea1e0c..30b53a3 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -72,17 +72,20 @@ void piano_s2idle_set_video_quiesced(bool quiesced);
+ #define PIANO_CMD_DB_PA             0x81C60000ULL
+ #define PIANO_CMD_DB_SIZE           0x20000u
+ 
+-/* muyu-stock-abl.dtb: qcom,tcs-config = <ACTIVE_TCS 3>, <SLEEP_TCS 2>, <WAKE_TCS 2>, <CONTROL_TCS 0> */
+-#define PIANO_RPMH_ACTIVE_TCS_BASE  0u
+-#define PIANO_RPMH_ACTIVE_TCS_CNT   3u
+-#define PIANO_RPMH_SLEEP_TCS_BASE   3u
+-/* muyu-stock-abl.dtb: qcom,tcs-config SLEEP_TCS count = 2 */
+-#define PIANO_RPMH_SLEEP_TCS_CNT    2u
+-#define PIANO_RPMH_WAKE_TCS_BASE    5u
+-#define PIANO_RPMH_WAKE_TCS_CNT     2u
+-#define PIANO_RPMH_TOTAL_TCS        7u
+-#define PIANO_RPMH_MAX_NCPT         16u
+-#define PIANO_RPMH_SLEEP_SLOTS_MAX  (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
++/* muyu-stock-dtb.dtb: apps_rsc drv-2 qcom,tcs-config = <ACTIVE 3>, <SLEEP 2>, <WAKE 2>, <CTRL 0>, <FAST_PATH 1> */
++#define PIANO_RPMH_ACTIVE_TCS_BASE     0u
++#define PIANO_RPMH_ACTIVE_TCS_CNT      3u
++#define PIANO_RPMH_SLEEP_TCS_BASE      3u
++/* muyu-stock-dtb.dtb: qcom,tcs-config SLEEP_TCS count = 2 */
++#define PIANO_RPMH_SLEEP_TCS_CNT       2u
++#define PIANO_RPMH_WAKE_TCS_BASE       5u
++#define PIANO_RPMH_WAKE_TCS_CNT        2u
++#define PIANO_RPMH_FAST_PATH_TCS_BASE  7u
++#define PIANO_RPMH_FAST_PATH_TCS_CNT   1u
++#define PIANO_RPMH_TOTAL_TCS           8u
++#define PIANO_RPMH_MAX_NCPT            16u
++#define PIANO_RPMH_SLEEP_SLOTS_MAX     (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
++#define PIANO_RPMH_FAST_PATH_SLOTS_MAX (PIANO_RPMH_FAST_PATH_TCS_CNT * PIANO_RPMH_MAX_NCPT)
+ 
+ /*
+  * XNU osfmk/console/serial_protos.h:113 sets SERIAL_CONS_BUF_SIZE = 256 and
+@@ -120,6 +123,9 @@ void piano_s2idle_set_video_quiesced(bool quiesced);
+ #define PIANO_RSC_NCPT_MASK         0x1Fu
+ #define PIANO_RSC_NCPT_SHIFT        27u /* Linux drivers/soc/qcom/rpmh-rsc.c: DRV_NCPT_SHIFT */
+ 
++_Static_assert(PIANO_RPMH_TCS_OFFSET + PIANO_RPMH_TOTAL_TCS * PIANO_RSC_TCS_STRIDE <= PIANO_RPMH_DRV2_SIZE,
++    "apps_rsc drv-2 TCS 0..7 window must fit within 0x10000");
++
+ /* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS */
+ #define PIANO_RPMH_TIMEOUT_MS       100u
+ 
+@@ -170,6 +176,7 @@ struct piano_rpmh_bcm_meta {
+ 	uint32_t addr;
+ 	uint8_t  vcd;
+ 	bool     keepalive;
++	bool     fastpath_reserved; /* FAST_PATH TCS 7 / dcvs_fp BCM (MC4/SH5): never withdraw */
+ };
+ 
+ struct piano_rpmh_cache_entry {
+@@ -191,8 +198,8 @@ struct piano_rpmh_name {
+ 	char     name[9];
+ };
+ 
+-/* Read-only snapshot of boot-chain ACTIVE TCS command words captured once at init. */
+-#define PIANO_RPMH_BOOT_ACTIVE_MAX (PIANO_RPMH_ACTIVE_TCS_CNT * PIANO_RPMH_MAX_NCPT)
++/* Read-only snapshot of boot-chain ACTIVE (0..2) and FAST_PATH (7) TCS command words captured once at init. */
++#define PIANO_RPMH_BOOT_ACTIVE_MAX ((PIANO_RPMH_ACTIVE_TCS_CNT + PIANO_RPMH_FAST_PATH_TCS_CNT) * PIANO_RPMH_MAX_NCPT)
+ 
+ struct piano_rpmh_boot_active_word {
+ 	uint8_t  tcs;
+@@ -214,6 +221,7 @@ struct piano_rpmh_cache {
+ 	uint32_t                      count;
+ 	uint32_t                      mmcx_addr;
+ 	uint32_t                      xo_addr;
++	uint32_t                      qphy_addr;
+ 	uint32_t                      cand_bcm_present_mask;
+ 	uint32_t                      cand_arc_present_mask;
+ 	uint32_t                      bcm_all_withdrawn;
+@@ -226,6 +234,7 @@ struct piano_rpmh_cache {
+ 	bool                          adsp_handover_done;
+ 	bool                          bcm_all_enabled;
+ 	bool                          xo_wake_applied;
++	bool                          qphy_present;
+ 	bool                          mmcx_sleep_released;
+ };
+ 
+@@ -265,9 +274,9 @@ piano_rpmh_name_eq8(const uint8_t a[8], const char *s)
+ static inline bool
+ piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
+ {
+-	/* Linux drivers/interconnect/qcom/sm8750.c (.keepalive = true, SN2 excluded). */
++	/* SM8635 keepalive BCMs (SM8750-only QUP2 removed). */
+ 	static const char *const keepalives[] = {
+-		"CN0", "MC0", "QUP0", "QUP1", "QUP2", "SH0", "SN0",
++		"CN0", "MC0", "QUP0", "QUP1", "SH0", "SN0",
+ 	};
+ 	for (uint32_t i = 0; i < (uint32_t)(sizeof(keepalives) / sizeof(keepalives[0])); i++) {
+ 		if (piano_rpmh_name_eq8(id, keepalives[i])) {
+@@ -277,14 +286,35 @@ piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
+ 	return false;
+ }
+ 
++/*
++ * SM8635 dcvs_fp FAST_PATH TCS 7 BCMs (MC4 DDR, SH5 LLCC): kept strictly untouched
++ * (NOT in keepalives[] because keepalives emit SLEEP=0/WAKE=1, and NOT in
++ * candidate_hlos_bcms[]) until live TCS 7 readout proves withdrawal safe.
++ */
++static inline bool
++piano_rpmh_is_fastpath_reserved_bcm_name(const uint8_t id[8])
++{
++	static const char *const reserved[] = {
++		"MC4", "SH5",
++	};
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(reserved) / sizeof(reserved[0])); i++) {
++		if (piano_rpmh_name_eq8(id, reserved[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /*
+  * Candidate HLOS BCMs resolved strictly against SM8635 cmd-db (0x81c60000) when
+  * piano-sleep-bcm-all=1 (clean-room port; design source: erhai-full commit 77e8098
+- * & Linux bcm-voter/icc_sync_state; zero GPL code copied). Every name absent from
+- * SM8635 cmd-db is skipped and logged at init rather than hardcoded.
++ * & Linux bcm-voter/icc_sync_state; zero GPL code copied). Includes SM8635 IP0;
++ * removes SM8750 leftovers QUP2/UBW0. dcvs-fp BCMs MC4/SH5 are reserved untouched
++ * via piano_rpmh_is_fastpath_reserved_bcm_name() until live TCS 7 readout proves safe.
++ * Every name absent from SM8635 cmd-db is skipped and logged at init.
+  */
+-#define PIANO_RPMH_CAND_HLOS_BCM_COUNT 19u
+-#define PIANO_RPMH_CAND_ARC_COUNT      13u
++#define PIANO_RPMH_CAND_HLOS_BCM_COUNT 18u
++#define PIANO_RPMH_CAND_ARC_COUNT      11u
+ 
+ /*
+  * Wake vote for xo.lvl (clean-room port; design source: erhai-full commit bfbe2088
+@@ -297,8 +327,8 @@ static inline const char *const *
+ piano_rpmh_candidate_hlos_bcms(uint32_t *count_out)
+ {
+ 	static const char *const bcms[PIANO_RPMH_CAND_HLOS_BCM_COUNT] = {
+-		"ACV", "CE0", "CN0", "CN1", "CO0", "LP0", "MC0", "MM0", "MM1", "QUP0",
+-		"QUP1", "QUP2", "SH0", "SH1", "SN0", "SN2", "SN3", "SN4", "UBW0",
++		"ACV", "CE0", "CN0", "CN1", "CO0", "IP0", "LP0", "MC0", "MM0", "MM1",
++		"QUP0", "QUP1", "SH0", "SH1", "SN0", "SN2", "SN3", "SN4",
+ 	};
+ 	if (count_out != NULL) {
+ 		*count_out = PIANO_RPMH_CAND_HLOS_BCM_COUNT;
+@@ -329,15 +359,16 @@ static inline const char *const *
+ piano_rpmh_candidate_arcs(uint32_t *count_out)
+ {
+ 	/*
+-	 * Candidate ARC domain names (design: Linux rpmhpd + clk-rpmh bi_tcxo).
+-	 * Resolved strictly against SM8635 cmd-db; absent names are skipped and logged.
++	 * SM8635 (cliffs) ARC domain names cross-checked against muyu-stock-dtb.dtb
++	 * (apps_rsc_drv2 rpmh-regulator-* + xo.lvl from cliffs-rpmh-clk). SM8750-only
++	 * gmxc.lvl and nsp2.lvl are removed.
+ 	 * lcx.lvl / lmx.lvl remain ADSP proxy votes withdrawn only after SMP2P kHandover.
+ 	 * mmcx.lvl is preserved untouched across sleep to protect display/DPU/DSI state.
+ 	 */
+ 	static const char *const arcs[PIANO_RPMH_CAND_ARC_COUNT] = {
+-		"cx.lvl", "ebi.lvl", "gfx.lvl", "gmxc.lvl", "lcx.lvl",
+-		"lmx.lvl", "mx.lvl", "mmcx.lvl", "mss.lvl", "mxc.lvl",
+-		"nsp.lvl", "nsp2.lvl", "xo.lvl",
++		"cx.lvl", "ebi.lvl", "gfx.lvl", "lcx.lvl", "lmx.lvl",
++		"mx.lvl", "mmcx.lvl", "mss.lvl", "mxc.lvl", "nsp.lvl",
++		"xo.lvl",
+ 	};
+ 	if (count_out != NULL) {
+ 		*count_out = PIANO_RPMH_CAND_ARC_COUNT;
+@@ -543,6 +574,8 @@ struct piano_rpmh_suspend_snap {
+ 	uint32_t                        sleep_count;
+ 	struct piano_rpmh_tcs_slot_snap wake_slots[PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT];
+ 	uint32_t                        wake_count;
++	struct piano_rpmh_tcs_slot_snap fast_slots[PIANO_RPMH_FAST_PATH_SLOTS_MAX];
++	uint32_t                        fast_count;
+ 	struct piano_rpmh_cache_snap    cache[PIANO_RPMH_MAX_CACHE];
+ 	uint32_t                        cache_count;
+ };
+@@ -735,6 +768,7 @@ piano_rpmh_format_tcs_snap(const struct piano_rpmh_cache *c, const struct piano_
+ 	}
+ 	piano_rpmh_emit_tcs_group(c, n, "sleep-tcs", snap->sleep_slots, snap->sleep_count, emit, ctx);
+ 	piano_rpmh_emit_tcs_group(c, n, "wake-tcs", snap->wake_slots, snap->wake_count, emit, ctx);
++	piano_rpmh_emit_tcs_group(c, n, "fast-path-tcs", snap->fast_slots, snap->fast_count, emit, ctx);
+ 	piano_rpmh_emit_cache_snap(c, n, snap->cache, snap->cache_count, emit, ctx);
+ }
+ 
+@@ -914,6 +948,8 @@ piano_rpmh_seed_from_cmddb_opts(struct piano_rpmh_cache *c, const void *blob, si
+ 		c->cand_arc_present_mask = 0u;
+ 		c->xo_wake_applied = false;
+ 		c->xo_addr = 0u;
++		c->qphy_present = false;
++		c->qphy_addr = 0u;
+ 	}
+ 	if (c == NULL || blob == NULL || (((uintptr_t)blob) & 3u) != 0u ||
+ 	    blob_bytes < sizeof(struct piano_cmddb_header)) {
+@@ -969,6 +1005,7 @@ piano_rpmh_seed_from_cmddb_opts(struct piano_rpmh_cache *c, const void *blob, si
+ 					}
+ 				}
+ 				const bool keep = piano_rpmh_is_keepalive_bcm_name(ent_id);
++				const bool fp_res = piano_rpmh_is_fastpath_reserved_bcm_name(ent_id);
+ 				const int cand_bcm = piano_rpmh_find_cand_hlos_bcm_idx(ent_id);
+ 				if (cand_bcm >= 0) {
+ 					c->cand_bcm_present_mask |= (1u << (uint32_t)cand_bcm);
+@@ -978,8 +1015,11 @@ piano_rpmh_seed_from_cmddb_opts(struct piano_rpmh_cache *c, const void *blob, si
+ 					m->addr = ent_addr;
+ 					m->vcd = vcd;
+ 					m->keepalive = keep;
++					m->fastpath_reserved = fp_res;
+ 				}
+-				if (keep) {
++				if (fp_res) {
++					/* Never seed FAST_PATH TCS 7 DDR/LLCC BCMs (MC4/SH5) into sleep/wake cache. */
++				} else if (keep) {
+ 					struct piano_rpmh_cache_entry *e =
+ 					    piano_rpmh_cache_get_or_add(c, ent_addr, PIANO_CMD_DB_SLV_BCM);
+ 					if (e != NULL) {
+@@ -1001,6 +1041,10 @@ piano_rpmh_seed_from_cmddb_opts(struct piano_rpmh_cache *c, const void *blob, si
+ 				if (piano_rpmh_name_eq8(ent_id, "mmcx.lvl")) {
+ 					c->mmcx_addr = ent_addr;
+ 				}
++				if (piano_rpmh_name_eq8(ent_id, "qphy.lvl")) {
++					c->qphy_present = true;
++					c->qphy_addr = ent_addr;
++				}
+ 				const int cand_arc = piano_rpmh_find_cand_arc_idx(ent_id);
+ 				if (cand_arc >= 0) {
+ 					c->cand_arc_present_mask |= (1u << (uint32_t)cand_arc);
+@@ -1035,8 +1079,8 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+ }
+ 
+ /*
+- * Capture boot-chain ACTIVE TCS command words once at init (strictly read-only).
+- * Completed AMC transfers clear CMD_ENABLE while keeping ADDR/DATA intact.
++ * Capture boot-chain ACTIVE (0..2) and FAST_PATH (7) TCS command words once at init
++ * (strictly read-only). Completed transfers clear CMD_ENABLE while keeping ADDR/DATA intact.
+  */
+ static inline void
+ piano_rpmh_capture_active_words(const struct piano_rpmh_io *io, uint32_t ncpt,
+@@ -1049,7 +1093,11 @@ piano_rpmh_capture_active_words(const struct piano_rpmh_io *io, uint32_t ncpt,
+ 	if (ncpt == 0u || ncpt > PIANO_RPMH_MAX_NCPT) {
+ 		ncpt = PIANO_RPMH_MAX_NCPT;
+ 	}
+-	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
++	for (uint32_t t = PIANO_RPMH_ACTIVE_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
++		if (t >= PIANO_RPMH_ACTIVE_TCS_BASE + PIANO_RPMH_ACTIVE_TCS_CNT &&
++		    t < PIANO_RPMH_FAST_PATH_TCS_BASE) {
++			continue;
++		}
+ 		for (uint32_t idx = 0u; idx < ncpt; idx++) {
+ 			const uint32_t a = io->rd32(io->ctx,
+ 			    PIANO_RPMH_TCS_OFFSET + PIANO_RSC_TCS_STRIDE * t +
+@@ -1072,6 +1120,50 @@ piano_rpmh_capture_active_words(const struct piano_rpmh_io *io, uint32_t ncpt,
+ 	cap->captured = true;
+ }
+ 
++static inline void
++piano_rpmh_emit_fast_path_cap(const struct piano_rpmh_cache *c,
++    const struct piano_rpmh_boot_active_cap *cap,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (c == NULL || emit == NULL) {
++		return;
++	}
++	uint32_t total = 0u;
++	if (cap != NULL && cap->captured) {
++		for (uint32_t i = 0u; i < cap->count; i++) {
++			if (cap->words[i].tcs >= PIANO_RPMH_FAST_PATH_TCS_BASE) {
++				total++;
++			}
++		}
++	}
++	char head[80];
++	size_t hp = piano_rpmh_append_str(head, sizeof(head), 0u, "piano-rpmh: fast-path tcs7 (");
++	hp = piano_rpmh_append_u32(head, sizeof(head), hp, total);
++	(void)piano_rpmh_append_str(head, sizeof(head), hp, "): ");
++	struct piano_line_packer packer;
++	piano_line_packer_init_fixed(&packer, head, emit, ctx);
++	if (total == 0u) {
++		piano_line_packer_add(&packer, "none", NULL);
++	} else {
++		for (uint32_t i = 0u; i < cap->count; i++) {
++			if (cap->words[i].tcs < PIANO_RPMH_FAST_PATH_TCS_BASE) {
++				continue;
++			}
++			char cmd[56];
++			char item[80];
++			piano_rpmh_format_cmd(c, cap->words[i].addr, cap->words[i].data, cmd, sizeof(cmd));
++			size_t p = piano_rpmh_append_str(item, sizeof(item), 0u, "tcs");
++			p = piano_rpmh_append_u32(item, sizeof(item), p, cap->words[i].tcs);
++			p = piano_rpmh_append_str(item, sizeof(item), p, "[");
++			p = piano_rpmh_append_u32(item, sizeof(item), p, cap->words[i].cmd);
++			p = piano_rpmh_append_str(item, sizeof(item), p, "] ");
++			(void)piano_rpmh_append_str(item, sizeof(item), p, cmd);
++			piano_line_packer_add(&packer, item, ", ");
++		}
++	}
++	piano_line_packer_finish(&packer);
++}
++
+ /*
+  * Record a boot-chain ACTIVE TCS non-keepalive BCM word for sleep withdrawal when
+  * piano-sleep-bcm-all=1 (design: erhai-full commit 77e8098; zero GPL code copied).
+@@ -1081,8 +1173,11 @@ piano_rpmh_capture_active_words(const struct piano_rpmh_io *io, uint32_t ncpt,
+ static inline bool
+ piano_rpmh_seed_boot_word(struct piano_rpmh_cache *c, uint32_t addr, uint32_t data)
+ {
+-	if (c == NULL || !c->bcm_all_enabled || addr == 0u ||
+-	    piano_rpmh_find_bcm_meta(c, addr) == NULL) {
++	if (c == NULL || !c->bcm_all_enabled || addr == 0u) {
++		return false;
++	}
++	const struct piano_rpmh_bcm_meta *bm = piano_rpmh_find_bcm_meta(c, addr);
++	if (bm == NULL || bm->fastpath_reserved) {
+ 		return false;
+ 	}
+ 	struct piano_rpmh_cache_entry *e =
+@@ -1106,6 +1201,10 @@ piano_rpmh_apply_boot_active_words(struct piano_rpmh_cache *c,
+ 	}
+ 	uint32_t applied = 0u;
+ 	for (uint32_t i = 0u; i < cap->count; i++) {
++		if (cap->words[i].tcs >= PIANO_RPMH_FAST_PATH_TCS_BASE) {
++			/* FAST_PATH TCS 7 is read-only inspection only; never withdraw via sleep cache. */
++			continue;
++		}
+ 		if (piano_rpmh_seed_boot_word(c, cap->words[i].addr, cap->words[i].data)) {
+ 			applied++;
+ 		}
+@@ -1120,6 +1219,10 @@ piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t ad
+ 	if (addr == 0u) {
+ 		return;
+ 	}
++	const struct piano_rpmh_bcm_meta *bm = piano_rpmh_find_bcm_meta(c, addr);
++	if (bm != NULL && bm->fastpath_reserved) {
++		return;
++	}
+ 	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, addr, 0u);
+ 	if (e == NULL) {
+ 		return;
+@@ -1155,6 +1258,10 @@ piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t ad
+ static inline bool
+ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
+ {
++	const struct piano_rpmh_bcm_meta *bm = piano_rpmh_find_bcm_meta(c, addr);
++	if (bm != NULL && bm->fastpath_reserved) {
++		return false;
++	}
+ 	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, addr, 0u);
+ 	if (e == NULL) {
+ 		return false;
+@@ -1205,6 +1312,10 @@ static inline bool
+ piano_rpmh_entry_emit_sleep(const struct piano_rpmh_cache *c, const struct piano_rpmh_cache_entry *e,
+     bool *emit_wake)
+ {
++	const struct piano_rpmh_bcm_meta *bm = piano_rpmh_find_bcm_meta(c, e->addr);
++	if (bm != NULL && bm->fastpath_reserved) {
++		return false;
++	}
+ 	if (e->is_adsp_proxy && !c->adsp_handover_done) {
+ 		return false;
+ 	}
+@@ -1856,6 +1967,53 @@ piano_rpmh_emit_bcm_all_report(struct piano_rpmh_cache *c,
+ 		}
+ 		piano_line_packer_finish(&packer);
+ 	}
++	/* Enumerate ALL SLV_BCM and SLV_ARC entries discovered from SM8635 cmd-db. */
++	for (uint32_t pass = 0u; pass < 2u; pass++) {
++		const uint8_t target_slv = pass == 0u ? PIANO_CMD_DB_SLV_BCM : PIANO_CMD_DB_SLV_ARC;
++		uint32_t total = 0u;
++		for (uint32_t i = 0u; i < c->name_count; i++) {
++			if (c->names[i].slv_id == target_slv) {
++				total++;
++			}
++		}
++		char head[80];
++		size_t p = piano_rpmh_append_str(head, sizeof(head), 0u,
++		    pass == 0u ? "piano-rpmh: sm8635 cmd-db all SLV_BCM (" :
++		    "piano-rpmh: sm8635 cmd-db all SLV_ARC (");
++		p = piano_rpmh_append_u32(head, sizeof(head), p, total);
++		(void)piano_rpmh_append_str(head, sizeof(head), p, "): ");
++		struct piano_line_packer packer;
++		piano_line_packer_init_fixed(&packer, head, emit, ctx);
++		if (total == 0u) {
++			piano_line_packer_add(&packer, "none", NULL);
++		} else {
++			for (uint32_t i = 0u; i < c->name_count; i++) {
++				if (c->names[i].slv_id != target_slv) {
++					continue;
++				}
++				char item[40];
++				size_t q = piano_rpmh_append_str(item, sizeof(item), 0u, c->names[i].name);
++				q = piano_rpmh_append_str(item, sizeof(item), q, "(");
++				q = piano_rpmh_append_hex(item, sizeof(item), q, c->names[i].addr);
++				(void)piano_rpmh_append_str(item, sizeof(item), q, ")");
++				piano_line_packer_add(&packer, item, ", ");
++			}
++		}
++		piano_line_packer_finish(&packer);
++	}
++	{
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u,
++		    "piano-rpmh: sm8635 cmd-db qphy.lvl ");
++		if (c->qphy_present) {
++			p = piano_rpmh_append_str(line, sizeof(line), p, "present(");
++			p = piano_rpmh_append_hex(line, sizeof(line), p, c->qphy_addr);
++			(void)piano_rpmh_append_str(line, sizeof(line), p, ")");
++		} else {
++			(void)piano_rpmh_append_str(line, sizeof(line), p, "absent");
++		}
++		emit(ctx, line);
++	}
+ 	if (!c->bcm_all_enabled) {
+ 		return;
+ 	}
+-- 
+2.50.1 (Apple Git-155)

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Clear macos_nvram boot-guard attempt counters (LBAs 0..1) once desktop boot
+  is verified healthy (WindowServer running stably and uptime >= 30s).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.boot-healthy</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/Library/Application Support/Muyu/bin/boot-healthy.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/muyu-boot-healthy.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/muyu-boot-healthy.log</string>
+</dict>
+</plist>

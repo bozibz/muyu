@@ -1,0 +1,2 @@
+/* Single source of truth: boards/muyu/sm8635.dtsi */
+/include/ "../../../boards/muyu/sm8635.dtsi"

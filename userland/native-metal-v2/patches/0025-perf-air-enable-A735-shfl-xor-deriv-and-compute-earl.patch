@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Tue, 29 Dec 2026 17:01:31 +0800
+Subject: [PATCH] perf(air): enable A735 shfl.xor derivatives and Compute
+ early_preamble
+
+Port Adreno 732/735 (0x43030b00 / FD735) compiler wins from uke-NativeMetal
+(309985b + 5b7c5af):
+- cpp/air-to-nir/src/ir3_pipeline.cpp: allow 0x43030b00 in
+  lower_fs_deriv_to_shfl_xor() instead of returning false on
+  chip_id < 0x43050000u, replacing cat5 TP stalls with SP-internal
+  shfl.xor fragment derivatives in pure-ALU shaders (e.g. WindowServer
+  Liquid Glass SDF passes).
+- cpp/air-to-nir/src/air_to_nir_cabi.cpp: enable hardware early_preamble
+  by default on Compute shaders (dev_info / dev_info_nosalu) for A735
+  since compute does not use HW-VSC culling, while keeping Graphics
+  (dev_info_gfx) conservative under the existing NM_AIR_A735_EARLY_PREAMBLE
+  A/B toggle. Ensure ir3_gfx / ir3_gfx_safe are created whenever
+  dev_info_gfx differs from dev_info in either preamble property.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp | 20 ++++++++++++++------
+ cpp/air-to-nir/src/ir3_pipeline.cpp    |  2 +-
+ 2 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index cfa13e0..309c6c6 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -318,19 +318,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
+         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
++    } else if (chip_id == NM_AIR_CHIP_ADRENO_732) {
++        // Adreno 732/735 (0x43030b00 / FD735): Compute shaders do not use HW-VSC culling, so keep
++        // hardware early preambles enabled on Compute (dev_info / dev_info_nosalu) while keeping
++        // Graphics (dev_info_gfx) conservative unless NM_AIR_A735_EARLY_PREAMBLE=1 /
++        // NM_AIR_A740_EARLY_PREAMBLE=1 is set.
++        ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+         // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+         ctx->dev_info.props.has_early_preamble = false;
+-    } else if (chip_id == NM_AIR_CHIP_ADRENO_732 &&
+-               (!a735_early_preamble_enabled() || early_preamble_disabled())) {
+-        // On Adreno 732/735 (a7xx_gen2), allow independent A/B via NM_AIR_A735_EARLY_PREAMBLE
+-        // (falling back to NM_AIR_A740_EARLY_PREAMBLE when unset).
+-        ctx->dev_info.props.has_early_preamble = false;
+     }
+     ctx->dev_info_gfx = ctx->dev_info;
++    if (chip_id == NM_AIR_CHIP_ADRENO_732 &&
++        (!a735_early_preamble_enabled() || early_preamble_disabled())) {
++        ctx->dev_info_gfx.props.has_early_preamble = false;
++    }
+     // Single-thread (1,1,1) compute workgroups have zero sibling lanes to share SALU registers
+     // with; leaving has_scalar_alu=true forces loop accumulators into the 32-slot r48..r55 file
+     // which cannot execute cat3 mad.f32 and thrashes with mov/xor swaps + (ss) stalls (e.g. SNL
+@@ -369,7 +374,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+     }
+-    if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
++    if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble !=
++            ctx->dev_info.props.load_shader_consts_via_preamble ||
++        ctx->dev_info_gfx.props.has_early_preamble !=
++            ctx->dev_info.props.has_early_preamble) {
+         ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+         ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+         if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index e2776c8..c4544e2 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -5676,7 +5676,7 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+     if (s_disable || s_force_fine || !nir || nir->info.stage != MESA_SHADER_FRAGMENT ||
+-        chip_id < 0x43050000u) {
++        (chip_id < 0x43050000u && chip_id != 0x43030b00u)) {
+         return false;
+     }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

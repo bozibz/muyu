@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# DEPRECATED COMPATIBILITY SHIM — canonical golden baseline moved to boards/muyu/Sample.plist
+# (NVRAM.Add.7C436110-AB2A-4BBB-A880-FE41995C9F82.boot-args).
+# Retained only for out-of-tree callers that pass --baseline/--boot-recipe pointing to this TOML.
+# Solidified 120 fps persistent 12 GB recipe (winN-final-12g-27ff) for Xiaomi Pad 7 Pro (muyu).
+# Derived from winF-phase1-12g/BOOT-27ff.BIN baseline with sprint-verified wins:
+#   - muyu-cpufreq-perf=95 (with muyu-cpufreq-prime=72 and gpu_turbo=30: 117.837 fps, 1.193% long, 76.9 C peak, 0 band=1)
+#   - piano-dpu-clean-skip=1 (strict WC policy, ~17-18 us DPU flip work, 0 spot-check mismatches)
+#   - vm_compressor=4 (removed vm_compression_limit=1572864), vm_compressor_validation=0
+#   - Removed -v (logs continue to pstore-console + piano-nvram-log=1)
+#   - Reduced sm8750-bt-delay=20 -> 5, piano-usbhost-delay=15 -> 5
+#   - Removed debug overhead: ca-metal-stats=1, piano-dpu-cadence=5
+#   - Added native-ufs-esp=1
+#   - muyu-touch-doze-rearm=1 is intentionally omitted (110 ms first-touch freeze bug)
+# Driver defaults preserved by omission:
+#   - piano-dpu-smmu: default 2 (drivers/soc/display/PianoDpu/PianoDpu.cpp:78)
+#   - piano-dpu-cursor: default 1 (drivers/soc/display/PianoDpu/DpuFlip.cpp,
+#       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp, boards/muyu/board.toml)
+#   - piano-dpu-ubwc: default 2 (drivers/soc/display/PianoDpu/DpuFlip.cpp:1093,
+#       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp:1265-1266, boards/muyu/board.toml:153)
+
+[recipe]
+name = "winN-final-12g-27ff"
+page_profile = "4k"
+persistent_data = true
+project_image = true
+reset_after = 0
+
+[defaults]
+# Expected driver defaults when omitted from boot-args.
+piano-dpu-smmu = 2
+piano-dpu-cursor = 1
+piano-dpu-ubwc = 2
+
+[baseline]
+tokens = [
+  "sheng-smp=1",
+  "native-ufs-root=1",
+  "native-ufs-esp=1",
+  "offline-apfs-load=1",
+  "data-persist=2",
+  "data-store-flatten=1",
+  "rootauth=0",
+  "union-hide-lower=1",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
+  "sm8750-bt=5",
+  "sm8750-bt-delay=5",
+  "project-image=1",
+  "armcpu-spi-ipi=1",
+  "pstore-console=0xa7000000",
+  "pstore-console-size=0xe0000",
+  "piano-panic-record=0xa70e0000",
+  "vm_compressor=4",
+  "vm_compressor_validation=0",
+  "droidvm-timebase-hz=24000000",
+  "k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd",
+  "acm_fastsim=1",
+  "panic_on_crash_disabled=1",
+  "piano-dpu=2",
+  "piano-rtc=1",
+  "piano-rtc-offset=1754727358",
+  "piano-cpuidle=3",
+  "muyu-cpufreq=65",
+  "muyu-cpufreq-perf=95",
+  "muyu-cpufreq-mid=48",
+  "muyu-cpufreq-prime=72",
+  "muyu-cpufreq-idle=15",
+  "muyu-cpufreq-hold-ms=300",
+  "muyu-bus-dcvs=1",
+  "muyu-rpmh-unproxy=2",
+  "native-gop-display-builtin=1",
+  "native-gop-display-120=1",
+  "piano-dpu-flip=4",
+  "piano-wifi-iova=1",
+  "piano-video=6",
+  "piano-video-vt=1",
+  "piano-video-irq=1",
+  "piano-video-direct=1",
+  "piano-video-hevc10=1",
+  "piano-video-vp9=1",
+  "muyu-audio=192",
+  "muyu-touch-irq=1",
+  "piano-usbhost=6",
+  "piano-usbhost-delay=5",
+  "piano-usbhost-period=500",
+  "piano-wifi=8",
+  "piano-wifi-country=CN",
+  "piano-wifi-cal=1",
+  "piano-wifi-qmi-stock=1",
+  "piano-wifi-wmiinit-ext=16",
+  "piano-wifi-l6pre=9892799",
+  "piano-wifi-l6rxsel=2",
+  "piano-wifi-rxhash=2",
+  "piano-wifi-rxhash-postvdev=1",
+  "piano-wifi-l7=7999",
+  "piano-wifi-defer=3",
+  "piano-wifi-apple80211=1",
+  "piano-wifi-sheng=511",
+  "piano-wifi-native-boot=1",
+  "piano-wifi-phy=3",
+  "native-gop-display-flip-lossless=1",
+  "native-gop-display-copy-threads=6",
+  "piano-dpu-clean-skip=1",
+  "piano-dpu-clean-threads=2",
+  "sheng-gpu-frame-hold=6",
+  "muyu-thermal-off=0",
+  "muyu-thermal-shutdown=1",
+  "muyu-thermal-performance=1",
+]
+
+[allowlist]
+# Explicit boot-arg keys permitted to be added, omitted, or modified relative to [baseline].
+keys = [
+  "armcpu-edge",
+  "muyu-cpufreq-mid",
+  "piano-wifi-l8status",
+]

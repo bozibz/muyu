@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""macOS CLI tool to inspect and safely update MuyuCore EFI/DARWIN/config.plist.
+
+Commands:
+  muyu-config get <dotted.key>
+  muyu-config set <dotted.key> <value> [--type auto|str|int|bool|hex]
+  muyu-config profile [list|show|<name>]
+
+When --file is omitted on macOS, mounts the macos_esp partition temporarily,
+validates the updated plist with tools/muyu-validate before committing, preserves
+the previous version as config.prev.plist, and writes atomically (tmp+fsync+replace).
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+from typing import Iterator
+
+TOOLS_DIR = Path(__file__).resolve().parent
+VALIDATOR_PATH = TOOLS_DIR / "muyu-validate"
+REL_CONFIG_PATH = Path("EFI/DARWIN/config.plist")
+REL_PREV_PATH = Path("EFI/DARWIN/config.prev.plist")
+
+PROFILE_ALIASES = {
+    "performance": "Performance",
+    "性能": "Performance",
+    "balanced": "Balanced",
+    "平衡": "Balanced",
+    "battery": "Battery",
+    "续航": "Battery",
+}
+
+
+def _load_validator():
+    loader = SourceFileLoader("muyu_validate_mod", str(VALIDATOR_PATH))
+    spec = spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError(f"cannot load validator from {VALIDATOR_PATH}")
+    mod = module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _verify_esp_info(dev_id: str) -> dict:
+    """Verify via diskutil info -plist that dev_id is an EFI/FAT/MS-DOS volume."""
+    raw = subprocess.check_output(["diskutil", "info", "-plist", f"/dev/{dev_id}"])
+    info = plistlib.loads(raw)
+    content = str(info.get("Content") or "")
+    fs_type = str(info.get("FilesystemType") or "").lower()
+    fs_name = str(info.get("FilesystemName") or "").lower()
+    efi_contents = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}
+    fat_contents = {"DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+    allowed_fs = {"msdos", "fat32", "fat16", "fat12", "vfat"}
+    if fs_type and fs_type not in allowed_fs:
+        raise RuntimeError(f"Refusing non-ESP/FAT filesystem {fs_type!r} on /dev/{dev_id}")
+    if not (
+        content in efi_contents
+        or content in fat_contents
+        or fs_type in allowed_fs
+        or "ms-dos" in fs_name
+        or ("fat" in fs_name and "exfat" not in fs_name)
+    ):
+        raise RuntimeError(
+            f"Refusing non-ESP partition /dev/{dev_id} (content={content!r}, fs_type={fs_type!r})"
+        )
+    return info
+
+
+def _find_esp_device(label: str, media_name: str = "Native ESP Media") -> tuple[str, str | None]:
+    """Return (device_identifier, existing_mountpoint_or_None) for Native ESP Media / macos_esp.
+
+    Exact matching only (never substring). Prefers exact MediaName match on the bounded
+    NativeUfs auxiliary block device, then falls back to exact VolumeName/PartitionName match.
+    """
+    out = subprocess.check_output(["diskutil", "list", "-plist"])
+    data = plistlib.loads(out)
+    label_low = label.lower()
+    media_matches: list[tuple[str, str | None]] = []
+    label_matches: list[tuple[str, str | None]] = []
+
+    def visit(entry: dict) -> None:
+        dev_id = entry.get("DeviceIdentifier")
+        parts = entry.get("Partitions") or []
+        if dev_id:
+            mp = entry.get("MountPoint") or None
+            if media_name and entry.get("MediaName") == media_name:
+                if not parts:
+                    media_matches.append((dev_id, mp))
+                else:
+                    # Prefer a FAT/EFI child slice when the bounded disk carries a partition table.
+                    fat_children = [
+                        (p["DeviceIdentifier"], p.get("MountPoint") or None)
+                        for p in parts
+                        if p.get("DeviceIdentifier")
+                        and str(p.get("Content") or "") in {
+                            "EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                            "DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12",
+                        }
+                    ]
+                    if fat_children:
+                        media_matches.extend(fat_children)
+                    else:
+                        media_matches.append((dev_id, mp))
+            vol = entry.get("VolumeName")
+            pname = entry.get("PartitionName")
+            if (isinstance(vol, str) and vol.lower() == label_low) or (
+                isinstance(pname, str) and pname.lower() == label_low
+            ):
+                label_matches.append((dev_id, mp))
+        for part in parts:
+            visit(part)
+
+    for disk in data.get("AllDisksAndPartitions", []):
+        visit(disk)
+
+    if len(media_matches) > 1:
+        raise RuntimeError(f"Ambiguous ESP media {media_name!r}: {[m[0] for m in media_matches]}")
+    if len(media_matches) == 1:
+        dev_id, mp = media_matches[0]
+        info = _verify_esp_info(dev_id)
+        return dev_id, mp or info.get("MountPoint") or None
+    if len(label_matches) > 1:
+        raise RuntimeError(f"Ambiguous ESP label {label!r}: {[m[0] for m in label_matches]}")
+    if len(label_matches) == 1:
+        dev_id, mp = label_matches[0]
+        info = _verify_esp_info(dev_id)
+        return dev_id, mp or info.get("MountPoint") or None
+    raise RuntimeError(
+        f"ESP partition {media_name!r} / {label!r} not found (pass --file for offline editing)"
+    )
+
+
+@contextmanager
+def open_config_path(
+    explicit_file: Path | None,
+    esp_label: str,
+    esp_media: str = "Native ESP Media",
+) -> Iterator[Path]:
+    if explicit_file is not None:
+        yield explicit_file.expanduser()
+        return
+    if sys.platform != "darwin":
+        raise RuntimeError("ESP auto-mount requires macOS (pass --file <path> on other platforms)")
+    dev_id, existing_mp = _find_esp_device(esp_label, media_name=esp_media)
+    if existing_mp:
+        yield Path(existing_mp) / REL_CONFIG_PATH
+        return
+    mp = Path(tempfile.mkdtemp(prefix="muyu-esp-"))
+    mounted = False
+    try:
+        subprocess.run(["diskutil", "mount", "-mountPoint", str(mp), f"/dev/{dev_id}"], check=True)
+        mounted = True
+        yield mp / REL_CONFIG_PATH
+    finally:
+        if mounted:
+            subprocess.run(["diskutil", "unmount", str(mp)], check=False)
+        try:
+            mp.rmdir()
+        except OSError:
+            pass
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        _fsync_dir(target.parent)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def commit_config(cfg_path: Path, data: dict) -> None:
+    """Validate serialized plist before atomically updating config.plist and config.prev.plist."""
+    payload = plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True)
+    validator = _load_validator()
+    errors = validator.validate_bytes(payload)
+    if errors:
+        msg = "\n".join(f"  - {e}" for e in errors)
+        raise ValueError(f"Refusing to write invalid config.plist:\n{msg}")
+
+    prev_path = cfg_path.parent / REL_PREV_PATH.name
+    if cfg_path.is_file():
+        _atomic_write(prev_path, cfg_path.read_bytes())
+    _atomic_write(cfg_path, payload)
+
+
+def _split_key(dotted: str) -> list[str]:
+    parts = [p for p in dotted.split(".") if p]
+    if not parts:
+        raise ValueError("Key must be non-empty")
+    return parts
+
+
+def _get_nested(data: dict, dotted: str):
+    cur = data
+    for part in _split_key(dotted):
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(dotted)
+        cur = cur[part]
+    return cur
+
+
+def _parse_value(raw: str, kind: str, existing=None):
+    if kind == "str":
+        return raw
+    if kind == "int":
+        return int(raw, 0)
+    if kind == "bool":
+        low = raw.lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"Invalid boolean value: {raw!r}")
+    if kind == "hex":
+        return bytes.fromhex(raw.replace(" ", "").replace(":", ""))
+    # auto
+    if isinstance(existing, bool):
+        return _parse_value(raw, "bool")
+    if isinstance(existing, int) and not isinstance(existing, bool):
+        return int(raw, 0)
+    if isinstance(existing, bytes):
+        return bytes.fromhex(raw.replace(" ", "").replace(":", ""))
+    if raw.lower() == "true":
+        return True
+    if raw.lower() == "false":
+        return False
+    return raw
+
+
+def _set_nested(data: dict, dotted: str, raw_val: str, kind: str) -> None:
+    parts = _split_key(dotted)
+    cur = data
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if nxt is None:
+            nxt = {}
+            cur[part] = nxt
+        elif not isinstance(nxt, dict):
+            raise ValueError(f"Parent key {part!r} is not a dict")
+        cur = nxt
+    leaf = parts[-1]
+    existing = cur.get(leaf)
+    cur[leaf] = _parse_value(raw_val, kind, existing=existing)
+
+
+def _format_value(val) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, bytes):
+        return val.hex()
+    if isinstance(val, (dict, list)):
+        return plistlib.dumps(val, fmt=plistlib.FMT_XML).decode("utf-8").strip()
+    return str(val)
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
+        data = plistlib.loads(cfg_path.read_bytes())
+        val = _get_nested(data, args.key)
+        print(_format_value(val))
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
+        data = plistlib.loads(cfg_path.read_bytes())
+        _set_nested(data, args.key, args.value, args.type)
+        commit_config(cfg_path, data)
+        print(f"Updated {args.key} in {cfg_path}")
+    return 0
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
+        data = plistlib.loads(cfg_path.read_bytes())
+        misc = data.setdefault("Misc", {})
+        boot = misc.setdefault("Boot", {})
+        profiles = misc.get("Profiles", {})
+        current = boot.get("Profile", "Performance")
+
+        if args.name is None or args.name == "show":
+            print(current)
+            return 0
+        if args.name == "list":
+            names = list(profiles.keys()) or ["Performance", "Balanced", "Battery"]
+            for name in names:
+                mark = "*" if name == current else " "
+                desc = profiles.get(name, {}).get("Description", "")
+                print(f"{mark} {name}" + (f"  - {desc}" if desc else ""))
+            return 0
+
+        canonical = PROFILE_ALIASES.get(args.name.lower(), args.name)
+        valid = set(profiles.keys()) | {"Performance", "Balanced", "Battery"}
+        if canonical not in valid:
+            raise ValueError(f"Unknown profile {args.name!r}; available: {', '.join(sorted(valid))}")
+        boot["Profile"] = canonical
+        commit_config(cfg_path, data)
+        print(f"Profile set to {canonical} in {cfg_path}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="muyu-config", description=__doc__)
+    parser.add_argument("--file", type=Path, default=None, help="edit explicit config.plist path instead of mounting ESP")
+    parser.add_argument("--esp-label", default="macos_esp", help="GPT partition label for ESP (default: macos_esp)")
+    parser.add_argument("--esp-media", default="Native ESP Media", help="IOBlockStorageDevice MediaName for ESP (default: Native ESP Media)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_get = sub.add_parser("get", help="read a dotted key from config.plist")
+    p_get.add_argument("key")
+    p_get.set_defaults(func=cmd_get)
+
+    p_set = sub.add_parser("set", help="atomically set a dotted key after validation")
+    p_set.add_argument("key")
+    p_set.add_argument("value")
+    p_set.add_argument("--type", choices=("auto", "str", "int", "bool", "hex"), default="auto")
+    p_set.set_defaults(func=cmd_set)
+
+    p_prof = sub.add_parser("profile", help="show, list, or switch active Misc.Boot.Profile")
+    p_prof.add_argument("name", nargs="?", default=None, help="show | list | Performance | Balanced | Battery (or 性能/平衡/续航)")
+    p_prof.set_defaults(func=cmd_profile)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.CalledProcessError, plistlib.InvalidFileException) as exc:
+        print(f"muyu-config: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

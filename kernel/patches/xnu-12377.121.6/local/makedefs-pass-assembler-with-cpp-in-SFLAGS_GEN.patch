@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:30:00 +0800
+Subject: [PATCH] makedefs: pass -x assembler-with-cpp in SFLAGS_GEN
+
+XNU uses lowercase .s files that require C preprocessing (including
+-include meta_features.h, board_config.h, and assym.s). Darwin clang
+implicitly treats .s as assembler-with-cpp, whereas Linux ccache maps
+lowercase .s to raw assembler, dropping -D flags and skipping
+preprocessing in preprocessor mode. When CONFIG_* macros change, ccache
+serves stale assembly objects (such as locore.o calling
+recount_enter_user with PRECISE_USER_KERNEL_TIME=0).
+
+Pass -x assembler-with-cpp explicitly in SFLAGS_GEN so compiler caches
+preprocess and hash XNU assembly sources accurately.
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 54f0d33..b842e71 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -855,7 +855,7 @@ S_KCC	= $(CC)
+ #
+ # Default SFLAGS
+ #
+-SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
++SFLAGS_GEN = -x assembler-with-cpp -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=

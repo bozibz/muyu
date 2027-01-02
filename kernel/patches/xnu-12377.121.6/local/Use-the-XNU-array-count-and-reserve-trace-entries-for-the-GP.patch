@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 03:39:02 +0800
+Subject: [PATCH] Use the XNU array count and reserve trace entries for the GPU
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index d981aff..038442c 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -768,7 +768,7 @@ xnu_query_trust_cache(
+ #if TRACE_NATIVE_TC
+ 	if (watch && tc_ret.error == kTCReturnSuccess) {
+ 		const TrustCache_t *cache = query_token->trustCache;
+-		for (size_t j = 0; j < __arraycount(tc_trace_modules); j++) {
++		for (size_t j = 0; j < ARRAY_COUNT(tc_trace_modules); j++) {
+ 			if (cache == tc_trace_modules[j]) {
+ 				hit.module = (int)j;
+ 				break;
+diff --git a/bsd/kern/trust_cache_trace.inc b/bsd/kern/trust_cache_trace.inc
+index 5457721..97631b2 100644
+--- a/bsd/kern/trust_cache_trace.inc
++++ b/bsd/kern/trust_cache_trace.inc
+@@ -37,7 +37,7 @@ tc_trace_init(void)
+ 		}
+ 		const struct fileset_entry_command *entry = (const void *)lc;
+ 		const char *name = (const char *)lc + entry->entry_id.offset;
+-		for (size_t j = 0; j < __arraycount(tc_trace_sources); j++) {
++		for (size_t j = 0; j < ARRAY_COUNT(tc_trace_sources); j++) {
+ 			struct tc_trace_source *s = &tc_trace_sources[j];
+ 			if (strcmp(name, s->bundle) != 0) {
+ 				continue;
+@@ -57,7 +57,7 @@ tc_trace_init(void)
+ static void
+ tc_trace_boot_module(unsigned int index, const TrustCache_t *cache)
+ {
+-	if (!tc_trace_enabled || index >= __arraycount(tc_trace_modules)) {
++	if (!tc_trace_enabled || index >= ARRAY_COUNT(tc_trace_modules)) {
+ 		return;
+ 	}
+ 	tc_trace_modules[index] = cache;
+@@ -101,11 +101,11 @@ tc_trace_result(TCQueryType_t query, const uint8_t *hash, size_t length, const s
+ 	const bool exec = call == SYS_execve || call == SYS_posix_spawn;
+ 	const bool mac = call == SYS___mac_syscall;
+ 	uintptr_t frames[20];
+-	unsigned int count = backtrace(frames, __arraycount(frames), NULL, NULL);
++	unsigned int count = backtrace(frames, ARRAY_COUNT(frames), NULL, NULL);
+ 	const char *source = "other";
+ 	unsigned int caller = 0;
+ 	for (unsigned int i = 0; i < count && caller == 0; i++) {
+-		for (size_t j = 0; j < __arraycount(tc_trace_sources); j++) {
++		for (size_t j = 0; j < ARRAY_COUNT(tc_trace_sources); j++) {
+ 			if (frames[i] >= tc_trace_sources[j].start && frames[i] < tc_trace_sources[j].end) {
+ 				caller = (unsigned int)j + 1;
+ 				source = tc_trace_sources[j].name;
+@@ -115,20 +115,21 @@ tc_trace_result(TCQueryType_t query, const uint8_t *hash, size_t length, const s
+ 	}
+ 	char process[32];
+ 	proc_selfname(process, sizeof(process));
++	const bool gpu = length == kTCEntryHashSize && tc_trace_watched(hash);
+ 	const bool focused = mac || strcmp(process, "erhai-metal-probe") == 0 ||
+-	    strcmp(process, "WindowServer") == 0 || (length == kTCEntryHashSize && tc_trace_watched(hash));
++	    strcmp(process, "WindowServer") == 0;
+ 	const size_t bytes = MIN(length, (size_t)kTCEntryHashSize);
+ 	const unsigned int origin = 1 + caller * 4 + (mac ? 1 : exec ? 2 : 0);
+ 	/* Reserve slots for the resolver even if startup exhausts the general quota. */
+ 	struct tc_trace_seen *slot = NULL;
+ 	lck_spin_lock(&tc_trace_lock);
+-	for (size_t i = 0; i < __arraycount(tc_trace_seen); i++) {
++	for (size_t i = 0; i < ARRAY_COUNT(tc_trace_seen); i++) {
+ 		struct tc_trace_seen *s = &tc_trace_seen[i];
+ 		if (s->used && length == s->length && memcmp(hash, s->hash, bytes) == 0) {
+ 			slot = s;
+ 			break;
+ 		}
+-		if (slot == NULL && !s->used && (focused || i < 48)) {
++		if (slot == NULL && !s->used && (i < 48 || (focused && i < 70) || gpu)) {
+ 			slot = s;
+ 		}
+ 	}

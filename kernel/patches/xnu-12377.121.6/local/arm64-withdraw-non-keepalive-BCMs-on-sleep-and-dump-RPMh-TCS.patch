@@ -1,0 +1,664 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:00:00 +0800
+Subject: [PATCH] arm64: withdraw non-keepalive BCMs on sleep and dump RPMh
+ TCSes
+
+Set sleep_val = 0 for non-keepalive SLV_BCM entries on active writes (matching Linux bcm-voter.c), record all cmd-db resource names for decoding, log the flushed APPS DRV2 SLEEP/WAKE TCSes and active cache votes per suspend within XNU SERIAL_CONS_BUF_SIZE - 2 (254 bytes) per line, keep entry/wake status lines within the same bound, and log absent SMEM subsystems once per boot on the first suspend.
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 6675808..cc177ae 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -61,9 +61,13 @@
+ #include <arm64/piano_pm_policy.h>
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
+ #include <arm64/piano_pm_blockers.h>
++#include <console/serial_protos.h>
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_pdc.h>
+ 
++_Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
++    "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
++
+ /* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
+ #define PIANO_SDAM2_PPID 0x071u
+ #ifndef PIANO_SLEEP_SDAM_OFFSET
+@@ -538,6 +542,60 @@ piano_rpmh_flush_irqs_off(void)
+ 	piano_rpmh_last_wake_cmds = plan.total_wake_cmds;
+ }
+ 
++static struct piano_rpmh_suspend_snap piano_rpmh_snap;
++static bool piano_smem_absent_logged;
++
++/* Read back actual APPS DRV2 SLEEP/WAKE TCS slots (sm8750.dtsi apps_rsc@16500000 drv-2) with IRQs off. */
++static void
++piano_rpmh_capture_snap_irqs_off(void)
++{
++	piano_rpmh_snap.sleep_count = 0u;
++	piano_rpmh_snap.wake_count = 0u;
++	piano_rpmh_snap.cache_count = 0u;
++	if (piano_rsc_drv2 != NULL) {
++		for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_TOTAL_TCS; t++) {
++			const uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++			if (en == 0u) {
++				continue;
++			}
++			const bool is_sleep = t < PIANO_RPMH_WAKE_TCS_BASE;
++			for (uint32_t idx = 0u; idx < piano_rpmh_ncpt; idx++) {
++				if ((en & (1u << idx)) == 0u) {
++					continue;
++				}
++				const uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, idx, PIANO_RSC_TCS_CMD_ADDR));
++				const uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, idx, PIANO_RSC_TCS_CMD_DATA));
++				if (is_sleep && piano_rpmh_snap.sleep_count < PIANO_RPMH_SLEEP_SLOTS_MAX) {
++					piano_rpmh_snap.sleep_slots[piano_rpmh_snap.sleep_count++] =
++					    (struct piano_rpmh_tcs_slot_snap){ (uint8_t)t, (uint8_t)idx, a, d };
++				} else if (!is_sleep && piano_rpmh_snap.wake_count < PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT) {
++					piano_rpmh_snap.wake_slots[piano_rpmh_snap.wake_count++] =
++					    (struct piano_rpmh_tcs_slot_snap){ (uint8_t)t, (uint8_t)idx, a, d };
++				}
++			}
++		}
++	}
++	for (uint32_t i = 0u; i < piano_rpmh_cache.count && piano_rpmh_snap.cache_count < PIANO_RPMH_MAX_CACHE; i++) {
++		const struct piano_rpmh_cache_entry *e = &piano_rpmh_cache.entries[i];
++		if (e->wake_val != UINT32_MAX || e->sleep_val != UINT32_MAX) {
++			piano_rpmh_snap.cache[piano_rpmh_snap.cache_count++] =
++			    (struct piano_rpmh_cache_snap){ e->addr, e->wake_val, e->sleep_val };
++		}
++	}
++}
++
++static void
++piano_rpmh_emit_printf(void *ctx __unused, const char *line)
++{
++	printf("%s\n", line);
++}
++
++static void
++piano_rpmh_log_tcs_snap(uint32_t n)
++{
++	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, n, piano_rpmh_emit_printf, NULL);
++}
++
+ static inline void
+ piano_append_fmt(size_t *pos, size_t len, int rc)
+ {
+@@ -2415,10 +2473,44 @@ piano_cancel_end(void)
+ static void
+ piano_rpmh_log(const char *when, uint32_t n)
+ {
+-	char rpmh[160], smem[384];
++	char rpmh[160];
+ 	piano_rpmh_line(rpmh, sizeof(rpmh));
+-	piano_smem_sleep_line(smem, sizeof(smem));
+-	printf("piano-sleep: suspend %u %s: RPMh sleep %s; smem %s\n", n, when, rpmh, smem);
++
++	char item_buf[PIANO_SMEM_SUBSYS_COUNT][48];
++	const char *items[PIANO_SMEM_SUBSYS_COUNT];
++	const char *absent[PIANO_SMEM_SUBSYS_COUNT];
++	uint32_t item_cnt = 0u;
++	uint32_t absent_cnt = 0u;
++	const char *fallback = "not mapped";
++
++	if (piano_smem != NULL) {
++		const uint64_t now = piano_counter();
++		for (size_t i = 0; i < PIANO_SMEM_SUBSYS_COUNT; i++) {
++			const struct piano_smem_subsys_desc *d = &piano_smem_subsystems[i];
++			struct piano_smem_sleep_stat st;
++			if (!piano_smem_read_sleep_stat(piano_smem, PIANO_SMEM_SIZE, d->pid, d->item, now, &st)) {
++				absent[absent_cnt++] = d->name;
++				continue;
++			}
++			const uint64_t ms = st.accumulated / 19200ULL;
++			snprintf(item_buf[item_cnt], sizeof(item_buf[item_cnt]), "%s %u/%llu.%03llus%s",
++			    d->name, st.count, ms / 1000ULL, ms % 1000ULL, st.in_sleep ? "*" : "");
++			items[item_cnt] = item_buf[item_cnt];
++			item_cnt++;
++		}
++		if (item_cnt == 0u) {
++			struct piano_smem_part gpart;
++			const bool has_toc = piano_smem_find_partition(piano_smem, PIANO_SMEM_SIZE,
++			    PIANO_SMEM_GLOBAL_HOST, PIANO_SMEM_GLOBAL_HOST, &gpart);
++			fallback = has_toc ? "none" : "no-toc";
++		}
++	}
++
++	piano_rpmh_emit_sleep_status(n, when, rpmh, items, item_cnt, fallback, piano_rpmh_emit_printf, NULL);
++	if (!piano_smem_absent_logged) {
++		piano_smem_absent_logged = true;
++		piano_rpmh_emit_smem_absent(absent, absent_cnt, piano_smem != NULL, piano_rpmh_emit_printf, NULL);
++	}
+ }
+ 
+ int
+@@ -2558,6 +2650,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		quiesce();
+ 	}
+ 	piano_rpmh_flush_irqs_off();
++	piano_rpmh_capture_snap_irqs_off();
+ 	piano_pdc_arm_s2idle(&base);
+ 	cpu_data_t *cdp = getCpuDatap();
+ 	struct piano_idle_cpu *pc = &piano_idle[boot];
+@@ -2638,6 +2731,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		    piano_sleep_last_spurious, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 	}
+ 	piano_rpmh_log("wake", n);
++	piano_rpmh_log_tcs_snap(n);
+ 	if (stuck != 0) {
+ 		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 2c5c30a..ebf45b6 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -82,6 +82,18 @@ void piano_rpmh_adsp_handover(void);
+ #define PIANO_RPMH_MAX_NCPT         16u
+ #define PIANO_RPMH_SLEEP_SLOTS_MAX  (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
+ 
++/*
++ * XNU osfmk/console/serial_protos.h:113 sets SERIAL_CONS_BUF_SIZE = 256 and
++ * osfmk/console/serial_general.c:163 truncates printf() at SERIAL_CONS_BUF_SIZE - 1 (255),
++ * dropping even the trailing '\n' at byte 255. Reserve 1 byte for '\n' and 1 for NUL.
++ */
++#ifdef SERIAL_CONS_BUF_SIZE
++#define PIANO_SERIAL_CONS_BUF_SIZE ((size_t)SERIAL_CONS_BUF_SIZE)
++#else
++#define PIANO_SERIAL_CONS_BUF_SIZE 256u
++#endif
++#define PIANO_PRINTF_LINE_MAX      (PIANO_SERIAL_CONS_BUF_SIZE - 2u)
++
+ /* Linux drivers/soc/qcom/rpmh-rsc.c rpmh_rsc_reg_offset_ver_3_0 */
+ #define PIANO_RSC_DRV_PRNT_CHLD_CFG 0x0Cu /* relative to drv2 base */
+ #define PIANO_RSC_TCS_STRIDE        672u  /* RSC_DRV_TCS_OFFSET */
+@@ -150,6 +162,7 @@ struct piano_cmddb_header {
+ 
+ #define PIANO_RPMH_MAX_CACHE        128u
+ #define PIANO_RPMH_MAX_BCMS         96u
++#define PIANO_RPMH_MAX_NAMES        256u
+ 
+ struct piano_rpmh_bcm_meta {
+ 	uint32_t addr;
+@@ -168,11 +181,19 @@ struct piano_rpmh_cache_entry {
+ 	bool     arc_withdraw; /* true for SM8750 SLV_ARC entries */
+ };
+ 
++struct piano_rpmh_name {
++	uint32_t addr;
++	uint8_t  slv_id;
++	char     name[9];
++};
++
+ struct piano_rpmh_cache {
+ 	struct piano_rpmh_bcm_meta    bcms[PIANO_RPMH_MAX_BCMS];
+ 	uint32_t                      bcm_count;
+ 	struct piano_rpmh_cache_entry entries[PIANO_RPMH_MAX_CACHE];
+ 	uint32_t                      count;
++	struct piano_rpmh_name       names[PIANO_RPMH_MAX_NAMES];
++	uint32_t                      name_count;
+ 	bool                          dirty;
+ 	bool                          adsp_handover_done;
+ };
+@@ -250,6 +271,438 @@ piano_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
+ 	return false;
+ }
+ 
++static inline void
++piano_rpmh_record_name(struct piano_rpmh_cache *c, uint32_t addr, uint8_t slv_id, const uint8_t id[8])
++{
++	for (uint32_t i = 0; i < c->name_count; i++) {
++		if (c->names[i].addr == addr) {
++			return;
++		}
++	}
++	if (c->name_count >= PIANO_RPMH_MAX_NAMES) {
++		return;
++	}
++	struct piano_rpmh_name *n = &c->names[c->name_count++];
++	n->addr = addr;
++	n->slv_id = slv_id;
++	uint32_t j = 0;
++	for (; j < 8u && id[j] != 0u; j++) {
++		n->name[j] = (char)id[j];
++	}
++	n->name[j] = '\0';
++}
++
++static inline size_t
++piano_rpmh_cstr_len(const char *s)
++{
++	size_t n = 0u;
++	if (s == NULL) {
++		return 0u;
++	}
++	while (s[n] != '\0') {
++		n++;
++	}
++	return n;
++}
++
++static inline size_t
++piano_rpmh_append_str(char *out, size_t cap, size_t pos, const char *s)
++{
++	if (cap == 0u || s == NULL) {
++		return pos < cap ? pos : 0u;
++	}
++	while (*s != '\0' && pos + 1u < cap) {
++		out[pos++] = *s++;
++	}
++	out[pos] = '\0';
++	return pos;
++}
++
++static inline size_t
++piano_rpmh_append_u32(char *out, size_t cap, size_t pos, uint32_t val)
++{
++	char tmp[10];
++	size_t n = 0u;
++	if (val == 0u) {
++		return piano_rpmh_append_str(out, cap, pos, "0");
++	}
++	while (val != 0u && n < sizeof(tmp)) {
++		tmp[n++] = (char)('0' + (val % 10u));
++		val /= 10u;
++	}
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (cap > 0u) {
++		out[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_rpmh_append_hex(char *out, size_t cap, size_t pos, uint32_t val)
++{
++	static const char hex[] = "0123456789abcdef";
++	char tmp[11];
++	size_t n = 0u;
++	if (val == 0u) {
++		return piano_rpmh_append_str(out, cap, pos, "0x0");
++	}
++	while (val != 0u && n < 8u) {
++		tmp[n++] = hex[val & 0xfu];
++		val >>= 4;
++	}
++	pos = piano_rpmh_append_str(out, cap, pos, "0x");
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (cap > 0u) {
++		out[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline void
++piano_rpmh_decode_addr(const struct piano_rpmh_cache *c, uint32_t addr, char *out, size_t out_len)
++{
++	if (out == NULL || out_len == 0u) {
++		return;
++	}
++	out[0] = '\0';
++	for (uint32_t i = 0; i < c->name_count; i++) {
++		if (c->names[i].addr == addr) {
++			(void)piano_rpmh_append_str(out, out_len, 0u, c->names[i].name);
++			return;
++		}
++	}
++	if (((addr >> 16) & 0x7u) == PIANO_CMD_DB_SLV_VRM) {
++		for (uint32_t i = 0; i < c->name_count; i++) {
++			if (c->names[i].slv_id == PIANO_CMD_DB_SLV_VRM &&
++			    addr >= c->names[i].addr && (addr - c->names[i].addr) < 0x10u) {
++				size_t p = piano_rpmh_append_str(out, out_len, 0u, c->names[i].name);
++				p = piano_rpmh_append_str(out, out_len, p, "+");
++				(void)piano_rpmh_append_hex(out, out_len, p, addr - c->names[i].addr);
++				return;
++			}
++		}
++	}
++	(void)piano_rpmh_append_str(out, out_len, 0u, "?");
++}
++
++static inline void
++piano_rpmh_format_cmd(const struct piano_rpmh_cache *c, uint32_t addr, uint32_t data, char *out, size_t out_len)
++{
++	if (out == NULL || out_len == 0u) {
++		return;
++	}
++	char name[24];
++	piano_rpmh_decode_addr(c, addr, name, sizeof(name));
++	size_t p = piano_rpmh_append_str(out, out_len, 0u, name);
++	p = piano_rpmh_append_str(out, out_len, p, "(");
++	p = piano_rpmh_append_hex(out, out_len, p, addr);
++	p = piano_rpmh_append_str(out, out_len, p, ")=");
++	(void)piano_rpmh_append_hex(out, out_len, p, data);
++}
++
++struct piano_rpmh_tcs_slot_snap {
++	uint8_t  tcs;
++	uint8_t  cmd;
++	uint32_t addr;
++	uint32_t data;
++};
++
++struct piano_rpmh_cache_snap {
++	uint32_t addr;
++	uint32_t wake_val;
++	uint32_t sleep_val;
++};
++
++struct piano_rpmh_suspend_snap {
++	struct piano_rpmh_tcs_slot_snap sleep_slots[PIANO_RPMH_SLEEP_SLOTS_MAX];
++	uint32_t                        sleep_count;
++	struct piano_rpmh_tcs_slot_snap wake_slots[PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT];
++	uint32_t                        wake_count;
++	struct piano_rpmh_cache_snap    cache[PIANO_RPMH_MAX_CACHE];
++	uint32_t                        cache_count;
++};
++
++typedef void (*piano_rpmh_line_emit_fn)(void *ctx, const char *line);
++
++struct piano_line_packer {
++	char                    line[PIANO_PRINTF_LINE_MAX + 1u];
++	size_t                  pos;
++	bool                    has_item;
++	bool                    numbered;
++	const char             *prefix;
++	const char             *kind;
++	uint32_t                suspend_n;
++	uint32_t                total;
++	uint32_t                chunk;
++	piano_rpmh_line_emit_fn emit;
++	void                   *ctx;
++};
++
++static inline void
++piano_line_packer_start(struct piano_line_packer *p)
++{
++	p->pos = 0u;
++	p->has_item = false;
++	p->line[0] = '\0';
++	if (p->numbered) {
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), 0u, p->prefix);
++		p->pos = piano_rpmh_append_u32(p->line, sizeof(p->line), p->pos, p->suspend_n);
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, " ");
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, p->kind);
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, " (");
++		p->pos = piano_rpmh_append_u32(p->line, sizeof(p->line), p->pos, p->total);
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, ".");
++		p->pos = piano_rpmh_append_u32(p->line, sizeof(p->line), p->pos, p->chunk);
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, "): ");
++	} else {
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), 0u, p->prefix);
++	}
++}
++
++static inline void
++piano_line_packer_init_fixed(struct piano_line_packer *p, const char *prefix,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	p->numbered = false;
++	p->prefix = prefix;
++	p->kind = NULL;
++	p->suspend_n = 0u;
++	p->total = 0u;
++	p->chunk = 0u;
++	p->emit = emit;
++	p->ctx = ctx;
++	piano_line_packer_start(p);
++}
++
++static inline void
++piano_line_packer_init_numbered(struct piano_line_packer *p, const char *prefix, uint32_t suspend_n,
++    const char *kind, uint32_t total, piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	p->numbered = true;
++	p->prefix = prefix;
++	p->kind = kind;
++	p->suspend_n = suspend_n;
++	p->total = total;
++	p->chunk = 0u;
++	p->emit = emit;
++	p->ctx = ctx;
++	piano_line_packer_start(p);
++}
++
++static inline void
++piano_line_packer_add(struct piano_line_packer *p, const char *item, const char *sep)
++{
++	const size_t item_len = piano_rpmh_cstr_len(item);
++	const size_t sep_len = (p->has_item && sep != NULL) ? piano_rpmh_cstr_len(sep) : 0u;
++	if (item_len == 0u || p->emit == NULL) {
++		return;
++	}
++	if (p->has_item && p->pos + sep_len + item_len > PIANO_PRINTF_LINE_MAX) {
++		p->emit(p->ctx, p->line);
++		p->chunk++;
++		piano_line_packer_start(p);
++	}
++	if (p->has_item && sep != NULL) {
++		p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, sep);
++	}
++	p->pos = piano_rpmh_append_str(p->line, sizeof(p->line), p->pos, item);
++	p->has_item = true;
++}
++
++static inline void
++piano_line_packer_finish(struct piano_line_packer *p)
++{
++	if (p->has_item && p->emit != NULL) {
++		p->emit(p->ctx, p->line);
++		p->has_item = false;
++	}
++}
++
++static inline void
++piano_rpmh_emit_tcs_group(const struct piano_rpmh_cache *c, uint32_t n, const char *kind,
++    const struct piano_rpmh_tcs_slot_snap *slots, uint32_t count,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	if (count == 0u) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, "piano-rpmh: suspend ");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, n);
++		p = piano_rpmh_append_str(line, sizeof(line), p, " ");
++		p = piano_rpmh_append_str(line, sizeof(line), p, kind);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, " (0): none");
++		emit(ctx, line);
++		return;
++	}
++	struct piano_line_packer packer;
++	piano_line_packer_init_numbered(&packer, "piano-rpmh: suspend ", n, kind, count, emit, ctx);
++	for (uint32_t i = 0u; i < count; i++) {
++		char cmd[56];
++		char item[80];
++		piano_rpmh_format_cmd(c, slots[i].addr, slots[i].data, cmd, sizeof(cmd));
++		size_t p = piano_rpmh_append_str(item, sizeof(item), 0u, "tcs");
++		p = piano_rpmh_append_u32(item, sizeof(item), p, slots[i].tcs);
++		p = piano_rpmh_append_str(item, sizeof(item), p, "[");
++		p = piano_rpmh_append_u32(item, sizeof(item), p, slots[i].cmd);
++		p = piano_rpmh_append_str(item, sizeof(item), p, "] ");
++		(void)piano_rpmh_append_str(item, sizeof(item), p, cmd);
++		piano_line_packer_add(&packer, item, ", ");
++	}
++	piano_line_packer_finish(&packer);
++}
++
++static inline void
++piano_rpmh_emit_cache_snap(const struct piano_rpmh_cache *c, uint32_t n,
++    const struct piano_rpmh_cache_snap *entries, uint32_t cache_count,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	uint32_t active_cnt = 0u;
++	for (uint32_t i = 0u; i < cache_count; i++) {
++		if (entries[i].wake_val != UINT32_MAX) {
++			active_cnt++;
++		}
++	}
++	if (active_cnt == 0u) {
++		char line[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t p = piano_rpmh_append_str(line, sizeof(line), 0u, "piano-rpmh: suspend ");
++		p = piano_rpmh_append_u32(line, sizeof(line), p, n);
++		(void)piano_rpmh_append_str(line, sizeof(line), p, " cache (0): none");
++		emit(ctx, line);
++		return;
++	}
++	struct piano_line_packer packer;
++	piano_line_packer_init_numbered(&packer, "piano-rpmh: suspend ", n, "cache", active_cnt, emit, ctx);
++	for (uint32_t i = 0u; i < cache_count; i++) {
++		const struct piano_rpmh_cache_snap *e = &entries[i];
++		if (e->wake_val == UINT32_MAX) {
++			continue;
++		}
++		char name[24];
++		char item[80];
++		piano_rpmh_decode_addr(c, e->addr, name, sizeof(name));
++		size_t p = piano_rpmh_append_str(item, sizeof(item), 0u, name);
++		p = piano_rpmh_append_str(item, sizeof(item), p, "(");
++		p = piano_rpmh_append_hex(item, sizeof(item), p, e->addr);
++		p = piano_rpmh_append_str(item, sizeof(item), p, ")=");
++		p = piano_rpmh_append_hex(item, sizeof(item), p, e->wake_val);
++		p = piano_rpmh_append_str(item, sizeof(item), p, "/");
++		if (e->sleep_val == UINT32_MAX) {
++			(void)piano_rpmh_append_str(item, sizeof(item), p, "-");
++		} else {
++			(void)piano_rpmh_append_hex(item, sizeof(item), p, e->sleep_val);
++		}
++		piano_line_packer_add(&packer, item, ", ");
++	}
++	piano_line_packer_finish(&packer);
++}
++
++static inline void
++piano_rpmh_format_tcs_snap(const struct piano_rpmh_cache *c, const struct piano_rpmh_suspend_snap *snap,
++    uint32_t n, piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (snap == NULL || emit == NULL) {
++		return;
++	}
++	piano_rpmh_emit_tcs_group(c, n, "sleep-tcs", snap->sleep_slots, snap->sleep_count, emit, ctx);
++	piano_rpmh_emit_tcs_group(c, n, "wake-tcs", snap->wake_slots, snap->wake_count, emit, ctx);
++	piano_rpmh_emit_cache_snap(c, n, snap->cache, snap->cache_count, emit, ctx);
++}
++
++static inline void
++piano_rpmh_emit_sleep_status(uint32_t n, const char *when, const char *rpmh,
++    const char *const *smem_items, uint32_t smem_count, const char *smem_fallback,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	char rpmh_line[PIANO_PRINTF_LINE_MAX + 1u];
++	size_t rp = piano_rpmh_append_str(rpmh_line, sizeof(rpmh_line), 0u, "piano-sleep: suspend ");
++	rp = piano_rpmh_append_u32(rpmh_line, sizeof(rpmh_line), rp, n);
++	rp = piano_rpmh_append_str(rpmh_line, sizeof(rpmh_line), rp, " ");
++	rp = piano_rpmh_append_str(rpmh_line, sizeof(rpmh_line), rp, when != NULL ? when : "");
++	rp = piano_rpmh_append_str(rpmh_line, sizeof(rpmh_line), rp, ": RPMh sleep ");
++	rp = piano_rpmh_append_str(rpmh_line, sizeof(rpmh_line), rp, rpmh != NULL ? rpmh : "");
++
++	size_t smem_len = 0u;
++	if (smem_count == 0u) {
++		smem_len = piano_rpmh_cstr_len(smem_fallback);
++	} else {
++		for (uint32_t i = 0u; i < smem_count; i++) {
++			smem_len += (i > 0u ? 1u : 0u) + piano_rpmh_cstr_len(smem_items[i]);
++		}
++	}
++	const size_t sep_len = 7u; /* "; smem " */
++	if (rp + sep_len + smem_len <= PIANO_PRINTF_LINE_MAX) {
++		char full[PIANO_PRINTF_LINE_MAX + 1u];
++		size_t fp = piano_rpmh_append_str(full, sizeof(full), 0u, rpmh_line);
++		fp = piano_rpmh_append_str(full, sizeof(full), fp, "; smem ");
++		if (smem_count == 0u) {
++			(void)piano_rpmh_append_str(full, sizeof(full), fp, smem_fallback);
++		} else {
++			for (uint32_t i = 0u; i < smem_count; i++) {
++				if (i > 0u) {
++					fp = piano_rpmh_append_str(full, sizeof(full), fp, " ");
++				}
++				fp = piano_rpmh_append_str(full, sizeof(full), fp, smem_items[i]);
++			}
++		}
++		emit(ctx, full);
++		return;
++	}
++	emit(ctx, rpmh_line);
++
++	char smem_prefix[80];
++	size_t sp = piano_rpmh_append_str(smem_prefix, sizeof(smem_prefix), 0u, "piano-sleep: suspend ");
++	sp = piano_rpmh_append_u32(smem_prefix, sizeof(smem_prefix), sp, n);
++	sp = piano_rpmh_append_str(smem_prefix, sizeof(smem_prefix), sp, " ");
++	sp = piano_rpmh_append_str(smem_prefix, sizeof(smem_prefix), sp, when != NULL ? when : "");
++	(void)piano_rpmh_append_str(smem_prefix, sizeof(smem_prefix), sp, " smem: ");
++
++	struct piano_line_packer packer;
++	piano_line_packer_init_fixed(&packer, smem_prefix, emit, ctx);
++	if (smem_count == 0u) {
++		piano_line_packer_add(&packer, smem_fallback, " ");
++	} else {
++		for (uint32_t i = 0u; i < smem_count; i++) {
++			piano_line_packer_add(&packer, smem_items[i], " ");
++		}
++	}
++	piano_line_packer_finish(&packer);
++}
++
++static inline void
++piano_rpmh_emit_smem_absent(const char *const *names, uint32_t count, bool smem_mapped,
++    piano_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return;
++	}
++	if (!smem_mapped) {
++		emit(ctx, "piano-sleep: smem absent: not-mapped");
++		return;
++	}
++	if (count == 0u) {
++		emit(ctx, "piano-sleep: smem absent: none");
++		return;
++	}
++	struct piano_line_packer packer;
++	piano_line_packer_init_fixed(&packer, "piano-sleep: smem absent: ", emit, ctx);
++	for (uint32_t i = 0u; i < count; i++) {
++		piano_line_packer_add(&packer, names[i], " ");
++	}
++	piano_line_packer_finish(&packer);
++}
++
+ static inline const struct piano_rpmh_bcm_meta *
+ piano_rpmh_find_bcm_meta(const struct piano_rpmh_cache *c, uint32_t addr)
+ {
+@@ -374,6 +827,7 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+ 			}
+ 			const uint16_t ent_len = piano_cmddb_rd16(blob, e_off + 20u);
+ 			const uint16_t ent_offset = piano_cmddb_rd16(blob, e_off + 22u);
++			piano_rpmh_record_name(c, ent_addr, (uint8_t)slv_id, ent_id);
+ 			if (slv_id == PIANO_CMD_DB_SLV_BCM) {
+ 				uint8_t vcd = 0u;
+ 				/* struct bcm_db { __le32 unit; __le16 width; u8 vcd; u8 reserved; } */
+@@ -466,6 +920,14 @@ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t add
+ 		e->sleep_val = stored;
+ 	} else {
+ 		e->wake_val = stored;
++		/*
++		 * Linux drivers/interconnect/qcom/bcm-voter.c keeps QCOM_ICC_BUCKET_SLEEP at 0 for
++		 * non-keepalive BCMs unless explicitly voted, so active-only BCM writes (e.g. ACV/MM1/SN4)
++		 * withdraw in SLEEP TCS and drop once cleared back to 0.
++		 */
++		if (e->slv_id == PIANO_CMD_DB_SLV_BCM && !e->keepalive && e->sleep_val == UINT32_MAX) {
++			e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++		}
+ 	}
+ 	if (e->sleep_val != old_s || e->wake_val != old_w) {
+ 		if (e->sleep_val != UINT32_MAX && (e->wake_val != UINT32_MAX || e->arc_withdraw)) {

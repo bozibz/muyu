@@ -1,0 +1,46 @@
+From: leozhang <zwj8727@gmail.com>
+Date: Mon, 7 Dec 2026 11:00:17 +0800
+Subject: [PATCH] k273: return pipe2 descriptors via retval[0..1]
+
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/e6b679160c2bb81d7886ca931bb0d906323fd80b/patches/k273/0002-k273-pipe2-retval-abi.patch
+
+---
+diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
+index 312a1b7..5d5cbe7 100644
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -397,30 +397,16 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+ }
+ 
+ /*
+- * pipe2(int fildes[2], int flags): pipe(2) that stores both descriptors at
+- * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
++ * pipe2 returns both descriptors in the syscall return slots. The libc
++ * wrapper stores them at fildes, which still occupies the first argument slot.
+  */
+ int
+-pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
+ {
+-	int32_t fds[2];
+-	int error;
+-
+ 	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
+ 		return EINVAL;
+ 	}
+-	error = pipe_common(p, uap->flags, fds);
+-	if (error) {
+-		return error;
+-	}
+-	error = copyout(fds, uap->fildes, sizeof(fds));
+-	if (error) {
+-		kauth_cred_t p_cred = current_cached_proc_cred(p);
+-
+-		(void)close_nocancel(p, p_cred, fds[0]);
+-		(void)close_nocancel(p, p_cred, fds[1]);
+-	}
+-	return error;
++	return pipe_common(p, uap->flags, retval);
+ }
+ 
+ static int

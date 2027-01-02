@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 00:56:59 +0800
+Subject: [PATCH] arm64: prepare the boot framebuffer for one-shot panic
+ capture
+
+Co-Authored-By: gpt-6.2-astra <noreply@openai.com>
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 956d71e..e01b996 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -638,9 +638,17 @@ console_pstore_init(void)
+ 
+ #if __arm64__
+ /* DarwinBoot accepts only 32-bit BGRX GOP modes in the boot video descriptor. */
+-void
+-console_dump_boot_framebuffer(void)
++static uint8_t *fbdump_buffer;
++static vm_offset_t fbdump_mapping;
++static unsigned fbdump_width, fbdump_height;
++
++static void
++console_prepare_boot_framebuffer(void)
+ {
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("piano-fbdump", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
+ 	const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
+ 	const unsigned long sw = v->v_width, sh = v->v_height, stride = v->v_rowBytes;
+ 	if (!sw || !sh || !v->v_baseAddr || (v->v_baseAddr & 3) || (stride & 3) ||
+@@ -662,7 +670,26 @@ console_dump_boot_framebuffer(void)
+ 	}
+ 
+ 	vm_size_t length = stride * sh;
+-	vm_offset_t fb = io_map(v->v_baseAddr, length, VM_WIMG_WCOMB, VM_PROT_READ, true);
++	/* Reserve the workspace and map the scanout while the VM can still sleep. */
++	fbdump_mapping = io_map(v->v_baseAddr, length, VM_WIMG_WCOMB, VM_PROT_READ, false);
++	fbdump_width = w;
++	fbdump_height = h;
++	os_atomic_store(&fbdump_buffer, gray, release);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, console_prepare_boot_framebuffer);
++
++void
++console_dump_boot_framebuffer(void)
++{
++	/* A nested panic or a racing timer must not reuse a partial capture. */
++	uint8_t *gray = os_atomic_xchg(&fbdump_buffer, NULL, acq_rel);
++	if (gray == NULL) {
++		return;
++	}
++	const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
++	const unsigned long sw = v->v_width, sh = v->v_height, stride = v->v_rowBytes;
++	const unsigned w = fbdump_width, h = fbdump_height, pixels = w * h;
++	const vm_offset_t fb = fbdump_mapping;
+ 	for (unsigned y = 0; y < h; y++) {
+ 		unsigned long top = y * sh / h, bottom = (y + 1) * sh / h;
+ 		for (unsigned x = 0; x < w; x++) {
+@@ -679,7 +706,6 @@ console_dump_boot_framebuffer(void)
+ 			gray[y * w + x] = (uint8_t)((sum + 128 * count) / (256 * count));
+ 		}
+ 	}
+-	ml_io_unmap(trunc_page(fb), round_page((fb & PAGE_MASK) + length));
+ 
+ 	static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 	char *text = (char *)(gray + pixels);
+@@ -709,10 +735,9 @@ console_dump_boot_framebuffer(void)
+ 	 * the display being diagnosed with hundreds of lines of console output. */
+ 	if (console_pstore != NULL) {
+ 		console_pstore_put(text, (int)n);
+-	} else {
++	} else if (!panic_active() && !debug_mode_active()) {
+ 		console_write(text, (int)n);
+ 	}
+-	kfree_data(gray, alloc_size);
+ }
+ #endif /* __arm64__ */
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 0eae1f6..884b2b7 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1396,6 +1396,11 @@ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ 	if (virt_panic_spin && type == kPEPanicRestartCPU) {
+ 		panic_spin_forever();
+ 	}
++#if defined(__arm64__)
++	if (type == kPEPanicRestartCPU && panic_active()) {
++		console_dump_boot_framebuffer();
++	}
++#endif
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+ 	} else {

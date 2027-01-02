@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:06:00 +0800
+Subject: [PATCH] config: take the code-signing and security options of MacOSX
+
+The machine file started as MASTER.arm64.iPhoneOS. Its
+config_library_validation compiles cs_library_val_enable to 1 and removes
+the boot-arg and the sysctl that clear it, so AMFI marks every process
+CS_REQUIRE_LV and checks every library it maps, as on iOS: a program could
+load only platform libraries and libraries signed with its own Team ID, an
+ad-hoc signed program could load none of its own, and
+com.apple.security.cs.disable-library-validation had no effect. macOS leaves
+library validation to each program's signature: the hardened runtime asks
+for it and the entitlement waives it.
+
+Code-signing and security options are operating system policy, not
+properties of the SoC, so take all of them from MASTER.arm64.MacOSX: drop
+config_library_validation, config_embedded (it refused to unload kexts and
+skipped the booter's kext exclude list) and two signed-code options that
+have no effect in this release; build setuid, kas_info and Arcade
+validation into every variant; drop secure_kernel and add config_mnt_suid,
+which would otherwise make a RELEASE kernel force nosuid on every mount.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 793915e..a643229 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -14,7 +14,8 @@
+ #  BCM2837 (non-Apple ARMv8 SoC) configuration: MASTER.arm64.iPhoneOS of
+ #  this release without the Apple CPU counters (Apple PMU registers) and
+ #  without paravirtualization. Resource sizing follows arm64.MacOSX. It keeps the PPL-era pmap (config_pmap_ppl);
+-#  doconf is never given -sptm or -exclaves for this SoC.
++#  doconf is never given -sptm or -exclaves for this SoC. The code signing and security options are
++#  those of arm64.MacOSX: they are operating system policy, not properties of the SoC.
+ #
+ ######################################################################
+ #
+@@ -22,7 +23,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+@@ -30,10 +31,10 @@
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+ #  BSD_EXTRAS_DEBUG = [ config_coredump config_ucoredump ]
+ #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 BSD_EXTRAS_BASE ]
+-#  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
++#  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+@@ -70,7 +71,7 @@
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PARAVIRT_BASE =  [ ]
+-#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+@@ -93,10 +94,10 @@
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
+-#  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
+ #  SECURITY_RELEASE = [ SECURITY_BASE ]
+-#  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
+-#  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
++#  SECURITY_DEV =     [ SECURITY_BASE ]
++#  SECURITY_DEBUG =   [ SECURITY_BASE ]
+ #  BASE =           [ MULTIPATH VPN ]
+ #  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE PF_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
+ #  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     PF_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]

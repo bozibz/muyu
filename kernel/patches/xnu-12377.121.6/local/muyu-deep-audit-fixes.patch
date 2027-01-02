@@ -1,0 +1,485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 18 Dec 2026 23:30:00 +0800
+Subject: [PATCH] local: harden syscall, console, PMIC and diagnostics paths
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 5a7b717..7b4f5dd 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -225,7 +225,7 @@ skip_syscall:
+ 	}
+ 
+ 	if (__improbable(virt_syscall_err_log) && error != 0 && error != ERESTART && error != EJUSTRETURN &&
+-	    error != EWOULDBLOCK && code < 1024 && error < 128) {
++	    error != EWOULDBLOCK && (int)code >= 0 && error >= 0 && code < 1024 && error < 128) {
+ 		/* first failure of each (syscall, errno) pair, per boot */
+ 		static uint8_t virt_syscall_err_seen[1024 * 128 / 8];
+ 		unsigned bit = code * 128 + (unsigned)error;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 189ecd3..12adbcb 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8149,17 +8149,25 @@ int
+ native_owner_systemos_volume_uuid(uuid_string_t text)
+ {
+ 	static uuid_string_t cached;
++	static volatile int initialized;
+ 	DTEntry chosen;
+ 	void const *value;
+ 	unsigned int size;
+ 	uuid_t parsed;
+-	if (!cached[0]) {
++	if (os_atomic_cmpxchg(&initialized, 0, 1, acquire)) {
+ 		if (SecureDTLookupEntry(0, "/chosen", &chosen) != kSuccess ||
+ 		    SecureDTGetProperty(chosen, "owner-systemos-uuid", &value, &size) != kSuccess ||
+ 		    size != sizeof(uuid_string_t) || ((const char *)value)[size - 1] || uuid_parse(value, parsed)) {
++			os_atomic_store(&initialized, 2, release);
+ 			return 0;
+ 		}
+ 		uuid_unparse_upper(parsed, cached);
++		os_atomic_store(&initialized, 2, release);
++	} else {
++		while (os_atomic_load(&initialized, acquire) != 2) { }
++	}
++	if (!cached[0]) {
++		return 0;
+ 	}
+ 	strlcpy(text, cached, sizeof(uuid_string_t));
+ 	return 1;
+diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
+index f9c46f2..db3d77f 100644
+--- a/bsd/vfs/vfs_cache.c
++++ b/bsd/vfs/vfs_cache.c
+@@ -1444,14 +1444,11 @@ vnode_getfirmlink(vnode_t vp, vnode_t *target_vp)
+ {
+ 	int error;
+ 
+-	if (!vp->v_fmlink) {
+-		return ENODEV;
+-	}
+-
+ 	NAME_CACHE_LOCK_SHARED();
+-	if (vp->v_fmlink && !(vp->v_flag & VFMLINKTARGET) &&
+-	    (vnode_get(vp->v_fmlink) == 0)) {
+-		vnode_t tvp = vp->v_fmlink;
++	vnode_lock_spin(vp);
++	vnode_t tvp = (vp->v_flag & VFMLINKTARGET) ? NULLVP : vp->v_fmlink;
++	vnode_unlock(vp);
++	if (tvp && vnode_getwithref_noblock(tvp) == 0) {
+ 
+ 		vnode_lock_spin(tvp);
+ 		if (tvp->v_lflag & (VL_TERMINATE | VL_DEAD)) {
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index 1576e83..c99d828 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1163,7 +1163,10 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+ 	 * source is a plain directory of the read-only union root, so switch to the target as cache_lookup_path does. Not for
+ 	 * the last component of a delete or rename, which works on the name in its directory.
+ 	 */
+-	if (dp->v_fmlink && dp->v_type == VDIR && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
++	vnode_lock_spin(dp);
++	bool directory = dp->v_type == VDIR;
++	vnode_unlock(dp);
++	if (directory && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
+ 	    !((cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME))) {
+ 		vnode_t target = NULLVP;
+ 		if (vnode_getfirmlink(dp, &target) == 0) {
+@@ -1597,10 +1600,18 @@ dirloop:
+ 
+ #if CONFIG_FIRMLINKS
+ 		/* ".." of a firmlink target is the source's parent (cache_lookup_path does the same on a name cache hit). */
+-		if ((dp->v_flag & VFMLINKTARGET) && dp->v_fmlink && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW)) {
+-			tdp = dp;
+-			dp = tdp->v_fmlink;
+-			if (vnode_getwithref(dp)) {
++		tdp = dp;
++		/* The cache lock pins the link until the source has its own iocount. */
++		name_cache_lock_shared();
++		vnode_lock_spin(tdp);
++		vnode_t source = tdp->v_type == VDIR && (tdp->v_flag & VFMLINKTARGET) &&
++		    !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) ? tdp->v_fmlink : NULLVP;
++		vnode_unlock(tdp);
++		int source_error = source ? vnode_getwithref_noblock(source) : 0;
++		name_cache_unlock();
++		if (source) {
++			dp = source;
++			if (source_error) {
+ 				vnode_put(tdp);
+ 				dp = NULLVP;
+ 				error = ENOENT;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 25dad3f..f81553b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10568,9 +10568,15 @@ static void
+ k27_mkdir_log(user_addr_t path, int error)
+ {
+ 	static char names[64];
+-	static int parsed = -1;
+-	if (parsed < 0) {
+-		parsed = PE_parse_boot_arg_str("k27-mkdir-log", names, sizeof(names)) ? 1 : 0;
++	static int parsed;
++	static volatile int initialized;
++	if (os_atomic_cmpxchg(&initialized, 0, 1, acquire)) {
++		if (PE_parse_boot_arg_str("k27-mkdir-log", names, sizeof(names))) {
++			parsed = 1;
++		}
++		os_atomic_store(&initialized, 2, release);
++	} else {
++		while (os_atomic_load(&initialized, acquire) != 2) { }
+ 	}
+ 	if (!parsed) {
+ 		return;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 41e2d5d..382fdee 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1207,11 +1207,13 @@ piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
+ 	bool ok = piano_spmi_wait(&obsv[2]);
+ 	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
+ 	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
+ 	if (!ok) {
+ 		return -5;
+ 	}
+@@ -1230,6 +1232,7 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	chnl[4] = (uint32_t)val;
+ 	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
+@@ -1243,6 +1246,7 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 		}
+ 	}
+ 	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
+ 	if (!ok) {
+ 		return -6;
+ 	}
+@@ -1582,10 +1586,12 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	if (err != 0) {
+ 		return err;
+ 	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!piano_spmi_wait(&obsv[2])) {
+ 		simple_unlock(&piano_spmi_lock);
++		ml_set_interrupts_enabled(intr);
+ 		return -5;
+ 	}
+ 	uint8_t old = (uint8_t)obsv[6];
+@@ -1593,12 +1599,14 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+ 	if (!piano_spmi_wait(&chnl[2])) {
+ 		simple_unlock(&piano_spmi_lock);
++		ml_set_interrupts_enabled(intr);
+ 		return -6;
+ 	}
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+ 	(void)piano_spmi_wait(&obsv[2]);
+ 	uint8_t now = (uint8_t)obsv[6];
+ 	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
+ 	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+ 	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
+ }
+@@ -2054,7 +2062,7 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
+ 	    "resets into %s within 32 s\n", piano_guard_hang_at, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 	delay(300000);
+-	(void)cpu_broadcast_xcall(&piano_guard_spin_sync, TRUE, piano_guard_spin, &piano_guard_spin_sync);
++	(void)cpu_broadcast_xcall(&piano_guard_spin_sync, FALSE, piano_guard_spin, &piano_guard_spin_sync);
+ 	piano_guard_spin(NULL);
+ }
+ 
+@@ -2146,6 +2154,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
+ #include "piano_rtc.h"
+ 
+ static int piano_rtc_state;                /* 0 not tried, 1 ready, -1 off or failed */
++static volatile int piano_rtc_setup_state; /* 0 not started, 1 in progress, 2 published */
+ static volatile uint32_t *piano_rtc_obsv;  /* EE 0's observer channels, 0x20 bytes an APID */
+ static int piano_rtc_apid = -1;
+ static uint32_t piano_rtc_offset;
+@@ -2181,14 +2190,17 @@ piano_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+ 	if (n == 0 || n > 8) {
+ 		return -1;
+ 	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);   /* extended read */
+ 	if (!piano_spmi_wait(&ch[2])) {
+ 		simple_unlock(&piano_spmi_lock);
++		ml_set_interrupts_enabled(intr);
+ 		return -1;
+ 	}
+ 	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
+ 	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
+ 	for (unsigned b = 0; b < n; b++) {
+ 		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
+ 	}
+@@ -2199,7 +2211,7 @@ static int
+ piano_rtc_setup(void)
+ {
+ 	uint32_t on = 0;
+-	if (!PE_parse_boot_argn("piano-rtc", &on, sizeof(on)) || on != 1) {
++	if (!PE_parse_boot_argn("piano-rtc", &on, sizeof(on)) || on != 1 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
+ 		return -1;
+ 	}
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+@@ -2238,7 +2250,7 @@ piano_rtc_setup(void)
+ 		}
+ 		if (sdam < 0 || piano_rtc_spmi_read((void *)(uintptr_t)sdam, (uint8_t)sdam_off, cell, 4) != 0) {
+ 			printf("piano-rtc: no piano-rtc-offset and the SDAM offset cell does not read: the calendar is not set from the RTC\n");
+-			return -1;
++		return -1;
+ 		}
+ 		piano_rtc_offset = piano_rtc_le32(cell);
+ 		source = "the SDAM cell";
+@@ -2255,15 +2267,25 @@ piano_rtc_setup(void)
+ 	return 0;
+ }
+ 
++static int
++piano_rtc_ensure_setup(void)
++{
++	if (os_atomic_cmpxchg(&piano_rtc_setup_state, 0, 1, acquire)) {
++		piano_rtc_state = piano_rtc_setup() == 0 ? 1 : -1;
++		os_atomic_store(&piano_rtc_setup_state, 2, release);
++	} else {
++		while (os_atomic_load(&piano_rtc_setup_state, acquire) != 2) { }
++	}
++	return piano_rtc_state;
++}
++
+ int piano_rtc_calendar(clock_sec_t *secs);
+ 
+ /* 0 and *secs = the RTC's UTC; -1 (and *secs untouched) when piano-rtc is not 1 or the RTC gives no date. */
+ int
+ piano_rtc_calendar(clock_sec_t *secs)
+ {
+-	if (piano_rtc_state == 0) {
+-		piano_rtc_state = piano_rtc_setup() == 0 ? 1 : -1;
+-	}
++	(void)piano_rtc_ensure_setup();
+ 	if (piano_rtc_state != 1) {
+ 		return -1;
+ 	}
+@@ -2272,18 +2294,24 @@ piano_rtc_calendar(clock_sec_t *secs)
+ 		printf("piano-rtc: the RDATA read failed\n");
+ 		return -1;
+ 	}
+-	uint32_t utc = piano_rtc_utc(count, piano_rtc_offset);
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	uint32_t offset = piano_rtc_offset;
++	bool log_calendar = !piano_rtc_logged;
++	piano_rtc_logged = true;
++	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
++	uint32_t utc = piano_rtc_utc(count, offset);
+ 	struct piano_rtc_date d;
+ 	piano_rtc_civil(utc, &d);
+ 	bool dated = piano_rtc_plausible(utc) != 0;
+-	if (!piano_rtc_logged) {
+-		piano_rtc_logged = true;
++	if (log_calendar) {
+ 		if (dated) {
+ 			printf("piano-rtc: count %u + offset %u = %u, %04u-%02u-%02u %02u:%02u:%02u UTC: the calendar starts there\n",
+-			    count, piano_rtc_offset, utc, d.year, d.month, d.day, d.hour, d.minute, d.second);
++			    count, offset, utc, d.year, d.month, d.day, d.hour, d.minute, d.second);
+ 		} else {
+ 			printf("piano-rtc: count %u + offset %u = %u (year %u) is not a date: the calendar is not set from the RTC\n",
+-			    count, piano_rtc_offset, utc, d.year);
++			    count, offset, utc, d.year);
+ 		}
+ 	}
+ 	if (!dated) {
+@@ -2304,9 +2332,7 @@ int piano_rtc_set_calendar(clock_sec_t secs);
+ int
+ piano_rtc_set_calendar(clock_sec_t secs)
+ {
+-	if (piano_rtc_state == 0) {
+-		piano_rtc_state = piano_rtc_setup() == 0 ? 1 : -1;
+-	}
++	(void)piano_rtc_ensure_setup();
+ 	if (piano_rtc_state != 1 || piano_rtc_sdam_apid < 0 || secs >= PIANO_RTC_UTC_MAX || !piano_rtc_plausible((uint32_t)secs)) {
+ 		return -1;
+ 	}
+@@ -2315,20 +2341,30 @@ piano_rtc_set_calendar(clock_sec_t secs)
+ 		printf("piano-rtc: the time set is not kept: the RDATA read failed\n");
+ 		return -1;
+ 	}
++	boolean_t state_intr = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	const uint32_t offset = (uint32_t)secs - count, was = piano_rtc_offset;
++	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(state_intr);
+ 	if (offset == was) {
+ 		return 0;
+ 	}
+ 	uint8_t back[4] = {0};
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	piano_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
+ 	piano_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)piano_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
+ 	const bool written = piano_spmi_wait(&piano_rtc_sdam_chnl[2]);
+ 	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(intr);
+ 	const bool read = written && piano_rtc_spmi_read((void *)(uintptr_t)piano_rtc_sdam_apid, piano_rtc_sdam_cell, back, 4) == 0;
+ 	const bool kept = read && piano_rtc_le32(back) == offset;
+ 	if (kept) {
++		boolean_t update_intr = ml_set_interrupts_enabled(FALSE);
++		simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 		piano_rtc_offset = offset;
++		simple_unlock(&piano_spmi_lock);
++		ml_set_interrupts_enabled(update_intr);
+ 	}
+ 	struct piano_rtc_date d;
+ 	piano_rtc_civil((uint32_t)secs, &d);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e6d92fd..78e1fa7 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1225,18 +1225,15 @@ virt_compat_set_xreg(arm_saved_state64_t *ss, unsigned reg, uint64_t value, bool
+ }
+ 
+ static bool
+-virt_compat_patch(arm_saved_state_t *state, uint32_t replacement)
++virt_compat_patch(arm_saved_state_t *state __unused, uint32_t replacement __unused)
+ {
+-	pmap_paddr_t pa = pmap_find_pa(vm_map_pmap(current_map()), get_saved_state_pc(state));
+-	if (pa == 0 || !pmap_valid_address(pa)) {
+-		return false;
+-	}
+-	volatile uint32_t *kva = (volatile uint32_t *)phystokv(pa);
+-	*kva = replacement;
+-	CleanPoU_DcacheRegion((vm_offset_t)kva, sizeof(uint32_t));
+-	/* The instruction cache may alias by virtual address: invalidate all of it (inner shareable). */
+-	InvalidatePoU_Icache();
+-	return true;
++	/*
++	 * Do not patch the instruction through a physical alias.  pmap_find_pa()
++	 * does not pin the mapping and phystokv() can target read-only or COW text,
++	 * so the old lockless store could race a teardown or corrupt shared code.
++	 * The handler below emulates the supported instructions instead.
++	 */
++	return false;
+ }
+ 
+ static uint32_t
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index fa17f99..b192dac 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -583,8 +583,13 @@ console_pstore_put(const char *str, int size)
+ 	}
+ 	boolean_t irq = ml_set_interrupts_enabled(FALSE);
+ 	while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
+-		/* A debugger can have stopped the CPU holding the writer lock. */
+-		if (debug_mode_active() || panic_active()) {
++		/* A stopped CPU may hold the normal writer lock during panic. Keep the panic bytes. */
++		if (panic_active()) {
++			console_pstore_append(str, (uint32_t)size);
++			ml_set_interrupts_enabled(irq);
++			return;
++		}
++		if (debug_mode_active()) {
+ 			ml_set_interrupts_enabled(irq);
+ 			return;
+ 		}
+@@ -616,6 +621,11 @@ console_report_panel_reset(const char *phase)
+ 		const uint32_t io = panel_reset_regs[1];
+ 		int len = snprintf(line, sizeof(line),
+ 		    "\nXNU panel RESET_N GPIO98 %s ctl=%08x io=%08x\n", phase, ctl, io);
++		if (len < 0) {
++			len = 0;
++		} else if ((size_t)len >= sizeof(line)) {
++			len = (int)sizeof(line) - 1;
++		}
+ 		console_pstore_put(line, len);
+ 	}
+ }
+@@ -906,9 +916,19 @@ console_prepare_boot_framebuffer(void)
+ 		return;
+ 	}
+ 
++	if (sh != 0 && stride > SIZE_MAX / sh) {
++		printf("FBDUMP: framebuffer size overflows\n");
++		kfree_data(gray, alloc_size);
++		return;
++	}
+ 	vm_size_t length = stride * sh;
+ 	/* Reserve the workspace and map the scanout while the VM can still sleep. */
+ 	fbdump_mapping = io_map(v->v_baseAddr, length, VM_WIMG_WCOMB, VM_PROT_READ, false);
++	if (fbdump_mapping == 0) {
++		printf("FBDUMP: framebuffer mapping failed\n");
++		kfree_data(gray, alloc_size);
++		return;
++	}
+ 	fbdump_width = w;
+ 	fbdump_height = h;
+ 	fbdump_capacity = pixels;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 3edd886..0f11bf1 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -213,7 +213,7 @@ virt_crash_log_thread(exception_type_t exception, mach_exception_data_t code, ma
+ 		{
+ 			static const unsigned int dump_regs[] = {19, 0};
+ 			for (unsigned int d = 0; d < 2; d++) {
+-				uint64_t address = get_saved_state_reg(state, dump_regs[d]) & 0x7fffffffffULL;   /* 39-bit user VA, PAC bits above */
++				uint64_t address = get_saved_state_reg(state, dump_regs[d]) & ((1ULL << 47) - 1);   /* strip PAC bits while retaining 47-bit user VA */
+ 				uint64_t words[8];
+ 				if (copyin(address, words, sizeof(words)) == 0) {
+ 					printf("crash: pid %d mem x%u 0x%llx: %llx %llx %llx %llx %llx %llx %llx %llx\n", pid, dump_regs[d],
+@@ -226,7 +226,7 @@ virt_crash_log_thread(exception_type_t exception, mach_exception_data_t code, ma
+ 			}
+ 		}
+ 		extern uint64_t virt_region_path(task_t, uint64_t, char *, int, uint64_t *);
+-		static char path[160];
++		char path[160];
+ 		uint64_t size, start;
+ 		start = virt_region_path(task, get_saved_state_pc(state), path, sizeof(path), &size);
+ 		printf("crash: pid %d pc in 0x%llx+0x%llx %s\n", pid, (unsigned long long)start, (unsigned long long)size, path);
+@@ -324,21 +324,25 @@ virt_sample_proc(void *proc)
+ 				seen[n].sp = state ? get_saved_state_sp(state) : 0;
+ 				seen[n].fp = state ? get_saved_state_fp(state) : 0;
+ 				seen[n].kcount = 0;
++				spl_t level = splsched();
++				thread_lock(thread);
+ 				if ((thread->state & TH_RUN) == 0 && thread->kernel_stack != 0 && thread->machine.kstackptr != NULL) {
+ 					struct arm_kernel_saved_state *ks = (struct arm_kernel_saved_state *)thread->machine.kstackptr;
+ 					uint64_t fp = ks->fp;
+ 					seen[n].kframes[seen[n].kcount++] = VM_KERNEL_STRIP_PTR(ks->lr);
+-					while (seen[n].kcount < 16 && fp >= thread->kernel_stack && fp + 16 <= thread->kernel_stack + KERNEL_STACK_SIZE && (fp & 7) == 0) {
++					while (seen[n].kcount < 16 && fp >= thread->kernel_stack && fp <= thread->kernel_stack + KERNEL_STACK_SIZE - 16 && (fp & 7) == 0) {
+ 						seen[n].kframes[seen[n].kcount++] = VM_KERNEL_STRIP_PTR(((uint64_t *)fp)[1]);
+ 						fp = ((uint64_t *)fp)[0];
+ 					}
+ 				}
++				thread_unlock(thread);
++				splx(level);
+ 				n++;
+ 			}
+ 		}
+ 		task_unlock(task);
+ 		for (unsigned int i = 0; i < n; i++) {
+-			static char path[160];
++			char path[160];
+ 			uint64_t size, start;
+ 			printf("sample: pid %d tid %llu state 0x%x wait 0x%llx msg %s main 0x%llx pri %d pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx\n",
+ 			    virt_sample_now, seen[i].tid, seen[i].state, seen[i].wait, seen[i].msg, (unsigned long long)task->mach_header_vm_address,

@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 03:37:47 +0800
+Subject: [PATCH] Trace native boot trust cache queries for the GPU module
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+
+diff --git a/bsd/kern/k27_compat.c b/bsd/kern/k27_compat.c
+index 7bc5e33..d37cf87 100644
+--- a/bsd/kern/k27_compat.c
++++ b/bsd/kern/k27_compat.c
+@@ -76,11 +76,19 @@ unrestrict_local_signing_cdhash_with_length(__unused const struct k27_cdhash *cd
+ 	/* a no-op without a code signing monitor, in 27 as in unrestrict_local_signing_cdhash */
+ }
+ 
++#include <vm/pmap_cs.h>
++#if DEVELOPMENT && XNU_NATIVE_CS_HASH_CACHE && !CONFIG_SPTM && !PMAP_CS_PPL_MONITOR
++extern void tc_trace_length_miss(TCQueryType_t, const uint8_t *, size_t);
++#endif
++
+ /* 27 hands the length to the trust cache's query-with-length when libTrustCache has one, else queries the 20-byte form */
+ kern_return_t
+ query_trust_cache_with_length(TCQueryType_t query_type, const uint8_t *cdhash, size_t length, TrustCacheQueryToken_t *query_token)
+ {
+ 	if (length != CS_CDHASH_LEN) {
++#if DEVELOPMENT && XNU_NATIVE_CS_HASH_CACHE && !CONFIG_SPTM && !PMAP_CS_PPL_MONITOR
++		tc_trace_length_miss(query_type, cdhash, length);
++#endif
+ 		return KERN_NOT_FOUND;
+ 	}
+ 	return query_trust_cache(query_type, cdhash, query_token);
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 4b1e8a9..d981aff 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -552,6 +552,11 @@ ppl_check_trust_cache_runtime_for_uuid(
+ LCK_GRP_DECLARE(trust_cache_lck_grp, "trust_cache_lck_grp");
+ decl_lck_rw_data(, trust_cache_rt_lock);
+ 
++#if DEVELOPMENT && XNU_NATIVE_CS_HASH_CACHE && !CONFIG_SPTM && !PMAP_CS_PPL_MONITOR
++#define TRACE_NATIVE_TC 1
++#include "trust_cache_trace.inc"
++#endif
++
+ /* Immutable part of the runtime */
+ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t) trust_cache_rt_storage;
+ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
+@@ -742,6 +747,15 @@ xnu_query_trust_cache(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if TRACE_NATIVE_TC
++	const bool watch = tc_trace_enabled && tc_trace_watched(cdhash);
++	TrustCacheQueryToken_t scratch;
++	struct tc_trace_hit hit = { .module = -1 };
++	if (watch && query_token == NULL) {
++		query_token = &scratch;
++	}
++#endif
++
+ 	/* Lock the runtime as shared */
+ 	lck_rw_lock_shared(&trust_cache_rt_lock);
+ 
+@@ -751,6 +765,22 @@ xnu_query_trust_cache(
+ 		cdhash,
+ 		query_token);
+ 
++#if TRACE_NATIVE_TC
++	if (watch && tc_ret.error == kTCReturnSuccess) {
++		const TrustCache_t *cache = query_token->trustCache;
++		for (size_t j = 0; j < __arraycount(tc_trace_modules); j++) {
++			if (cache == tc_trace_modules[j]) {
++				hit.module = (int)j;
++				break;
++			}
++		}
++		hit.type = cache->type;
++		amfi->TrustCache.queryGetHashType(query_token, &hit.hash_type);
++		amfi->TrustCache.queryGetFlags(query_token, &hit.flags);
++		amfi->TrustCache.queryGetConstraintCategory(query_token, &hit.category);
++	}
++#endif
++
+ 	/* Unlock the runtime */
+ 	lck_rw_unlock_shared(&trust_cache_rt_lock);
+ 
+@@ -764,6 +794,11 @@ xnu_query_trust_cache(
+ 		    tc_ret.component, tc_ret.error, tc_ret.uniqueError);
+ 	}
+ 
++#if TRACE_NATIVE_TC
++	if (ret == KERN_NOT_FOUND || (watch && ret == KERN_SUCCESS)) {
++		tc_trace_result(query_type, cdhash, kTCEntryHashSize, ret == KERN_SUCCESS ? &hit : NULL);
++	}
++#endif
+ 	return ret;
+ }
+ 
+@@ -1224,6 +1259,9 @@ load_static_trust_cache(void)
+ 	}
+ 	const uintptr_t tc_region_end = (uintptr_t)tc_offsets + tc_segment_length;
+ 
++#if TRACE_NATIVE_TC
++	tc_trace_init();
++#endif
+ 	printf("attempting to load %u external trust cache modules\n", tc_offsets->num_caches);
+ 
+ 	for (uint32_t i = 0; i < tc_offsets->num_caches; i++) {
+@@ -1282,6 +1320,9 @@ load_static_trust_cache(void)
+ 			}
+ 			continue;
+ 		}
++#if TRACE_NATIVE_TC
++		tc_trace_boot_module(i, trust_cache);
++#endif
+ 		printf("loaded external trust cache module: %u\n", i);
+ 
+ 		/*
+diff --git a/bsd/kern/trust_cache_trace.inc b/bsd/kern/trust_cache_trace.inc
+new file mode 100644
+index 0000000..5457721
+--- /dev/null
++++ b/bsd/kern/trust_cache_trace.inc
+@@ -0,0 +1,171 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/* DEVELOPMENT-only observation of the first boot module's GPU entries. */
++#include <kern/backtrace.h>
++#include <libkern/kernel_mach_header.h>
++#include <sys/proc_internal.h>
++#include <sys/syscall.h>
++#include <sys/user.h>
++
++static int tc_trace_enabled;
++static const TrustCache_t *tc_trace_modules[8];
++static const TrustCacheModule2_t *tc_trace_gpu;
++static LCK_SPIN_DECLARE(tc_trace_lock, &trust_cache_lck_grp);
++
++static struct tc_trace_source {
++	const char *bundle, *name;
++	uintptr_t start, end;
++} tc_trace_sources[] = {
++	{ "com.apple.driver.AppleMobileFileIntegrity", "AMFI", 0, 0 },
++	{ "com.apple.security.sandbox", "Sandbox", 0, 0 },
++};
++
++static void
++tc_trace_init(void)
++{
++	PE_parse_boot_argn("erhai-tc-trace", &tc_trace_enabled, sizeof(tc_trace_enabled));
++	if (!tc_trace_enabled) {
++		return;
++	}
++	const kernel_mach_header_t *kc = PE_get_kc_header(KCKindPrimary);
++	if (kc == NULL || kc->filetype != MH_FILESET) {
++		return;
++	}
++	const struct load_command *lc = (const void *)(kc + 1);
++	for (unsigned int i = 0; i < kc->ncmds; i++, lc = (const void *)((uintptr_t)lc + lc->cmdsize)) {
++		if (lc->cmd != LC_FILESET_ENTRY) {
++			continue;
++		}
++		const struct fileset_entry_command *entry = (const void *)lc;
++		const char *name = (const char *)lc + entry->entry_id.offset;
++		for (size_t j = 0; j < __arraycount(tc_trace_sources); j++) {
++			struct tc_trace_source *s = &tc_trace_sources[j];
++			if (strcmp(name, s->bundle) != 0) {
++				continue;
++			}
++			const kernel_section_t *sec = getsectbynamefromheader(
++				(kernel_mach_header_t *)entry->vmaddr, "__TEXT_EXEC", "__text");
++			if (sec != NULL) {
++				s->start = sec->addr;
++				s->end = sec->addr + sec->size;
++			}
++		}
++	}
++	printf("TC-TRACE callers AMFI=%d Sandbox=%d\n", tc_trace_sources[0].end != 0,
++	    tc_trace_sources[1].end != 0);
++}
++
++static void
++tc_trace_boot_module(unsigned int index, const TrustCache_t *cache)
++{
++	if (!tc_trace_enabled || index >= __arraycount(tc_trace_modules)) {
++		return;
++	}
++	tc_trace_modules[index] = cache;
++	const TrustCacheModule2_t *module = (const void *)cache->module;
++	if (index == 0 && module->version == 2 && module->numEntries == 2) {
++		tc_trace_gpu = module;
++	}
++	printf("TC-TRACE boot module=%u type=%u\n", index, cache->type);
++}
++
++static bool
++tc_trace_watched(const uint8_t *hash)
++{
++	return tc_trace_gpu != NULL &&
++	       (memcmp(hash, tc_trace_gpu->entries[0].CDHash, kTCEntryHashSize) == 0 ||
++	       memcmp(hash, tc_trace_gpu->entries[1].CDHash, kTCEntryHashSize) == 0);
++}
++
++struct tc_trace_hit {
++	int module;
++	unsigned int type;
++	uint8_t hash_type, category;
++	uint64_t flags;
++};
++
++static struct tc_trace_seen {
++	uint8_t hash[kTCEntryHashSize];
++	size_t length;
++	uint16_t origin[2][2];
++	bool used;
++} tc_trace_seen[72];
++
++static void
++tc_trace_result(TCQueryType_t query, const uint8_t *hash, size_t length, const struct tc_trace_hit *hit)
++{
++	if (!tc_trace_enabled || hash == NULL) {
++		return;
++	}
++	struct uthread *uth = current_uthread();
++	unsigned int call = uth != NULL ? uth->syscall_code : 0;
++	const bool exec = call == SYS_execve || call == SYS_posix_spawn;
++	const bool mac = call == SYS___mac_syscall;
++	uintptr_t frames[20];
++	unsigned int count = backtrace(frames, __arraycount(frames), NULL, NULL);
++	const char *source = "other";
++	unsigned int caller = 0;
++	for (unsigned int i = 0; i < count && caller == 0; i++) {
++		for (size_t j = 0; j < __arraycount(tc_trace_sources); j++) {
++			if (frames[i] >= tc_trace_sources[j].start && frames[i] < tc_trace_sources[j].end) {
++				caller = (unsigned int)j + 1;
++				source = tc_trace_sources[j].name;
++				break;
++			}
++		}
++	}
++	char process[32];
++	proc_selfname(process, sizeof(process));
++	const bool focused = mac || strcmp(process, "erhai-metal-probe") == 0 ||
++	    strcmp(process, "WindowServer") == 0 || (length == kTCEntryHashSize && tc_trace_watched(hash));
++	const size_t bytes = MIN(length, (size_t)kTCEntryHashSize);
++	const unsigned int origin = 1 + caller * 4 + (mac ? 1 : exec ? 2 : 0);
++	/* Reserve slots for the resolver even if startup exhausts the general quota. */
++	struct tc_trace_seen *slot = NULL;
++	lck_spin_lock(&tc_trace_lock);
++	for (size_t i = 0; i < __arraycount(tc_trace_seen); i++) {
++		struct tc_trace_seen *s = &tc_trace_seen[i];
++		if (s->used && length == s->length && memcmp(hash, s->hash, bytes) == 0) {
++			slot = s;
++			break;
++		}
++		if (slot == NULL && !s->used && (focused || i < 48)) {
++			slot = s;
++		}
++	}
++	bool emit = false;
++	if (slot != NULL) {
++		uint16_t *seen = slot->origin[hit != NULL];
++		if (!slot->used) {
++			memcpy(slot->hash, hash, bytes);
++			slot->length = length;
++			slot->used = true;
++		}
++		/* Leave the second line for a different path involving the policy syscall. */
++		if (seen[0] == 0 || (seen[1] == 0 && seen[0] != origin && (mac || (seen[0] - 1) % 4 == 1))) {
++			seen[seen[0] != 0] = (uint16_t)origin;
++			emit = true;
++		}
++	}
++	lck_spin_unlock(&tc_trace_lock);
++	if (emit) {
++		char prefix[17];
++		size_t n = MIN(bytes, (size_t)8);
++		const char digits[] = "0123456789abcdef";
++		for (size_t i = 0; i < n; i++) {
++			prefix[2*i] = digits[hash[i] >> 4];
++			prefix[2*i+1] = digits[hash[i] & 15];
++		}
++		prefix[2*n] = '\0';
++		printf("TC-TRACE %s cd=%s len=%zu proc=%s src=%s/%s sys=%u q=%u mod=%d type=%d ht=%u flags=0x%llx cat=%u\n",
++		    hit ? "hit" : "miss", prefix, length, process, source, mac ? "mac" : exec ? "exec" : "other",
++		    call, query, hit ? hit->module : -1, hit ? (int)hit->type : -1,
++		    hit ? hit->hash_type : 0, hit ? hit->flags : 0ULL, hit ? hit->category : 0);
++	}
++}
++
++void tc_trace_length_miss(TCQueryType_t query, const uint8_t *hash, size_t length);
++void
++tc_trace_length_miss(TCQueryType_t query, const uint8_t *hash, size_t length)
++{
++	tc_trace_result(query, hash, length, NULL);
++}

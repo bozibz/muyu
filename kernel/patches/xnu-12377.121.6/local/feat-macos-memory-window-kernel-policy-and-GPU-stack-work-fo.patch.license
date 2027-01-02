@@ -1,0 +1,2 @@
+SPDX-License-Identifier: APSL-2.0
+Origin: https://github.com/UniXNU/UniXNU/blob/8542980d02b4d2cc5c32ee3542de1760b2562aac/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/window-memory-excluded-ranges.patch

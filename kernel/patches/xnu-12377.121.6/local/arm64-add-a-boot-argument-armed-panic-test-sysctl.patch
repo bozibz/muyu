@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:11:23 +0800
+Subject: [PATCH] arm64: add a boot-argument-armed panic test sysctl
+
+Checking what a panic leaves behind on the tablet (the reset-cause
+byte, the panic record, the panic flow's own reset) needs a plain panic
+known to have happened, and debug.panic_test offers only a panic on two
+CPUs at once, a stack overflow and a debugger entry.
+machdep.piano_panic_test reads 1 when the boot argument
+piano-panic-test=1 armed it; writing 1 as root then panics. Without the
+boot argument the write is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 274e5bc..1461eec 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -15,6 +15,7 @@
+ #include <kern/zalloc.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include <kern/task.h>
+ #include <vm/vm_protos.h>
+ 
+@@ -210,6 +211,36 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_last_reset,
+     0, 0, sysctl_piano_last_reset, "A",
+     "piano: how the last macOS session ended (piano-reset-cause-sdam)");
+ 
++/*
++ * piano: a deliberate panic, so what a panic leaves behind on the tablet (the reset-cause byte, the panic record, the
++ * panic flow's own reset) is checked against one known to have happened. Reads 1 when the boot argument piano-panic-test=1 armed it; writing
++ * 1 (root) then panics, and without the boot argument the write is refused.
++ */
++static int
++sysctl_piano_panic_test SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	uint32_t armed = 0;
++	int new_value = 0, changed = 0;
++	(void)PE_parse_boot_argn("piano-panic-test", &armed, sizeof(armed));
++	int error = sysctl_io_number(req, armed == 1, sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		if (armed != 1) {
++			return EPERM;
++		}
++		if (new_value != 1) {
++			return EINVAL;
++		}
++		panic("piano-panic-test: a deliberate panic from machdep.piano_panic_test");
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_panic_test,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_panic_test, "I",
++    "piano: 1 when piano-panic-test=1 armed it; writing 1 then panics the kernel");
++
+ /* piano (k27 0069): a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
+ extern void piano_restart_begin(const char *who, int wait);
+ extern int piano_restart_started(void);

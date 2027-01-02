@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Thu, 24 Dec 2026 21:35:00 +0800
+Subject: [PATCH] arm64: opt-in Gunyah WDT suspend during s2idle llcc-off
+
+Clean-room adaptation of the MIT-licensed BootReset sleep-watchdog sequence
+(UniXNU-sheng/package/BootReset.c:171-190, BootResetCore.h:26-28) for SM8635
+muyu, strictly opt-in behind piano-sleep-wdt-suspend=1 (default 0).
+
+Verified SMC IDs against existing sm8750/k27/0063 machine_routines.c:
+- GH_WDT_CONTROL  = 0x86000005ULL (BR_WDT_CONTROL)
+- GH_WDT_STATUS   = 0x86000006ULL (BR_WDT_STATUS)
+- GH_WDT_PING     = 0x86000007ULL (BR_WDT_PING)
+- GH_WDT_SET_TIME = 0x86000008ULL (BR_WDT_SET_TIME)
+- GH_WDT_DISABLE  = 2ULL          (BR_WDT_DISABLE)
+- GH_WDT_ENABLE   = 3ULL          (BR_WDT_ENABLE)
+
+Safety guarantees:
+- Default piano-sleep-wdt-suspend=0 leaves Gunyah WDT behavior completely
+  unchanged (zero extra SMC calls, RTC feed loop unchanged).
+- Only suspends the WDT immediately before entering llcc-off (level 5) via
+  s2idle power-down when the WDT is currently enabled AND at least one PDC
+  wake source (PON, RTC, or Hall) is armed.
+- If GH_WDT_CONTROL(GH_WDT_DISABLE, 0) returns non-zero, leaves the WDT
+  active and records the error code in piano_wdt_sleep_stats[2].
+- Immediately calls GH_WDT_CONTROL(GH_WDT_ENABLE, 0) + GH_WDT_PING(0, 0)
+  upon return from piano_s2idle_pd_suspend() BEFORE the from_reset != 0
+  early return so both in-place returns and warm-reset longjmp wakes
+  re-arm and pet the watchdog, plus a belt-and-suspenders resume at the
+  end of piano_s2idle_loop().
+- Reports wdt_suspend=%u(off=%u,on=%u,rc=%d) in machdep.piano_sleep.
+
+SPDX-License-Identifier: APSL-2.0
+---
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e1022e0..5f51fd7 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -984,6 +984,8 @@ ml_read_psci_conduit(void)
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+ #define GH_WDT_SET_TIME 0x86000008ULL
++#define GH_WDT_DISABLE  2ULL
++#define GH_WDT_ENABLE   3ULL
+ 
+ static uint64_t piano_reset_after_ns;
+ static thread_call_t piano_reset_call;
+@@ -1010,6 +1012,8 @@ piano_smc(uint64_t fn, uint64_t a1, uint64_t a2)
+ static SIMPLE_LOCK_DECLARE(piano_wdt_lock, 0);
+ static uint32_t piano_wdt_holders;
+ static uint32_t piano_wdt_on;              /* 1: enabled in Gunyah */
++static uint32_t piano_wdt_sleep_suspended; /* 1: paused across s2idle llcc-off */
++volatile int32_t piano_wdt_sleep_stats[3]; /* [0] off count, [1] on count, [2] last rc */
+ 
+ bool
+ piano_watchdog_hold(uint32_t who)
+@@ -1022,7 +1026,7 @@ piano_watchdog_hold(uint32_t who)
+ 	bool on = os_atomic_load(&piano_wdt_on, relaxed) != 0;
+ 	if (piano_wdt_change(piano_wdt_holders, on) == 1) {
+ 		on = (int64_t)piano_smc(GH_WDT_STATUS, 0, 0) >= 0 && (int64_t)piano_smc(GH_WDT_SET_TIME, 30000, 32000) == 0 &&
+-		    (int64_t)piano_smc(GH_WDT_CONTROL, 3, 0) == 0;
++		    (int64_t)piano_smc(GH_WDT_CONTROL, GH_WDT_ENABLE, 0) == 0;
+ 		os_atomic_store(&piano_wdt_on, on ? 1u : 0u, relaxed);
+ 	}
+ 	simple_unlock(&piano_wdt_lock);
+@@ -1035,8 +1039,9 @@ piano_watchdog_release(uint32_t who)
+ 	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
+ 	piano_wdt_holders &= ~who;
+ 	if (piano_wdt_change(piano_wdt_holders, os_atomic_load(&piano_wdt_on, relaxed) != 0) == -1) {
+-		(void)piano_smc(GH_WDT_CONTROL, 2, 0);
++		(void)piano_smc(GH_WDT_CONTROL, GH_WDT_DISABLE, 0);
+ 		os_atomic_store(&piano_wdt_on, 0u, relaxed);
++		os_atomic_store(&piano_wdt_sleep_suspended, 0u, release);
+ 	}
+ 	simple_unlock(&piano_wdt_lock);
+ }
+@@ -1044,11 +1049,62 @@ piano_watchdog_release(uint32_t who)
+ void
+ piano_watchdog_ping(void)
+ {
+-	if (os_atomic_load(&piano_wdt_on, relaxed) != 0) {
++	if (os_atomic_load(&piano_wdt_on, relaxed) != 0 &&
++	    os_atomic_load(&piano_wdt_sleep_suspended, relaxed) == 0) {
+ 		(void)piano_smc(GH_WDT_PING, 0, 0);
+ 	}
+ }
+ 
++/*
++ * Opt-in deep-sleep pause for the Gunyah watchdog (piano-sleep-wdt-suspend=1).
++ * Clean-room adaptation of BootReset.c:186-202 (MIT): disable before entering
++ * llcc-off (when a PDC wake source is armed) and immediately re-enable + ping
++ * on wake. Interrupts are masked on the sole running boot core across s2idle.
++ */
++int
++piano_watchdog_sleep_suspend(void)
++{
++	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC ||
++	    os_atomic_load(&piano_wdt_on, acquire) == 0 ||
++	    os_atomic_load(&piano_wdt_sleep_suspended, acquire) != 0) {
++		return 0;
++	}
++	const int32_t rc = (int32_t)piano_smc(GH_WDT_CONTROL, GH_WDT_DISABLE, 0);
++	os_atomic_store(&piano_wdt_sleep_stats[2], rc, relaxed);
++	if (rc != 0) {
++		return rc;
++	}
++	os_atomic_store(&piano_wdt_sleep_suspended, 1u, release);
++	piano_wdt_sleep_stats[0] = piano_wdt_sleep_stats[0] + 1;
++	return 0;
++}
++
++void
++piano_watchdog_sleep_resume(void)
++{
++	if (os_atomic_xchg(&piano_wdt_sleep_suspended, 0u, acq_rel) == 0u) {
++		return;
++	}
++	const int32_t rc = (int32_t)piano_smc(GH_WDT_CONTROL, GH_WDT_ENABLE, 0);
++	os_atomic_store(&piano_wdt_sleep_stats[2], rc, relaxed);
++	(void)piano_smc(GH_WDT_PING, 0, 0);
++	piano_wdt_sleep_stats[1] = piano_wdt_sleep_stats[1] + 1;
++}
++
++void
++piano_watchdog_sleep_snapshot(uint32_t *off_out, uint32_t *on_out, int32_t *rc_out)
++{
++	if (off_out != NULL) {
++		*off_out = (uint32_t)os_atomic_load(&piano_wdt_sleep_stats[0], relaxed);
++	}
++	if (on_out != NULL) {
++		*on_out = (uint32_t)os_atomic_load(&piano_wdt_sleep_stats[1], relaxed);
++	}
++	if (rc_out != NULL) {
++		*rc_out = os_atomic_load(&piano_wdt_sleep_stats[2], relaxed);
++	}
++}
++
+ bool
+ piano_watchdog_enabled(void)
+ {
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 33ae4ed..63ca281 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -425,6 +425,8 @@ static uint32_t piano_sleep_mmcx_release;         /* piano-sleep-mmcx-release=0/
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
++static uint32_t piano_sleep_wdt_suspend;          /* piano-sleep-wdt-suspend=0/1: opt-in Gunyah WDT pause across llcc-off (default 0) */
++static uint32_t piano_s2idle_allow_wdt_suspend;   /* set only inside piano_s2idle_loop() when WDT is on and a PDC wake is armed */
+ static const volatile uint8_t *piano_sys_pm_vx;
+ static struct piano_sys_pm_vx_snap piano_sys_pm_vx_snap;
+ 
+@@ -481,6 +483,10 @@ piano_s2idle_gates_parse(void)
+ 	if (PE_parse_boot_argn("piano-sleep-vx", &v, sizeof(v))) {
+ 		piano_sleep_vx = piano_s2idle_gate_norm(v);
+ 	}
++	v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-wdt-suspend", &v, sizeof(v))) {
++		piano_sleep_wdt_suspend = piano_s2idle_gate_norm(v);
++	}
+ }
+ 
+ static void
+@@ -1488,8 +1494,21 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 					.kstack_top = (kstack != 0 && kernel_stack_size != 0) ?
+ 					    (uint64_t)(kstack + kernel_stack_size) : 0ULL,
+ 				};
++				const bool allow_wdt_suspend = (piano_s2idle_allow_wdt_suspend != 0u);
++				bool wdt_suspended = false;
++				if (piano_s2idle_wdt_suspend_allowed(piano_sleep_wdt_suspend, s2idle_pd, is_pd,
++				    level, allow_wdt_suspend, allow_wdt_suspend)) {
++					wdt_suspended = (piano_watchdog_sleep_suspend() == 0);
++				}
+ 				int from_reset = piano_s2idle_pd_suspend(&pc->s2idle_ctx, param, piano_resume_pa,
+ 				    (uint64_t)cpu, pc, sizeof(*pc), &clean_desc, &r);
++				/*
++				 * Re-enable and pet the Gunyah watchdog immediately before checking
++				 * from_reset so both warm-reset longjmp wakes and in-place returns resume it.
++				 */
++				if (wdt_suspended) {
++					piano_watchdog_sleep_resume();
++				}
+ 				if (from_reset != 0) {
+ 					/* Resumed via piano_cpuidle_reset_resume(): already accounted and unmasked. */
+ 					return level;
+@@ -3511,7 +3530,14 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		uint32_t param = 0;
+ 		uint64_t abs = mach_absolute_time();
+ 		int l = piano_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
++		const bool has_pdc_wake = piano_pdc_pon_armed || piano_pdc_rtc_armed || piano_pdc_hall_armed;
++		piano_s2idle_allow_wdt_suspend = (piano_sleep_wdt_suspend == 1u && piano_wdt_on && has_pdc_wake) ? 1u : 0u;
+ 		int actual = piano_idle_do_ext(cdp, pc, l, param, piano_counter(), false, piano_sleep_pd != 0);
++		piano_s2idle_allow_wdt_suspend = 0u;
++		if (piano_sleep_wdt_suspend == 1u) {
++			/* Belt-and-suspenders: never remain suspended outside llcc-off. */
++			piano_watchdog_sleep_resume();
++		}
+ 		if (came_back == 0u) {
+ 			/* SDAM2 forensics flags bit 5: the first idle in this loop returned. */
+ 			came_back = PIANO_S2IDLE_SDAM_CAME_BACK;
+@@ -3559,6 +3585,10 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			break;
+ 		}
+ 	}
++	piano_s2idle_allow_wdt_suspend = 0u;
++	if (piano_sleep_wdt_suspend == 1u) {
++		piano_watchdog_sleep_resume();
++	}
+ 	const uint32_t exit_irq = (reason == PIANO_WAKE_IRQ) ? piano_sleep_last_irq : 0u;
+ 	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls,
+ 	    exit_irq, reason, piano_sdam2_collapse_flags(rpmh0, true) | came_back);
+@@ -4311,6 +4341,14 @@ piano_sleep_format(char *buf, size_t len)
+ 			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=%s", vx_buf));
+ 		}
+ 	}
++	if (n < len) {
++		uint32_t wdt_off = 0u, wdt_on = 0u;
++		int32_t wdt_rc = 0;
++		piano_watchdog_sleep_snapshot(&wdt_off, &wdt_on, &wdt_rc);
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; wdt_suspend=%u(off=%u,on=%u,rc=%d)",
++		    piano_sleep_wdt_suspend, wdt_off, wdt_on, wdt_rc));
++	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+ 	}
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 29048db..67736c2 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -109,6 +109,10 @@ void piano_watchdog_release(uint32_t who);
+ void piano_watchdog_ping(void);
+ bool piano_watchdog_enabled(void);
+ uint32_t piano_watchdog_holders(void);
++/* Opt-in deep-sleep pause/resume for Gunyah WDT (piano-sleep-wdt-suspend=1, default 0). */
++int piano_watchdog_sleep_suspend(void);
++void piano_watchdog_sleep_resume(void);
++void piano_watchdog_sleep_snapshot(uint32_t *off_out, uint32_t *on_out, int32_t *rc_out);
+ /* k27 0063: piano-boot-guard. kern_exec's hook for its milestone (every exec's p_comm); machdep.piano_boot_guard (string). */
+ void piano_boot_guard_exec(const char *comm);
+ size_t piano_boot_guard_format(char *buf, size_t len);
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index 2e09de9..c0f6a14 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -404,9 +404,10 @@ struct piano_s2idle_gates {
+ 	uint32_t bcm_all;      /* piano-sleep-bcm-all=0/1: boot-chain ACTIVE TCS + unused HLOS BCM withdrawal & xo.lvl wake vote (default 0) */
+ 	uint32_t mmcx_release; /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video both quiesced (default 0) */
+ 	uint32_t vx;           /* piano-sleep-vx=0/1: opt-in strictly read-only sys-pm-vx@c320000 status dump (default 0) */
++	uint32_t wdt_suspend;  /* piano-sleep-wdt-suspend=0/1: opt-in Gunyah WDT pause across llcc-off (default 0) */
+ };
+ 
+-#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u, 0u, 0u }
++#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u, 0u, 0u, 0u }
+ 
+ static inline uint32_t
+ piano_s2idle_gate_norm(uint32_t val)
+@@ -450,6 +451,21 @@ piano_s2idle_vx_allowed(uint32_t vx_gate, bool mapped)
+ 	return vx_gate == 1u && mapped;
+ }
+ 
++#define PIANO_S2IDLE_LLCC_OFF_LEVEL  5u /* 0x4100b344 in piano_pm_states_{e,p} */
++
++/*
++ * Allow pausing the Gunyah watchdog across s2idle only when explicitly opted in
++ * (piano-sleep-wdt-suspend=1), entering llcc-off via s2idle power-down, the WDT is
++ * enabled, and at least one PDC wake source (PON/RTC/Hall) is armed.
++ */
++static inline bool
++piano_s2idle_wdt_suspend_allowed(uint32_t wdt_suspend_gate, bool s2idle_pd, bool is_pd,
++    int level, bool wdt_enabled, bool has_pdc_wake)
++{
++	return wdt_suspend_gate == 1u && s2idle_pd && is_pd &&
++	       level == (int)PIANO_S2IDLE_LLCC_OFF_LEVEL && wdt_enabled && has_pdc_wake;
++}
++
+ /* ---- 6. PMIC RTC alarm feeding the 32 s Gunyah WDT during s2idle ---- */
+ 
+ #define PIANO_S2IDLE_RTC_FEED_S      10u /* Gunyah WDT bark 30 s / bite 32 s */

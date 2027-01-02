@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:11:00 +0800
+Subject: [PATCH] exec: let plugin hosts run keys-off with native PAC
+
+SPDX-License-Identifier: APSL-2.0
+
+load_machfile() runs an arm64e platform binary that may host third-party
+plugins (the disable-library-validation and automator-plugins
+entitlements, and the shells and script interpreters listed in
+HardeningExceptions.plist) with its user keys off, because the plugins
+may be arm64 code. BCM2837 skipped this: without per-process key
+switching, a keys-off process could not run at all. It can now: a
+keys-off thread runs with every user key off at EL0 (Droid-VM pull
+request #2, imported before this patch) and maps the arm64 shared
+region, slid unsigned. Until this change, an arm64 plugin in such
+a host (a zsh module, a Python extension, an Audio Unit) passed unsigned
+function pointers and frames to arm64e code while the keys were on.
+
+Drop the exception. Also return 0 from ml_non_arm64e_user_jop_pid() again,
+as on other platforms without paravirtualized PAC: nothing is signed for
+a keys-off process, and the comment saying it needed the hardware keys no
+longer holds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 6ce6141..18cc33d 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1158,12 +1158,10 @@ load_machfile(
+ 	 * arm64e plugin hosts currently run with JOP keys disabled, since they
+ 	 * may need to run arm64 plugins.
+ 	 */
+-#if !defined(BCM2837)
+ 	if (imgp->ip_flags & IMGPF_3P_PLUGINS) {
+ 		imgp->ip_flags |= IMGPF_NOJOP;
+ 		pmap_disable_user_jop(pmap);
+ 	}
+-#endif /* !BCM2837 */
+ 
+ #if CONFIG_ROSETTA
+ 	/* Disable JOP keys if the Rosetta runtime being used isn't arm64e */
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+index 5efcf52..53f9c8b 100644
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -269,10 +269,10 @@ ml_non_arm64e_user_jop_pid(void)
+ 	return generate_jop_key();
+ #else
+ 	/*
+-	 * Keys-off processes (AMFI asks for it, for sh among others) cannot really run without the hardware keys here, as those are
+-	 * not switched per process: their cache pointers have to be signed just the same, so the key is nonzero as for any other.
++	 * Keys-off processes run with every user key off at EL0 (locore.s, NOJOP_SCTLR) and nothing is signed for them: zero, for
++	 * "the user keys are not in use".
+ 	 */
+-	return 1;
++	return 0;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ }
+ #endif /* HAS_APPLE_PAC */

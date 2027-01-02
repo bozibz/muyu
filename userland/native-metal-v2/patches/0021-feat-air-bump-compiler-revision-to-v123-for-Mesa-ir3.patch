@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 22 Dec 2026 18:41:41 +0800
+Subject: [PATCH 21/21] feat(air): bump compiler revision to v123 for Mesa ir3
+ fixes
+
+Invalidate cached AIR->IR3 shader packs compiled prior to the new Mesa
+ir3 patches (ir3_ra_predicates reloaded_def live-in merge, ir3_legalize
+single-pass opt_jump flow lists, and ir3_compiler_nir IEEE-754 RNE
+default rounding).
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 78f9c55..d1deab7 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -643,7 +643,7 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default and all override combinations strictly < 180 bytes.
+-        std::string tag = "air-to-nir-v122-ns2-ir3opt1-tc" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v123-ns2-ir3opt1-tc" + std::to_string(fstpcap) +
+                           "-r" + std::to_string(w128_cap) + "m" + std::to_string(w128_minw) +
+                           "i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";

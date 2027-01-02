@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Wave Z53b daily quiet 16K profile (C4/C5):
+    - Quiet boot (no -v; NVRAM.Delete strips -v if inherited from an older bundle)
+    - Stops 10s synchronous UFS flash-write storm (no native-gop-display-status=1, no piano-nvram-log=1)
+    - Drops per-submit GPU timeline stamping (no sheng-gpu-timeline=1)
+    - piano-sleep-max=86400 (24 h overnight sleep ceiling; never set 0, which
+      muyu-sm8635-s2idle-pd-fix.patch caps to 15 s; promoted after Wave Z54b live short
+      power-key wake proof: last 9741 ms by power-key, irqs pon:1, rtc_feeds:8, rtc_fail:0,
+      apss 99.85%)
+    - Aligns with promoted default piano-dpu-cursor=1 (by omission; piano-dpu-cursor=0 rolls back)
+    - Preserves anti-regression default piano-irq-spread=0 and aligns with promoted default
+      muyu-gpu-gl=1 (by omission; muyu-gpu-gl=0 rolls back; NVRAM.Delete leaves it intact)
+    - Clean z68 + native 3-cluster (HAS_MCORE + sched_edge + LSE) daily quiet 16K profile:
+      * armcpu-edge=1 enables 3-cluster cross-cluster migration (1x X4 Super + 4x A720 Perf + 3x A520 Eff)
+      * drops obsolete muyu-amp-prime-bias=1; ArmCpu tri-cluster SPI keeps peripheral IRQs off X4 CPU 7
+      * keeps TurnipMetal (muyu-gpu-turnip=1), 1-stage NativeGopDisplay, clean s2idle
+      * safe ramoops-tail panic capture: pstore-console=0xa7000000 pstore-console-size=0xe0000 piano-panic-record=0xa70e0000
+      * piano-wifi-l8status=0 silences 5 s periodic PianoWifi dmesg spam
+      * omits 5 promoted stable defaults (piano-extra-ram=1, muyu-gpu-suspend=1, native-ufs-suspend=1,
+        sm8750-policy-lid=1, piano-dpu-panel=2; all retain explicit =0 rollback)
+      * default profile is Balanced (100/100/100 ceilings, muyu-thermal-performance=0; Performance
+        selectable via boot profile or kern.muyu_power_mode=2); omits muyu-cpufreq-mid=48
+        (compiled-in default 48) and default idle=15/hold-ms=300
+    - merged(boot-args + active profile) <= 894 B (MUYU_CORE_HEAD_CAP-1), leaving headroom for all profiles
+-->
+<plist version="1.0">
+<dict>
+	<key>DeviceProperties</key>
+	<dict>
+		<key>Add</key>
+		<dict/>
+	</dict>
+	<key>Kernel</key>
+	<dict>
+		<key>Block</key>
+		<array/>
+		<key>Patch</key>
+		<array/>
+	</dict>
+	<key>Misc</key>
+	<dict>
+		<key>Boot</key>
+		<dict>
+			<key>PickerMode</key>
+			<string>Builtin</string>
+			<key>Profile</key>
+			<string>Balanced</string>
+			<key>ShowPicker</key>
+			<true/>
+			<key>Timeout</key>
+			<integer>1</integer>
+		</dict>
+		<key>Debug</key>
+		<dict>
+			<key>DebugLevel</key>
+			<integer>1</integer>
+			<key>DevProxy</key>
+			<false/>
+			<key>Target</key>
+			<integer>0</integer>
+		</dict>
+		<key>Profiles</key>
+		<dict>
+			<key>Balanced</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=100 muyu-cpufreq-perf=100 muyu-cpufreq-prime=100 muyu-thermal-performance=0</string>
+				<key>Description</key>
+				<string>Balanced: 100/85/80% limits, 77/83/90C smooth thermals, PELT dynamic clocks</string>
+			</dict>
+			<key>Battery</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=40 muyu-cpufreq-perf=60 muyu-cpufreq-mid=38 muyu-cpufreq-prime=45 muyu-cpufreq-idle=10 muyu-cpufreq-hold-ms=200 muyu-thermal-performance=0</string>
+				<key>Description</key>
+				<string>Battery: lower clocks for extended battery life</string>
+			</dict>
+			<key>Performance</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=100 muyu-cpufreq-perf=100 muyu-cpufreq-prime=100 muyu-thermal-performance=1</string>
+				<key>Description</key>
+				<string>Performance: 100/100/100 full clocks (48/15/300ms defaults), perf thermal</string>
+			</dict>
+		</dict>
+	</dict>
+	<key>NVRAM</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+			<dict>
+				<key>boot-args</key>
+				<string>piano-llcc-island-live=1 kc-segment-release=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0xe0000 piano-panic-record=0xa70e0000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 acm_fastsim=1 panic_on_crash_disabled=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-max=86400 muyu-gpu-turnip=1 armcpu-edge=1 muyu-x4-isolate=1 piano-wifi-l8status=0</string>
+			</dict>
+		</dict>
+		<key>Delete</key>
+		<dict>
+			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+			<array>
+				<string>boot-args:-v</string>
+				<string>boot-args:ca-free-wakeup</string>
+				<string>boot-args:muyu-thermal-shutdown</string>
+				<string>boot-args:native-gop-display-status</string>
+				<string>boot-args:piano-nvram-log</string>
+				<string>boot-args:piano-reset-after</string>
+				<string>boot-args:sheng-gpu-timeline</string>
+			</array>
+		</dict>
+	</dict>
+	<key>PlatformInfo</key>
+	<dict>
+		<key>Generic</key>
+		<dict>
+			<key>ECID</key>
+			<data>
+			</data>
+			<key>MLB</key>
+			<string></string>
+			<key>ROM</key>
+			<data>
+			</data>
+			<key>SystemSerialNumber</key>
+			<string></string>
+		</dict>
+	</dict>
+</dict>
+</plist>

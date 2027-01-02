@@ -1,0 +1,520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 02:33:24 +0800
+Subject: [PATCH] tu: Dispatch in a render pass
+
+A tile function works on the attachments of a pass between two draws, in
+tile memory where the pass is there.  Add an internal dispatch for that,
+which draw_cs contains and binning skips: it waits for the draws before
+it, and those after it wait for it.  What tu_CmdBindPipeline() and
+tu6_emit_descriptor_sets() emit for compute goes to draw_cs as well, and
+the render mode stays that of the pass.
+
+The commands are the same for every tile, so the CP writes to memory which
+blocks of the pass a tile consists of, as the arguments of an indirect
+dispatch.  The color attachments are storage images in a descriptor set of
+their own, whose descriptors lead to GMEM or to system memory just as those
+of input attachments do.  Loads, stores and draw_cs may no longer depend on
+a tile having geometry.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 287 ++++++++++++++++++++------
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  30 +++
+ 2 files changed, 256 insertions(+), 61 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3010,6 +3010,62 @@ tu6_emit_binning_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    cmd->device->autotune->end_binning(cs, rp_ctx);
+ }
+ 
++/* Lets the descriptor of an attachment lead to its place in GMEM. */
++template <chip CHIP>
++static void
++tu_patch_desc_for_gmem(struct tu_cmd_buffer *cmd, uint32_t *dst,
++                       const struct tu_image_view *iview,
++                       uint32_t gmem_offset, uint32_t cpp)
++{
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   uint32_t layers = MAX2(cmd->state.framebuffer->layers,
++                          cmd->state.pass->num_views);
++
++   tu_desc_set_tile_mode<CHIP>(dst, TILE6_2);
++
++   if (!iview->view.is_mutable)
++      tu_desc_set_swap<CHIP>(dst, WZYX);
++
++   /* If FDM offset is used, the last row and column extend beyond the
++    * framebuffer but are shifted over when storing. Expand the width and
++    * height to account for that.
++    */
++   if (tu_enable_fdm_offset(cmd)) {
++      uint32_t width, height;
++
++      tu_desc_get_dim<CHIP>(dst, &width, &height);
++      width += cmd->state.tiling->tile0.width;
++      height += cmd->state.tiling->tile0.height;
++      tu_desc_set_dim<CHIP>(dst, width, height);
++   }
++
++   tu_desc_set_type<CHIP>(dst, A6XX_TEX_2D);
++   tu_desc_set_min_line_offset<CHIP>(dst, 0);
++   tu_desc_set_tex_line_offset<CHIP>(dst, tiling->tile0.width * cpp);
++   tu_desc_set_ubwc<CHIP>(dst, 0);
++   /* Note: it seems the HW implicitly calculates the array pitch, except
++    * when rendering to sysmem (i.e. in a custom resolve subpass). We only
++    * guarantee the pitch is valid when there is more than 1 layer, so skip
++    * emitting it otherwise to avoid asserts.
++    */
++   if (layers > 1) {
++      uint32_t array_pitch = tiling->tile0.width * tiling->tile0.height * cpp;
++      tu_desc_set_array_slice_offset<CHIP>(dst, array_pitch);
++   } else {
++      tu_desc_set_array_slice_offset<CHIP>(dst, 0);
++   }
++
++   uint64_t va = gmem_offset;
++   if (CHIP < A8XX) {
++      /* For gen8, address is simply gmem_offset if tile_mode is gmem
++      * tiling (TILE6_2)
++      */
++      va += cmd->device->physical_device->gmem_base;
++   }
++
++   tu_desc_set_addr<CHIP>(dst, va);
++}
++
+ template <chip CHIP>
+ static struct tu_draw_state
+ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+@@ -3017,8 +3073,6 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+                           bool gmem)
+ {
+    const struct tu_tiling_config *tiling = cmd->state.tiling;
+-   uint32_t layers = MAX2(cmd->state.framebuffer->layers,
+-                          cmd->state.pass->num_views);
+ 
+    /* note: we can probably emit input attachments just once for the whole
+     * renderpass, this would avoid emitting both sysmem/gmem versions
+@@ -3108,50 +3162,7 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+          continue;
+       }
+ 
+-      /* patched for gmem */
+-      tu_desc_set_tile_mode<CHIP>(dst, TILE6_2);
+-
+-      if (!iview->view.is_mutable)
+-         tu_desc_set_swap<CHIP>(dst, WZYX);
+-
+-      /* If FDM offset is used, the last row and column extend beyond the
+-       * framebuffer but are shifted over when storing. Expand the width and
+-       * height to account for that.
+-       */
+-      if (tu_enable_fdm_offset(cmd)) {
+-         uint32_t width, height;
+-
+-         tu_desc_get_dim<CHIP>(dst, &width, &height);
+-         width += cmd->state.tiling->tile0.width;
+-         height += cmd->state.tiling->tile0.height;
+-         tu_desc_set_dim<CHIP>(dst, width, height);
+-      }
+-
+-      tu_desc_set_type<CHIP>(dst, A6XX_TEX_2D);
+-      tu_desc_set_min_line_offset<CHIP>(dst, 0);
+-      tu_desc_set_tex_line_offset<CHIP>(dst, tiling->tile0.width * cpp);
+-      tu_desc_set_ubwc<CHIP>(dst, 0);
+-      /* Note: it seems the HW implicitly calculates the array pitch, except
+-       * when rendering to sysmem (i.e. in a custom resolve subpass). We only
+-       * guarantee the pitch is valid when there is more than 1 layer, so skip
+-       * emitting it otherwise to avoid asserts.
+-       */
+-      if (layers > 1) {
+-         uint32_t array_pitch = tiling->tile0.width * tiling->tile0.height * cpp;
+-         tu_desc_set_array_slice_offset<CHIP>(dst, array_pitch);
+-      } else {
+-         tu_desc_set_array_slice_offset<CHIP>(dst, 0);
+-      }
+-
+-      uint64_t va = gmem_offset;
+-      if (CHIP < A8XX) {
+-         /* For gen8, address is simply gmem_offset if tile_mode is gmem
+-         * tiling (TILE6_2)
+-         */
+-         va += cmd->device->physical_device->gmem_base;
+-      }
+-
+-      tu_desc_set_addr<CHIP>(dst, va);
++      tu_patch_desc_for_gmem<CHIP>(cmd, dst, iview, gmem_offset, cpp);
+ 
+       memcpy(&texture.map[i * FDL6_TEX_CONST_DWORDS], dst, sizeof(dst));
+    }
+@@ -3967,18 +3978,107 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    tu_cs_sanity_check(cs);
+ }
+ 
++/* Describes the color attachments to dispatches in this pass as storage
++ * images, by their numbers. The shaders see what lies there of sRGB formats,
++ * not colors.
++ */
++template <chip CHIP>
++static uint64_t
++tu_describe_attachments(struct tu_cmd_buffer *cmd, bool gmem)
++{
++   const struct tu_subpass *subpass = cmd->state.subpass;
++   struct tu_cs_memory descs;
++   VkResult result =
++      tu_cs_alloc(&cmd->sub_cs, MAX_RTS, FDL6_TEX_CONST_DWORDS, &descs);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return 0;
++   }
++
++   memset(descs.map, 0, MAX_RTS * FDL6_TEX_CONST_DWORDS * 4);
++   for (uint32_t i = 0; i < subpass->color_count; i++) {
++      uint32_t a = subpass->color_attachments[i].attachment;
++      if (a == VK_ATTACHMENT_UNUSED)
++         continue;
++
++      const struct tu_image_view *iview = cmd->state.attachments[a];
++      const struct tu_render_pass_attachment *att =
++         &cmd->state.pass->attachments[a];
++      uint32_t desc[FDL6_TEX_CONST_DWORDS];
++      memcpy(desc, iview->view.storage_descriptor, sizeof(desc));
++      tu_desc_set_type<CHIP>(desc, A6XX_TEX_2D);
++      if (CHIP >= A8XX)
++         desc[4] &= ~A8XX_TEX_MEMOBJ_4_SRGB;
++      else
++         desc[0] &= ~A6XX_TEX_MEMOBJ_0_SRGB;
++      if (gmem) {
++         tu_patch_desc_for_gmem<CHIP>(cmd, desc, iview,
++                                      tu_attachment_gmem_offset(cmd, att, 0),
++                                      att->cpp);
++      }
++      memcpy(&descs.map[i * FDL6_TEX_CONST_DWORDS], desc, sizeof(desc));
++   }
++
++   return descs.iova;
++}
++
++/* Tells the dispatches in this pass which of its blocks they are for, those
++ * of a tile or of all the framebuffer. No dispatch for others may be running.
++ */
++template <chip CHIP>
++static void
++tu_emit_pass_blocks(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
++                    uint64_t attachments, VkRect2D area)
++{
++   const struct tu_framebuffer *fb = cmd->state.framebuffer;
++   const uint32_t width = cmd->state.pass_blocks.size.width;
++   const uint32_t height = cmd->state.pass_blocks.size.height;
++   assert(area.offset.x % width == 0 && area.offset.y % height == 0);
++
++   struct tu_pass_blocks blocks = {
++      .count = { 0, 0, 1 },
++      .first = { area.offset.x / width, area.offset.y / height },
++   };
++   blocks.count[0] =
++      DIV_ROUND_UP(MIN2(area.offset.x + area.extent.width, fb->width), width) -
++      blocks.first[0];
++   blocks.count[1] =
++      DIV_ROUND_UP(MIN2(area.offset.y + area.extent.height, fb->height), height) -
++      blocks.first[1];
++
++   for (uint32_t i = 0; i < cmd->state.pass_blocks.count; i++) {
++      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + sizeof(blocks) / 4);
++      tu_cs_emit_qw(cs, cmd->state.pass_blocks.iovas[i]);
++      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(&blocks),
++                       sizeof(blocks) / 4);
++   }
++   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++
++   tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(TU_ATTACHMENTS_SET, {}).reg, 2);
++   tu_cs_emit_qw(cs, attachments | BINDLESS_DESCRIPTOR_64B);
++}
++
+ template <chip CHIP>
+ static void
+ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                 const struct tu_tile_config *tile,
+                 const VkOffset2D *fdm_offsets,
+                 tu_autotune::rp_ctx_t rp_ctx,
+-                const struct tu_vsc_config *vsc)
++                const struct tu_vsc_config *vsc,
++                uint64_t attachments)
+ {
+    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
+    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
+    tu_lrz_before_tile<CHIP>(cmd, &cmd->cs);
+ 
++   /* The WFI at the end of each tile waits for its dispatches. */
++   if (cmd->state.pass_blocks.count) {
++      const VkExtent2D size = cmd->state.tiling->tile0;
++      tu_emit_pass_blocks<CHIP>(
++         cmd, cs, attachments,
++         { { int32_t(tile->pos.x * size.width), int32_t(tile->pos.y * size.height) }, size });
++   }
++
+    trace_start_draw_ib_gmem(&cmd->trace, &cmd->cs, cmd);
+ 
+    cmd->device->autotune->begin_tile(cmd, cs, rp_ctx, tile_idx);
+@@ -4236,6 +4336,9 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+    tu6_emit_tile_store_cs<CHIP>(cmd, &cmd->tile_store_cs);
+    tu_cs_end(&cmd->tile_store_cs);
+ 
++   const uint64_t attachments =
++      cmd->state.pass_blocks.count ? tu_describe_attachments<CHIP>(cmd, true) : 0;
++
+    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
+ 
+ #ifdef HAVE_PERFETTO
+@@ -4296,7 +4399,8 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+                }
+ #endif
+ 
+-               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
++               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc,
++                                     attachments);
+             }
+             slot_row += tile_row_stride;
+          }
+@@ -4354,6 +4458,13 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
+ 
+    tu6_sysmem_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx);
+ 
++   if (cmd->state.pass_blocks.count) {
++      const struct tu_framebuffer *fb = cmd->state.framebuffer;
++      tu_emit_pass_blocks<CHIP>(cmd, &cmd->cs,
++                                tu_describe_attachments<CHIP>(cmd, false),
++                                { { 0, 0 }, { fb->width, fb->height } });
++   }
++
+    trace_start_draw_ib_sysmem(&cmd->trace, &cmd->cs, cmd);
+ 
+    tu_occlusion_query_draws_begin<CHIP>(cmd, &cmd->cs);
+@@ -4412,6 +4523,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+    cmd_buffer->state.gmem_layout_divisor = 0;
+    cmd_buffer->state.renderpass_cb_disabled = false;
+    memset(&cmd_buffer->state.rp, 0, sizeof(cmd_buffer->state.rp));
++   cmd_buffer->state.pass_blocks = {};
+ 
+    /* LRZ is not valid next time we use it */
+    cmd_buffer->state.lrz.valid = false;
+@@ -5003,7 +5115,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+       sp_bindless_base_reg = __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
+       hlsq_bindless_base_reg = REG_A6XX_HLSQ_CS_BINDLESS_BASE(0);
+ 
+-      cs = &cmd->cs;
++      cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+    }
+ 
+    if (descriptors_state->max_sets_bound > 0) {
+@@ -5836,8 +5948,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+-      tu_cs_emit_state_ib(&cmd->cs,
+-                          pipeline->shaders[MESA_SHADER_COMPUTE]->state);
++      /* In a pass it comes with each dispatch, which binning skips. */
++      if (!cmd->state.pass)
++         tu_cs_emit_state_ib(&cmd->cs,
++                             pipeline->shaders[MESA_SHADER_COMPUTE]->state);
+       cmd->state.compute_load_state = pipeline->load_state;
+       return;
+    }
+@@ -7700,6 +7814,12 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+ 
++   /* Dispatches work on tiles without geometry too. */
++   if (cmd->state.pass_blocks.count) {
++      cmd->dynamic_pass.allow_ib2_skipping = false;
++      cmd->dynamic_pass.has_cond_load_store = false;
++   }
++
+    cmd->state.pass = &cmd->dynamic_pass;
+    cmd->state.subpass = &cmd->dynamic_subpasses[0];
+    cmd->state.framebuffer = &cmd->dynamic_framebuffer;
+@@ -10604,7 +10724,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+        (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
+       return;
+ 
+-   struct tu_cs *cs = &cmd->cs;
++   const bool in_pass = cmd->state.pass;
++   struct tu_cs *cs = in_pass ? &cmd->draw_cs : &cmd->cs;
++   struct u_trace *trace = in_pass ? &cmd->rp_trace : &cmd->trace;
+    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    const bool variable_size = info->local_size[0] != 0;
+    const uint16_t *local_size =
+@@ -10617,8 +10739,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    /* We don't use draw states for dispatches, so the bound pipeline
+     * could be overwritten by reg stomping in a renderpass or blit.
+     */
+-   if (cmd->device->dbg_renderpass_stomp_cs) {
+-      tu_cs_emit_state_ib(&cmd->cs, shader->state);
++   if (cmd->device->dbg_renderpass_stomp_cs || in_pass) {
++      tu_cs_emit_state_ib(cs, shader->state);
+       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+    }
+ 
+@@ -10640,9 +10762,12 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    if (emit_instrlen_workaround) {
+       tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
+       tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
++      if (in_pass)
++         cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
+    }
+ 
+-   cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
++   if (!in_pass)
++      cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+ 
+    /* The CP does not read past a dispatch until the one before has started
+     * all its workgroups, and can leave that one in the middle for another
+@@ -10656,7 +10781,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+     */
+-   tu_emit_cache_flush<CHIP>(cmd);
++   if (!in_pass)
++      tu_emit_cache_flush<CHIP>(cmd);
+ 
+    /* note: no reason to have this in a separate IB */
+    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+@@ -10670,7 +10796,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+ 
+-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++   /* In a pass GMEM stays in use, and the draws behind this need its mode. */
++   if (!in_pass)
++      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+ 
+    const uint32_t *num_groups = info->blocks;
+ 
+@@ -10827,7 +10955,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    }
+ 
+    if (info->indirect) {
+-      trace_start_compute_indirect(&cmd->trace, cs, cmd, info->unaligned,
++      trace_start_compute_indirect(trace, cs, cmd, info->unaligned,
+                                    const_cast<char *>(shader->variant->blake3_str));
+ 
+       if (info->unaligned) {
+@@ -10844,13 +10972,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+       }
+ 
+-      trace_end_compute_indirect(&cmd->trace, cs,
++      trace_end_compute_indirect(trace, cs,
+                                  (struct u_trace_address) {
+                                     .bo = NULL,
+                                     .offset = info->indirect,
+                                  });
+    } else {
+-      trace_start_compute(&cmd->trace, cs, cmd, info->indirect != 0,
++      trace_start_compute(trace, cs, cmd, info->indirect != 0,
+                           info->unaligned, local_size[0], local_size[1],
+                           local_size[2], info->blocks[0], info->blocks[1],
+                           info->blocks[2], const_cast<char *>(shader->variant->blake3_str));
+@@ -10872,7 +11000,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+          tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(info->blocks[2]));
+       }
+ 
+-      trace_end_compute(&cmd->trace, cs);
++      trace_end_compute(trace, cs);
+    }
+ 
+    /* For the workaround above, because it's using the "wrong" context for
+@@ -10889,6 +11017,43 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ }
+ TU_GENX(tu_dispatch);
+ 
++/* Dispatches in a pass that tu_set_pass_blocks() was called for, a workgroup
++ * for each block. Draws in front of it are done before that, and those behind
++ * it wait. The shader finds the attachments in TU_ATTACHMENTS_SET.
++ */
++template <chip CHIP>
++void
++tu_dispatch_pass_blocks(struct tu_cmd_buffer *cmd,
++                        const struct tu_dispatch_info *info)
++{
++   struct tu_cache_state *cache = &cmd->state.renderpass_cache;
++   constexpr auto memory = TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE |
++                           TU_CMD_FLAG_WAIT_FOR_IDLE;
++
++   tu_emit_cache_flush_renderpass<CHIP>(cmd);
++
++   tu_cond_exec_start(&cmd->draw_cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
++                                     CP_COND_REG_EXEC_0_GMEM |
++                                     CP_COND_REG_EXEC_0_SYSMEM);
++   cache->flush_bits |= memory | TU_CMD_FLAG_CCU_CLEAN_COLOR |
++                        TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
++                        TU_CMD_FLAG_WAIT_FOR_ME;
++   tu_emit_cache_flush_renderpass<CHIP>(cmd);
++   tu_dispatch<CHIP>(cmd, info);
++   cache->flush_bits |= memory;
++   tu_emit_cache_flush_renderpass<CHIP>(cmd);
++   tu_cond_exec_end(&cmd->draw_cs);
++}
++TU_GENX(tu_dispatch_pass_blocks);
++
++void
++tu_set_pass_blocks(VkCommandBuffer commandBuffer, uint32_t count,
++                   const VkDeviceAddress *iovas, VkExtent2D size)
++{
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   cmd->state.pass_blocks = { iovas, count, size };
++}
++
+ /* Runs dispatches that lie in memory as packets, from the entry that calls or
+  * ends with them. They bring the state of a compute shader, all that
+  * tu_dispatch() sets after it and the push constants.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -505,6 +505,13 @@ struct tu_cmd_state
+ 
+    struct tu_render_pass_state rp;
+ 
++   /* See tu_set_pass_blocks(). */
++   struct {
++      const VkDeviceAddress *iovas;
++      uint32_t count;
++      VkExtent2D size;
++   } pass_blocks;
++
+    struct vk_render_pass_state vk_rp;
+    struct vk_multiview_state vk_mv;
+    struct vk_vertex_input_state vi;
+@@ -944,6 +951,29 @@ struct tu_dispatch_info
+ template <chip CHIP>
+ void tu_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info);
+ 
++/* Which blocks of a pass the dispatches in it are for: those of the tile that
++ * is rendered, or all of them where it does not go to GMEM.
++ */
++struct tu_pass_blocks {
++   uint32_t count[3]; /* as an indirect dispatch reads it */
++   uint32_t unused;
++   uint32_t first[2];
++};
++
++/* The descriptor set of the pass's color attachments, storage images. */
++#define TU_ATTACHMENTS_SET 1
++
++template <chip CHIP>
++void tu_dispatch_pass_blocks(struct tu_cmd_buffer *cmd,
++                             const struct tu_dispatch_info *info);
++
++/* The next pass has dispatches, for blocks of this size, which divides that of
++ * every tile. The GPU keeps the tu_pass_blocks at each address up to date, and
++ * the list of them has to stay until the pass ends.
++ */
++void tu_set_pass_blocks(VkCommandBuffer commandBuffer, uint32_t count,
++                        const VkDeviceAddress *iovas, VkExtent2D size);
++
+ template <chip CHIP>
+ void tu_dispatch_memory(struct tu_cmd_buffer *cmd, const struct tu_cs_entry *packets);
+ 

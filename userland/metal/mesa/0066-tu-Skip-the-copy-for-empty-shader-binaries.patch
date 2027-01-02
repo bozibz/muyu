@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John962-65 <73239766+John962-65@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:42:28 +0800
+Subject: [PATCH] tu: Skip the copy for empty shader binaries
+
+tu_cs_alloc returns a null map when there are no words to allocate. Keep its IOVA, but do not pass the null map to memcpy even for a zero-length copy.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ src/freedreno/vulkan/tu_shader.cc | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 337b12c..7593bb6 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3275,7 +3275,8 @@ tu_upload_variant(struct tu_cs *cs,
+    if (tu_cs_alloc(cs, variant->info.size / 4, 1, &memory) != VK_SUCCESS)
+       return 0;
+ 
+-   memcpy(memory.map, variant->bin, variant->info.size);
++   if (variant->info.size)
++      memcpy(memory.map, variant->bin, variant->info.size);
+    return memory.iova;
+ }
+ 

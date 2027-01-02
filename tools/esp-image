@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build a local 4 KiB-sector FAT32 volume containing the Darwin/UniXNU ESP layout.
+
+ESP layout:
+  EFI/UniXNU/UniXNU.efi        (--boot-manager, optional)
+  EFI/UniXNU/unixnu.toml       (--unixnu-config, optional)
+  EFI/DARWIN/config.plist      (--config-plist, optional)
+  EFI/DARWIN/BOOT.BIN          (required positional bundle)
+  EFI/DARWIN/BOOT.PREV.BIN     (--prev-bundle, optional fallback bundle)
+  EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn  (--vpu-fw, optional)
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import tempfile
+
+ESP_LAYOUT = {
+    'boot_manager': 'EFI/UniXNU/UniXNU.efi',
+    'unixnu_config': 'EFI/UniXNU/unixnu.toml',
+    'config_plist': 'EFI/DARWIN/config.plist',
+    'bundle': 'EFI/DARWIN/BOOT.BIN',
+    'prev_bundle': 'EFI/DARWIN/BOOT.PREV.BIN',
+    'vpu_fw': 'EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn',
+}
+
+
+def _copy_and_verify(image: Path, src: Path, dst_rel: str) -> bytes:
+    target = f'::/{dst_rel}'
+    subprocess.run(['mcopy', '-i', image, src, target], check=True)
+    with src.open('rb') as original:
+        expected = hashlib.file_digest(original, 'sha256').digest()
+    with subprocess.Popen(['mcopy', '-i', image, target, '-'], stdout=subprocess.PIPE) as copy:
+        actual = hashlib.file_digest(copy.stdout, 'sha256').digest()
+        if copy.wait() or actual != expected:
+            raise SystemExit(f'FAT image {dst_rel} readback mismatch')
+    return actual
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('bundle', type=Path, help='BOOT.BIN from tools/build --esp')
+    parser.add_argument('output', type=Path, help='output filesystem image (regular file)')
+    parser.add_argument('--blocks', type=int, required=True, help='ESP length in 4096-byte blocks')
+    parser.add_argument('--first-lba', type=int, required=True, help='first ESP block from the target GPT')
+    parser.add_argument('--prev-bundle', type=Path, default=None,
+                        help='optional fallback BOOT.PREV.BIN staged at EFI/DARWIN/BOOT.PREV.BIN')
+    parser.add_argument('--boot-manager', type=Path, default=None,
+                        help='optional UniXNU.efi staged at EFI/UniXNU/UniXNU.efi')
+    parser.add_argument('--unixnu-config', type=Path, default=None,
+                        help='optional unixnu.toml staged at EFI/UniXNU/unixnu.toml')
+    parser.add_argument('--config-plist', type=Path, default=None,
+                        help='optional config.plist staged at EFI/DARWIN/config.plist')
+    parser.add_argument('--vpu-fw', type=Path, default=None,
+                        help='optional vpu30_2v.mbn staged at EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn')
+    args = parser.parse_args()
+    if not args.bundle.is_file() or not 0 < args.blocks <= 0xffffffff or not 0 <= args.first_lba <= 0xffffffff:
+        parser.error('Supply a regular input file and FAT32-compatible block geometry')
+    optional_inputs = (
+        ('prev_bundle', args.prev_bundle, 'previous bundle'),
+        ('boot_manager', args.boot_manager, 'boot manager'),
+        ('unixnu_config', args.unixnu_config, 'unixnu.toml'),
+        ('config_plist', args.config_plist, 'config.plist'),
+        ('vpu_fw', args.vpu_fw, 'VPU firmware'),
+    )
+    for _, path, label in optional_inputs:
+        if path is not None and not path.is_file():
+            parser.error(f'Missing {label} file: {path}')
+    if args.output.is_symlink() or (args.output.exists() and
+            (not stat.S_ISREG(args.output.stat().st_mode) or args.output.samefile(args.bundle))):
+        parser.error('The destination must be a separate regular image file')
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
+        image = Path(temporary) / 'esp.fat'
+        subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
+                        '-T', str(args.blocks), '-h', '1', '-s', '1', '-c', '2',
+                        '-H', str(args.first_lba), '-v', 'MACOS_ESP', '::'], check=True)
+        with image.open('rb') as volume:
+            boot = volume.read(4096)
+        bytes_per_sector = struct.unpack_from('<H', boot, 11)[0]
+        sectors_per_cluster = boot[13]
+        reserved_sectors = struct.unpack_from('<H', boot, 14)[0]
+        fat_count = boot[16]
+        total_sectors = struct.unpack_from('<I', boot, 32)[0]
+        fat_sectors = struct.unpack_from('<I', boot, 36)[0]
+        data_clusters = (total_sectors - reserved_sectors - fat_count * fat_sectors) // sectors_per_cluster
+        if bytes_per_sector != 4096 or sectors_per_cluster != 2 or data_clusters < 65525:
+            raise SystemExit(f'FAT32 geometry invalid: {bytes_per_sector=} {sectors_per_cluster=} {data_clusters=}')
+        staged = []
+        for directory in ('::/EFI', '::/EFI/DARWIN'):
+            subprocess.run(['mmd', '-i', image, directory], check=True)
+        actual = _copy_and_verify(image, args.bundle, ESP_LAYOUT['bundle'])
+        staged.append((ESP_LAYOUT['bundle'], actual))
+        if image.stat().st_size != args.blocks * 4096:
+            raise SystemExit('FAT image volume size mismatch')
+        if args.prev_bundle is not None:
+            staged.append((ESP_LAYOUT['prev_bundle'],
+                           _copy_and_verify(image, args.prev_bundle, ESP_LAYOUT['prev_bundle'])))
+        need_unixnu_dir = any(
+            x is not None for x in (args.boot_manager, args.unixnu_config, args.vpu_fw)
+        )
+        if need_unixnu_dir:
+            subprocess.run(['mmd', '-i', image, '::/EFI/UniXNU'], check=True)
+        for key, path, _ in optional_inputs:
+            if key in ('prev_bundle', 'vpu_fw') or path is None:
+                continue
+            staged.append((ESP_LAYOUT[key], _copy_and_verify(image, path, ESP_LAYOUT[key])))
+        if args.vpu_fw is not None:
+            # Preserve exact e5806fdf case / DIR_NTRes layout:
+            # UniXNU (LFN), firmware (DIR_NTRes=0x08), PianoVideo (LFN), vpu30_2v.mbn (DIR_NTRes=0x18).
+            for directory in ('::/EFI/UniXNU/firmware', '::/EFI/UniXNU/firmware/PianoVideo'):
+                subprocess.run(['mmd', '-i', image, directory], check=True)
+            staged.append((ESP_LAYOUT['vpu_fw'], _copy_and_verify(image, args.vpu_fw, ESP_LAYOUT['vpu_fw'])))
+        image.replace(args.output)
+    for rel, digest in staged:
+        print(f'{args.output}: {rel} SHA-256 {digest.hex()}')
+
+
+if __name__ == '__main__':
+    main()

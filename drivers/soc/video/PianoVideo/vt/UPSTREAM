@@ -1,0 +1,32 @@
+PianoVideo/vt carries the VideoToolbox paravirtual frontend from the third-party
+repository UniXNU-droidvm-piano, commit 706338e309b410a1f04d87eb3ae009612577aedf.
+
+Source files brought in:
+  package/DroidVMVTParavirt.cpp -> PianoVideoVTParavirt.cpp
+  package/DroidVMVTHost.cpp     -> PianoVideoVTHost.cpp
+  package/DroidVMVTWire.h       -> PianoVideoVTWire.h
+
+The source history needed for this frontend is the channel and decoder series
+3df7c94, 1479852, 9d5a0ce, fab4fb1, and 706338e.  The virtio-media transport
+and all VM device code are intentionally excluded. The former capability-only
+stub is removed in V5a. The native kernel boundary is PianoVideoNative.h;
+its retained descriptor and WC view replace physical-address MMAP assumptions.
+
+Changes for native PianoVideo V0b:
+  * renamed files and include paths; retained upstream droidvm_* symbols as
+    internal ABI names only;
+  * changed boot control to piano-video-vt=1 and console prefixes to PianoVideo;
+  * changed advertised implementation identifiers/descriptions to PianoVideo;
+  * added the Apple user-client property and a diagnostic property recording the confirmed class/open guest gate;
+  * added the capability-only stub backend and no encode device.
+
+License: BSD-2-Clause-Patent.  See LICENSE in this directory.
+
+Changes for native PianoVideo V5a (copyright Leo Zhang):
+  * one opt-in native AVC qualification inventory; no HEVC/encoder inventory;
+  * strict proven configuration, complete sample and single-AU ownership gates;
+  * native session/descriptor bridge, explicit active/padded linear NV12 layout;
+  * macOS IOSurfaceRoot validation, checked copy, async frame/error/cancel;
+  * dcan format query, terminal drain and joined invalidation;
+  * bounded shared-input snapshot and per-client UUID ownership.
+No Apple payload, firmware, VM transport or third-party Linux source is included.

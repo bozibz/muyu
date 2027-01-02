@@ -1,0 +1,37 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang",
+  "name": "PianoDwc3",
+  "bundle": "com.unixnu.driver.PianoDwc3",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoDwc3/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.apple.iokit.IONetworkingFamily": "1.0.0b1"
+  },
+  "personalities": {
+    "PianoDwc3": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoDwc3",
+      "IOClass": "PianoDwc3",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "PianoDwc3"
+    }
+  },
+  "vtable": {
+    "class": "PianoUsbNet",
+    "base": "IOEthernetController",
+    "base_kext": "com.apple.iokit.IONetworkingFamily",
+    "slots": 400,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

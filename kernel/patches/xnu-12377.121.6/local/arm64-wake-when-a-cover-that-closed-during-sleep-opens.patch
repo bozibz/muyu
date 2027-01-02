@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 02:15:00 +0800
+Subject: [PATCH] arm64: wake when a cover that closed during sleep opens
+
+The cover was a wake source only when it was closed as suspend began. A
+tablet that went to sleep by itself and had its cover closed afterwards
+stayed asleep when the cover opened. Arm BOTH edges (PIANO_PDC_EDGE_DUAL)
+on the Hall GPIO line whenever the Hall wake gate allows it, and let the
+debounced line level decide (closed -> open). Preserve SM8635's
+piano_pdc_gpio_wakeup_allowed() guard (GPIO 97 remains refused; exact
+SM8635 Hall pin & polarity 待对照 muyu 实时 FDT/厂商模块核实).
+
+Clean-room adaptation of erhai arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch.
+SPDX-License-Identifier: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
+index a19220c..53be021 100644
+--- a/osfmk/arm64/piano_pdc.h
++++ b/osfmk/arm64/piano_pdc.h
+@@ -32,6 +32,7 @@
+ #define PIANO_PDC_TYPE_MASK         0x7u
+ #define PIANO_PDC_LEVEL_HIGH        4u
+ #define PIANO_PDC_EDGE_RISING       6u
++#define PIANO_PDC_EDGE_DUAL         7u
+ #define PIANO_PDC_IRQ_ENABLE        (1u << 3)     /* pdc_cfg_v3_2.irq_enable */
+ #define PIANO_PDC_GPIO_MASK         (1u << 4)     /* pdc_cfg_v3_2.gpio_irq_mask */
+ #define PIANO_PDC_GPIO_STS          (1u << 5)     /* pdc_cfg_v3_2.gpio_irq_sts */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index afd81a5..1db6b82 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2376,7 +2376,6 @@ static bool piano_pdc_ok;
+ static bool piano_pdc_hall_attached, piano_pdc_spmi_attached;
+ static bool piano_pdc_hall_armed, piano_pdc_pon_armed, piano_pdc_rtc_armed;
+ static bool piano_pdc_last_pon_armed, piano_pdc_last_rtc_armed;
+-static bool piano_pdc_hall_rising;
+ static uint32_t piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi;
+ static uint32_t piano_pdc_rtc_feeds, piano_pdc_rtc_arm_fails;
+ static struct piano_s2idle_spi_park piano_pdc_spi_park;
+@@ -2869,13 +2868,14 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b, bool spi_parked)
+ 		uint32_t cfg = piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2];
+ 		uint32_t pin = piano_tlmm_gpio_to_pdc_pin(piano_gpio_hall);
+ 		if (pin != 0u && piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, cfg) && PIANO_PDC_HALL_INTID != 0u) {
+-			piano_pdc_hall_rising = true; /* piano_pm_wake_arm keeps PIANO_SRC_LID only when closed (0). */
+-			piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] = piano_tlmm_intr_cfg_arm(cfg, piano_pdc_hall_rising);
++			/* Arm BOTH edges (PIANO_PDC_EDGE_DUAL) so a cover closed during sleep wakes on reopen;
++			 * exact SM8635 Hall pin & polarity 待对照 muyu 实时 FDT/厂商模块核实. */
++			piano_hall[PIANO_TLMM_INTR_CFG_OFF >> 2] = piano_tlmm_intr_cfg_arm(cfg, true);
+ 			piano_hall[PIANO_TLMM_INTR_STS_OFF >> 2] = 1u;
+ 			__builtin_arm_dsb(DSB_SY);
+ 			uint32_t pcfg = piano_pdc_rd32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin);
+ 			piano_pdc_wr32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin,
+-			    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_RISING, true));
++			    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_DUAL, true));
+ 			piano_pdc_set_spi_level(PIANO_PDC_HALL_INTID, false);
+ 			if (armcpu_spi_set_enabled(PIANO_PDC_HALL_INTID, true) == KERN_SUCCESS) {
+ 				piano_pdc_hall_armed = true;
+@@ -3007,7 +3007,7 @@ piano_wake_poll(struct piano_pm_wake *b)
+ 	bool pon_ok = poll_pon && piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
+ 	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
+ 	return piano_pm_wake_check(b, pon_ok, pon,
+-	    ((b->src & PIANO_SRC_LID) && !piano_pdc_hall_armed) ? piano_hall[1] : 0u,
++	    ((b->src & PIANO_SRC_LID) && !piano_pdc_hall_armed) ? piano_hall[1] : (uint32_t)!b->closed,
+ 	    (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0, usb_ok, misc);
+ }
+ 
+@@ -3510,8 +3510,9 @@ piano_handle_ipcc_irq(void)
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
++/* Either edge, or none: the PDC may report one as it is armed (Linux qcom-pdc.c). The line decides. */
+ static int
+-piano_handle_hall_irq(void)
++piano_handle_hall_irq(struct piano_pm_wake *b)
+ {
+ 	piano_pdc_hall_irqs++;
+ 	if (piano_hall != NULL) {
+@@ -3524,14 +3525,11 @@ piano_handle_hall_irq(void)
+ 	    piano_pdc_gpio_wakeup_allowed(piano_gpio_hall, hall_cfg)) {
+ 		uint32_t pcfg = piano_pdc_rd32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin);
+ 		piano_pdc_wr32(PIANO_PDC_IRQ_CFG_BASE + 4u * pin,
+-		    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_RISING, true));
++		    piano_pdc_irq_cfg_arm(pcfg, PIANO_PDC_EDGE_DUAL, true));
+ 	}
+ 	/* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c: 5 ms debounce). */
+ 	delay(PIANO_HALL_DEBOUNCE_US);
+-	if (piano_hall != NULL && (piano_hall[1] & 1u) != 0u) {
+-		return PIANO_WAKE_LID;
+-	}
+-	return 0;
++	return piano_hall != NULL && piano_pm_wake_cover(b, piano_hall[1]) ? PIANO_WAKE_LID : 0;
+ }
+ 
+ static int
+@@ -3748,7 +3746,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		} else if (piano_intid_ipi(id)) {
+ 			piano_sleep_last_ipis++;
+ 		} else if (id == PIANO_PDC_HALL_INTID && piano_pdc_hall_armed) {
+-			int wr = piano_handle_hall_irq();
++			int wr = piano_handle_hall_irq(b);
+ 			if (wr != 0) {
+ 				reason = wr;
+ 				break;
+@@ -4015,7 +4013,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	piano_wake_baseline(&base);
+ 	/* An open raw Hall baseline can precede the debounced notification.
+ 	 * After a closed baseline, the normal lid wake detector stays armed. */
+-	if (piano_hall != NULL && !(base.src & PIANO_SRC_LID)) {
++	if (piano_hall != NULL && !base.closed) {
+ 		piano_s2idle_lid_opened();
+ 	}
+ 	piano_wdt_arm();
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index e627097..a5b4d52 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -184,12 +184,14 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ struct piano_pm_wake {
+ 	uint32_t src;                   /* the sources armed */
+ 	bool     pon_known, power_down, volume_down, usb_attached;
++	bool     closed;                /* the cover, at the last reading (Hall pin polarity 待对照 muyu 实时 FDT/厂商模块核实) */
+ 	uint32_t open_samples;
+ };
+ 
+-/* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover wakes by opening only
+- * (armed when it reads closed: the hall line low); the keyboard's status line only with the cover open and its owner latching
+- * rising edges (raw status), after clearing the previous epoch's latch; USB on any attach change. */
++/* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (hall line low = closed;
++ * exact SM8635 Hall pin polarity 待对照 muyu 实时 FDT/厂商模块核实) wakes by opening, also when it closed after suspend began;
++ * the keyboard's status line only with the cover open and its owner latching rising edges (raw status), after clearing the
++ * previous epoch's latch; USB on any attach change. */
+ static inline void
+ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+     bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+@@ -203,11 +205,11 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bo
+ 	if (!pon_present) {
+ 		b->src &= ~(uint32_t)(PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN);
+ 	}
+-	bool closed = hall_ok && (hall_io & 1) == 0;
+-	if (!closed) {
++	b->closed = hall_ok && (hall_io & 1) == 0;
++	if (!hall_ok) {
+ 		b->src &= ~(uint32_t)PIANO_SRC_LID;
+ 	}
+-	if (!hall_ok || closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0) {
++	if (!hall_ok || b->closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0) {
+ 		b->src &= ~(uint32_t)PIANO_SRC_KEYBOARD;
+ 	}
+ 	if (!usb_ok) {
+@@ -215,6 +217,15 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bo
+ 	}
+ }
+ 
++/* A settled reading of the hall line: did the cover open? (Hall pin polarity 待对照 muyu 实时 FDT/厂商模块核实.) */
++static inline bool
++piano_pm_wake_cover(struct piano_pm_wake *b, uint32_t hall_io)
++{
++	const bool was_closed = b->closed;
++	b->closed = (hall_io & 1) == 0;
++	return was_closed && !b->closed;
++}
++
+ #define PIANO_PM_WAKE_POWER_KEY    2
+ #define PIANO_PM_WAKE_LID          3
+ #define PIANO_PM_WAKE_USB          4
+@@ -243,12 +254,9 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t
+ 		}
+ 	}
+ 	if (b->src & PIANO_SRC_LID) {
+-		if (hall_io & 1) {
+-			if (++b->open_samples >= 2) {
+-				return PIANO_PM_WAKE_LID;
+-			}
+-		} else {
+-			b->open_samples = 0;
++		b->open_samples = (hall_io & 1) == 0 ? 0 : b->open_samples + 1;
++		if (b->open_samples != 1 && piano_pm_wake_cover(b, hall_io)) {
++			return PIANO_PM_WAKE_LID;
+ 		}
+ 	}
+ 	if ((b->src & PIANO_SRC_KEYBOARD) && (kbd_status & 1)) {

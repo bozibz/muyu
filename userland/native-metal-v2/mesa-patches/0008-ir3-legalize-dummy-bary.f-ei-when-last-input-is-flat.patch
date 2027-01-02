@@ -1,0 +1,77 @@
+From 63fe9a7ac1adf560d9fc08b789049e890bc1c7e2 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 22 Dec 2026 21:38:38 +0800
+Subject: [PATCH 8/9] ir3/legalize: dummy bary.f (ei) when last input is flat.b
+
+Work around QCTDD10204462 on a7xx_gen2 (including FD735 / 0x43030B00) by
+inserting a dummy `bary.f (ei)r63.x, 0, r0.x` when the final fragment input
+is OPC_FLAT_B instead of setting (ei) directly on flat.b.
+
+Can be toggled at runtime via FD_DEV_FEATURES=flat_ei_quirk=0.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/common/freedreno_dev_info.h |  5 +++++
+ src/freedreno/common/freedreno_devices.py |  1 +
+ src/freedreno/ir3/ir3_legalize.c          | 15 +++++++++------
+ 3 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 925f625..ec71eaf 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -352,6 +352,11 @@ struct fd_dev_info {
+        */
+       bool prefetch_sam_helpers_quirk;
+ 
++      /* QCTDD10204462: emit a dummy bary.f (ei) if the last varying input is
++       * flat.b instead of placing (ei) directly on flat.b.
++       */
++      bool flat_ei_quirk;
++
+       /* Whether there is CP_EVENT_WRITE7::WRITE_SAMPLE_COUNT */
+       bool has_event_write_sample_count;
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 1655a19..4c4c69a 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -817,6 +817,7 @@ a7xx_gen1 = GPUProps(
+ a7xx_gen2 = GPUProps(
+         stsc_duplication_quirk = True,
+         prefetch_sam_helpers_quirk = True,
++        flat_ei_quirk = True,
+         has_event_write_sample_count = True,
+         ubwc_unorm_snorm_int_compatible = True,
+         supports_uav_ubwc = True,
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index ff7986f..7813209 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -868,14 +868,17 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+          inputs_remaining--;
+          if (inputs_remaining == 0) {
+             /* This is the last input. We add the (ei) flag to release
+-             * varying memory after this executes. If it's an ldlv,
+-             * however, we need to insert a dummy bary.f on which we can
+-             * set the (ei) flag. We may also need to insert an (ss) to
+-             * guarantee that all ldlv's have finished fetching their
+-             * results before releasing the varying memory.
++             * varying memory after this executes. If it's an ldlv (or flat.b
++             * under flat_ei_quirk / QCTDD10204462), however, we need to insert
++             * a dummy bary.f on which we can set the (ei) flag. We may also
++             * need to insert an (ss) to guarantee that all ldlv's have
++             * finished fetching their results before releasing the varying
++             * memory.
+              */
+             struct ir3_instruction *last_input = n;
+-            if (n->opc == OPC_LDLV) {
++            if (n->opc == OPC_LDLV ||
++                (ctx->compiler->info->props.flat_ei_quirk &&
++                 n->opc == OPC_FLAT_B)) {
+                struct ir3_instruction *baryf;
+ 
+                /* (ss)bary.f (ei)r63.x, 0, r0.x */
+-- 
+2.50.1 (Apple Git-155)
+

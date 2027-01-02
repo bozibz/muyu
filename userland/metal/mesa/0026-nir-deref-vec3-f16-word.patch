@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:30:00 +0800
+Subject: [PATCH] nir/deref: Read a word of a vector of three halves
+
+A load of a 32-bit integer through a cast of a vec3 of 16-bit elements became
+a load of the vector and a cast of all of its 48 bits, which is not possible.
+Drop what is not read first, as for stores.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir_deref.c |    8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_deref.c b/src/compiler/nir/nir_deref.c
+--- a/src/compiler/nir/nir_deref.c
++++ b/src/compiler/nir/nir_deref.c
+@@ -1373,8 +1373,12 @@
+ 
+       b->cursor = nir_after_instr(&load->instr);
+       nir_def *data = &load->def;
+-      if (old_bit_size != new_bit_size)
+-         data = nir_bitcast_vector(b, &load->def, old_bit_size);
++      if (old_bit_size != new_bit_size) {
++         /* The parent may end in the middle of an element nobody reads */
++         const unsigned bits = util_last_bit(read_mask) * old_bit_size;
++         data = nir_trim_vector(b, data, DIV_ROUND_UP(bits, new_bit_size));
++         data = nir_bitcast_vector(b, data, old_bit_size);
++      }
+       data = resize_vector(b, data, old_num_comps);
+ 
+       nir_def_rewrite_uses_after(&load->def, data);
+--
+2.43.0

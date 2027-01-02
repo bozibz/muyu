@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:37:35 +0800
+Subject: [PATCH] arm64: start EL0 threads with PSTATE.SSBS=1 when FEAT_SSBS is
+ present
+
+The BCM2837 board config does not define HAS_ARM_FEAT_SSBS2, so
+PSR64_USER64_DEFAULT leaves SSBS clear and every user thread runs with
+speculative store bypass disallowed. Oryon implements FEAT_SSBS (Linux
+on SM8750 lists ssbs in /proc/cpuinfo), and both Apple's own cores
+(PSR64_SSBS_U64_DEFAULT under HAS_ARM_FEAT_SSBS2) and Linux arm64 start
+user tasks with SSBS=1: spectre_v4_enable_task_mitigation() in
+arch/arm64/kernel/proton-pack.c clears it only for a task that asks for
+the mitigation with prctl().
+
+Set SSBS in the initial user CPSR of new and workqueue threads when the
+CPU reports the feature. EL1 is unchanged: SCTLR_EL1.DSSBS stays 0, so
+the kernel runs with SSBS=0 from exception entry, as Linux does when the
+CPU has SSBS (spectre_v4_enable_hw_mitigation()).
+
+The idea comes from sqlsec/Snapdragon-Hackintosh (X1E).
+
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0032-x1e-user-ssbs-default.patch
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+index c615764..324c74b 100644
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2063,6 +2063,15 @@ machine_thread_reset_pc(thread_t thread, mach_vm_address_t pc)
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++extern int gARM_FEAT_SSBS;
++
++/* FEAT_SSBS: EL0 may bypass, as on Apple cores (HAS_ARM_FEAT_SSBS2) and by default on Linux arm64; SCTLR_EL1.DSSBS stays 0 for EL1. */
++static inline uint32_t
++user64_default_cpsr(void)
++{
++	return PSR64_USER64_DEFAULT | (gARM_FEAT_SSBS ? PSR64_SSBS_64 : 0);
++}
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2096,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = user64_default_cpsr();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2745,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, user64_default_cpsr());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);

@@ -1,0 +1,90 @@
+From 65e2f3b4a7ac4380e416c3928439c868e248d14e Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 22 Dec 2026 21:38:38 +0800
+Subject: [PATCH 9/9] ir3/alias: disable alias.tex in pred sequences
+
+Work around QCTDD11183148 on a7xx_gen2 (including FD735 / 0x43030B00) by
+skipping alias.tex creation inside predt/predf/prede blocks. Since
+ir3_create_alias_tex_regs() runs after emit_predicated_branch() and
+predicated blocks are strictly flat single-level diamonds with a single
+predecessor terminated by OPC_PREDT/OPC_PREDF, checking the predecessor
+terminator avoids emitting alias.tex inside any predicated sequence while
+leaving register allocation untouched for non-aliased tex instructions.
+
+Can be toggled at runtime via FD_DEV_FEATURES=alias_pred_quirk=0.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/common/freedreno_dev_info.h |  5 +++++
+ src/freedreno/common/freedreno_devices.py |  1 +
+ src/freedreno/ir3/ir3_alias.c             | 16 ++++++++++++++++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index ec71eaf..3a1c3e2 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -357,6 +357,11 @@ struct fd_dev_info {
+        */
+       bool flat_ei_quirk;
+ 
++      /* QCTDD11183148: avoid emitting alias.tex inside predt/predf/prede
++       * predicated sequences.
++       */
++      bool alias_pred_quirk;
++
+       /* Whether there is CP_EVENT_WRITE7::WRITE_SAMPLE_COUNT */
+       bool has_event_write_sample_count;
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 4c4c69a..cf21411 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -818,6 +818,7 @@ a7xx_gen2 = GPUProps(
+         stsc_duplication_quirk = True,
+         prefetch_sam_helpers_quirk = True,
+         flat_ei_quirk = True,
++        alias_pred_quirk = True,
+         has_event_write_sample_count = True,
+         ubwc_unorm_snorm_int_compatible = True,
+         supports_uav_ubwc = True,
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 12d6560..e0dbdca 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -153,6 +153,18 @@ alias_srcs(struct ir3_instruction *instr)
+  * are dead, while they are in fact live until the tex instruction that uses
+  * them.
+  */
++static bool
++block_in_pred_sequence(struct ir3_block *block)
++{
++   if (block->predecessors_count != 1)
++      return false;
++
++   struct ir3_instruction *pred_term =
++      ir3_block_get_terminator(block->predecessors[0]);
++   return pred_term &&
++          (pred_term->opc == OPC_PREDT || pred_term->opc == OPC_PREDF);
++}
++
+ bool
+ ir3_create_alias_tex_regs(struct ir3 *ir)
+ {
+@@ -161,9 +173,13 @@ ir3_create_alias_tex_regs(struct ir3 *ir)
+    if (ir3_shader_debug & IR3_DBG_NOALIASTEX)
+       return false;
+ 
++   bool skip_pred = ir->compiler->info->props.alias_pred_quirk;
+    bool progress = false;
+ 
+    foreach_block (block, &ir->block_list) {
++      if (skip_pred && block_in_pred_sequence(block))
++         continue;
++
+       foreach_instr (instr, &block->instr_list) {
+          if (supports_alias_srcs(instr)) {
+             progress |= alias_srcs(instr);
+-- 
+2.50.1 (Apple Git-155)
+

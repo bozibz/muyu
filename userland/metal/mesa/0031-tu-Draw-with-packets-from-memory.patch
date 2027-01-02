@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu Z61c (adapted from erhai 0026 by yzddmr6) <muyu@localhost>
+Date: Sun, 27 Dec 2026 13:00:00 +0800
+Subject: [PATCH] tu: Draw with packets from memory
+
+Adapted from erhai 0026-tu-Draw-with-packets-from-memory.patch (MIT)
+for Mesa 410402205e with A7XX (Adreno 735 / gen7_11_0) support.
+
+Metal's indirect command buffers are written by the CPU and by shaders,
+which may do so in the pass that then draws. If what they write is the
+packets of a draw, the CP can just run them where they lie.
+
+On CHIP < A8XX, tu_flush_for_stage() defers TU_CMD_FLAG_WAIT_FOR_ME into
+pending_flush_bits assuming CP_DRAW_INDIRECT_MULTI has an implicit wait.
+Because tu_draw_memory() uses CP_INDIRECT_BUFFER (PFP-parsed, no implicit
+wait), force TU_CMD_FLAG_WAIT_FOR_ME and call draw_wfm() before
+tu6_draw_common() on CHIP < A8XX.
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 55 +++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  4 ++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -9747,7 +9747,65 @@
+    cmd->state.renderpass_cache.flush_bits |=
+       cmd->state.renderpass_cache.pending_flush_bits & TU_CMD_FLAG_WAIT_FOR_ME;
+    cmd->state.renderpass_cache.pending_flush_bits &= ~TU_CMD_FLAG_WAIT_FOR_ME;
++}
++
++/* Runs draws that lie in memory as packets. They may set push constants,
++ * vertex buffers, PC_CNTL, VPC_PC_CNTL, PC_RESTART_INDEX, VFD_INDEX_OFFSET
++ * and VFD_INSTANCE_START_OFFSET, and start from what is bound. The shaders
++ * are told that the first vertex and instance are zero.
++ */
++template <chip CHIP>
++void
++tu_draw_memory(struct tu_cmd_buffer *cmd, uint64_t packets, uint32_t bytes,
++               uint32_t draw_count)
++{
++   struct tu_cs *cs = &cmd->draw_cs;
++
++   if (vs_params_offset(cmd))
++      tu6_emit_vs_params(cmd, NULL, 0, 0, 0, 0, true);
++   else
++      tu6_emit_empty_vs_params<CHIP>(cmd);
++
++   /* On CHIP < A8XX, tu_flush_for_stage() defers TU_CMD_FLAG_WAIT_FOR_ME into
++    * pending_flush_bits assuming CP_DRAW_INDIRECT_MULTI has an implicit wait.
++    * CP_INDIRECT_BUFFER is parsed by the PFP with no implicit wait, so force
++    * WAIT_FOR_ME and drain any pending WFM before tu6_draw_common().
++    */
++   if (CHIP < A8XX)
++      cmd->state.renderpass_cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++   draw_wfm(cmd);
++
++   tu6_draw_common<CHIP>(cmd, cs, true, draw_count);
++   cmd->state.rp.drawcall_count += draw_count - 1;
++
++   /* The CP applies draw states at the next draw, which is after what the
++    * packets in front of it set. So these two are not to be draw states.
++    */
++   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * 2);
++   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, {});
++   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, {});
++
++   const struct tu_push_constant_range *consts =
++      &cmd->state.program->shared_consts;
++   if (consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE && consts->dwords > 0)
++      tu7_emit_shared_preamble_consts<CHIP>(cs, consts, cmd->push_constants);
++   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
++      tu_cs_emit_regs(cs,
++                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
++                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
++   }
++
++   /* From here and not from the primary, which has the CP fetch the start of
++    * one buffer while it runs the one before, with barriers yet to come.
++    */
++   tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
++   tu_cs_emit_qw(cs, packets);
++   tu_cs_emit(cs, bytes / sizeof(uint32_t));
++
++   cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   trace_end_draw(&cmd->rp_trace, cs);
+ }
++TU_GENX(tu_draw_memory);
+ 
+ template <chip CHIP>
+ static uint32_t
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -929,6 +929,10 @@
+ 
+ template <chip CHIP>
+ void tu_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info);
++
++template <chip CHIP>
++void tu_draw_memory(struct tu_cmd_buffer *cmd, uint64_t packets, uint32_t bytes,
++                    uint32_t draw_count);
+ 
+ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                            uint32_t x, uint32_t y, uint32_t z);

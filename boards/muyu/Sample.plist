@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+  MuyuCore Sample Configuration (EFI/DARWIN/config.plist) for Xiaomi Pad 7 Pro (muyu).
+
+  Legacy compatibility baseline (EFI/DARWIN/config.plist): retained for golden boot-args linting
+  (see boards/muyu/profiles/daily-quiet.plist for the current mixed16k daily profile).
+  Clean golden base (Wave B):
+    - vm_compressor=4 (removed vm_compression_limit=1572864; mixed16k KVA prerequisite)
+    - vm_compressor_validation=0
+    - Removed -v (logs continue to pstore-console; piano-nvram-log=1 dropped to stop 10s sync UFS flushes)
+    - Removed native-gop-display-status=1 and sheng-gpu-timeline=1 from daily baseline
+    - Removed /usr/libexec/PerfPowerServices from k27-deny-exec (reconciles with image/disabled-jobs)
+    - Kept piano-irq-spread=0 and aligned with promoted default muyu-gpu-gl=1 (by omission)
+    - Reduced sm8750-bt-delay=20 -> 5, piano-usbhost-delay=15 -> 5
+    - Removed debug overhead: ca-metal-stats=1, piano-dpu-cadence=5
+    - Added native-ufs-esp=1
+    - muyu-touch-doze-rearm=1 is intentionally omitted (110 ms first-touch freeze bug)
+
+  Driver defaults preserved by omission:
+    - piano-dpu-smmu: default 2 (drivers/soc/display/PianoDpu/PianoDpu.cpp)
+    - piano-dpu-cursor: default 1 (drivers/soc/display/PianoDpu/DpuFlip.cpp; piano-dpu-cursor=0 rolls back)
+    - piano-dpu-ubwc: default 2 (drivers/soc/display/PianoDpu/DpuFlip.cpp)
+
+  Validate before copying to ESP:
+    python3 tools/muyu-validate boards/muyu/Sample.plist
+-->
+<plist version="1.0">
+<dict>
+	<key>DeviceProperties</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+			<!--
+			  Inject properties directly into Apple Device Tree (ADT) nodes by path.
+			  Missing nodes are created automatically under existing ancestors.
+			  Example:
+			  <key>/arm-io/dpu</key>
+			  <dict>
+				<key>piano-dpu-flip</key>
+				<integer>4</integer>
+			  </dict>
+			-->
+		</dict>
+	</dict>
+	<key>Kernel</key>
+	<dict>
+		<key>Block</key>
+		<array>
+			<dict>
+				<key>Arch</key>
+				<string>arm64e</string>
+				<key>Comment</key>
+				<string>Example disabled Kernel.Block entry (disable IOKitPersonalities in __PRELINK_INFO)</string>
+				<key>Enabled</key>
+				<false/>
+				<key>Identifier</key>
+				<string>com.example.DisabledKext</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>Strategy</key>
+				<string>Disable</string>
+			</dict>
+		</array>
+		<key>Patch</key>
+		<array>
+			<dict>
+				<key>Arch</key>
+				<string>arm64e</string>
+				<key>Base</key>
+				<string>__TEXT_EXEC,__text</string>
+				<key>Comment</key>
+				<string>Example disabled Kernel.Patch entry showing full OpenCore semantics</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<false/>
+				<key>Find</key>
+				<data>AAAAAA==</data>
+				<key>Identifier</key>
+				<string>kernel</string>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data></data>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string>23.0.0</string>
+				<key>Replace</key>
+				<data>HwAg1Q==</data>
+				<key>ReplaceMask</key>
+				<data></data>
+				<key>Skip</key>
+				<integer>0</integer>
+			</dict>
+		</array>
+	</dict>
+	<key>Misc</key>
+	<dict>
+		<key>Boot</key>
+		<dict>
+			<key>PickerMode</key>
+			<string>Builtin</string>
+			<key>Profile</key>
+			<string>Performance</string>
+			<key>ShowPicker</key>
+			<true/>
+			<key>Timeout</key>
+			<integer>5</integer>
+		</dict>
+		<key>Debug</key>
+		<dict>
+			<key>DebugLevel</key>
+			<integer>1</integer>
+			<key>DevProxy</key>
+			<false/>
+			<key>Target</key>
+			<integer>0</integer>
+		</dict>
+		<key>Profiles</key>
+		<dict>
+			<key>Balanced</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=55 muyu-cpufreq-perf=80 muyu-cpufreq-mid=42 muyu-cpufreq-prime=60 muyu-cpufreq-idle=12 muyu-cpufreq-hold-ms=250 muyu-thermal-performance=0</string>
+				<key>Description</key>
+				<string>Balanced (平衡): moderate clocks and thermals</string>
+			</dict>
+			<key>Battery</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=40 muyu-cpufreq-perf=60 muyu-cpufreq-mid=38 muyu-cpufreq-prime=45 muyu-cpufreq-idle=10 muyu-cpufreq-hold-ms=200 muyu-thermal-performance=0</string>
+				<key>Description</key>
+				<string>Battery (续航): lower clocks for extended battery life</string>
+			</dict>
+			<key>Performance</key>
+			<dict>
+				<key>BootArgs</key>
+				<string>muyu-cpufreq=65 muyu-cpufreq-perf=95 muyu-cpufreq-mid=48 muyu-cpufreq-prime=72 muyu-cpufreq-idle=15 muyu-cpufreq-hold-ms=300 muyu-thermal-performance=1</string>
+				<key>Description</key>
+				<string>Performance (性能): golden 120 fps winN-final-12g-27ff tuning</string>
+			</dict>
+		</dict>
+	</dict>
+	<key>NVRAM</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+			<dict>
+				<key>boot-args</key>
+				<string>sheng-smp=1 native-ufs-root=1 native-ufs-esp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 sm8750-bt=5 sm8750-bt-delay=5 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0xe0000 piano-panic-record=0xa70e0000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd acm_fastsim=1 panic_on_crash_disabled=1 piano-dpu=2 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 muyu-cpufreq=65 muyu-cpufreq-perf=95 muyu-cpufreq-mid=48 muyu-cpufreq-prime=72 muyu-cpufreq-idle=15 muyu-cpufreq-hold-ms=300 muyu-bus-dcvs=1 muyu-rpmh-unproxy=2 native-gop-display-builtin=1 native-gop-display-120=1 piano-dpu-flip=4 piano-wifi-iova=1 piano-video=6 piano-video-vt=1 piano-video-irq=1 piano-video-direct=1 piano-video-hevc10=1 piano-video-vp9=1 muyu-audio=192 muyu-touch-irq=1 piano-usbhost=6 piano-usbhost-delay=5 piano-usbhost-period=500 piano-wifi=8 piano-wifi-country=CN piano-wifi-cal=1 piano-wifi-qmi-stock=1 piano-wifi-wmiinit-ext=16 piano-wifi-l6pre=9892799 piano-wifi-l6rxsel=2 piano-wifi-rxhash=2 piano-wifi-rxhash-postvdev=1 piano-wifi-l7=7999 piano-wifi-defer=3 piano-wifi-apple80211=1 piano-wifi-sheng=511 piano-wifi-native-boot=1 piano-wifi-phy=3 native-gop-display-flip-lossless=1 native-gop-display-copy-threads=6 piano-dpu-clean-skip=1 piano-dpu-clean-threads=2 sheng-gpu-frame-hold=6 muyu-thermal-off=0 muyu-thermal-shutdown=1 muyu-thermal-performance=1</string>
+			</dict>
+		</dict>
+		<key>Delete</key>
+		<dict>
+			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+			<array/>
+		</dict>
+	</dict>
+	<key>PlatformInfo</key>
+	<dict>
+		<key>Generic</key>
+		<dict>
+			<!-- Leave empty to fall back to EFI/DARWIN/IDENTITY.BIN -->
+			<key>ECID</key>
+			<data></data>
+			<key>MLB</key>
+			<string></string>
+			<key>ROM</key>
+			<data></data>
+			<key>SystemSerialNumber</key>
+			<string></string>
+		</dict>
+	</dict>
+</dict>
+</plist>

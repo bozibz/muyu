@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- On-demand CoreMediaIO camera extension daemon for Xiaomi Pad 7 Pro (muyu). -->
+<plist version="1.0">
+<dict>
+  <key>EnablePressuredExit</key>
+  <true/>
+  <key>GroupName</key>
+  <string>_cmiodalassistants</string>
+  <key>Label</key>
+  <string>org.muyu.camera.extension</string>
+  <key>LaunchEvents</key>
+  <dict>
+    <key>com.apple.cmio.registerassistantservice.system-extensions.matching</key>
+    <dict>
+      <key>org.muyu.camera.extension</key>
+      <dict>
+        <key>CMIOExtensionBundleIdentifier</key>
+        <string>org.muyu.camera.extension</string>
+      </dict>
+    </dict>
+  </dict>
+  <key>MachServices</key>
+  <dict>
+    <key>org.muyu.camera.extension</key>
+    <true/>
+  </dict>
+  <key>POSIXSpawnType</key>
+  <string>Interactive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/MuyuCameraExtension.systemextension/Contents/MacOS/MuyuCameraExtension</string>
+  </array>
+  <key>UserName</key>
+  <string>_cmiodalassistants</string>
+</dict>
+</plist>

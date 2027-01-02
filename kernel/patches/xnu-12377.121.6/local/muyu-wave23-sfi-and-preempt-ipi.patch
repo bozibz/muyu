@@ -1,0 +1,141 @@
+From 62ee909f15c8b04c566faafe5bd2c90522b756ae Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 15 Dec 2026 22:42:07 +0800
+Subject: [PATCH] sfi/sched/piano_pm: Wave 23 SFI utility/app-nap throttling
+ and non-urgent preempt IPI cooldown
+
+---
+ osfmk/arm64/piano_pm.c  |  9 +++++++--
+ osfmk/kern/sched_prim.c | 27 +++++++++++++++++++++++++++
+ osfmk/kern/sfi.c        | 19 +++++++++++++++++--
+ 3 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 8d1cfc4..b019117 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1467,6 +1467,11 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	uint64_t cur_es = os_atomic_load(&piano_eqpri_ipi_skipped, relaxed);
+ 	uint64_t d_es = cur_es - seen_eq_skip;
+ 	seen_eq_skip = cur_es;
++	extern uint64_t piano_preempt_ipi_skipped;
++	static uint64_t seen_preempt_skip;
++	uint64_t cur_ps = os_atomic_load(&piano_preempt_ipi_skipped, relaxed);
++	uint64_t d_ps = cur_ps - seen_preempt_skip;
++	seen_preempt_skip = cur_ps;
+ 	extern uint64_t piano_ast_src_stats[5];
+ 	static uint64_t seen_ast_src[5];
+ 	uint64_t ast_d[5] = {0};
+@@ -1482,10 +1487,10 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	    (unsigned long long)sigp_d[0], (unsigned long long)sigp_d[1], (unsigned long long)sigp_d[2],
+ 	    (unsigned long long)sigp_d[3], (unsigned long long)sigp_d[4], (unsigned long long)sigp_d[5],
+ 	    (unsigned long long)d_rs, (unsigned long long)deny_tot);
+-	printf("piano-cpuidle: ast_src=%llu/%llu/%llu/%llu/%llu eq_skip=%llu sp_skip=%llu\n",
++	printf("piano-cpuidle: ast_src=%llu/%llu/%llu/%llu/%llu eq_skip=%llu sp_skip=%llu pr_skip=%llu\n",
+ 	    (unsigned long long)ast_d[0], (unsigned long long)ast_d[1], (unsigned long long)ast_d[2],
+ 	    (unsigned long long)ast_d[3], (unsigned long long)ast_d[4],
+-	    (unsigned long long)d_es, (unsigned long long)d_ss);
++	    (unsigned long long)d_es, (unsigned long long)d_ss, (unsigned long long)d_ps);
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-cpuidle: RPMh sleep %s\n", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 032195b..66658b1 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -139,6 +139,10 @@ bool sched_stats_active;
+ static TUNABLE(uint32_t, muyu_ipi_no_eqpri, "muyu-ipi-no-eqpri", 0);
+ uint64_t piano_ast_src_stats[5] = {0};
+ uint64_t piano_eqpri_ipi_skipped = 0;
++static TUNABLE(uint32_t, muyu_preempt_ipi_us, "muyu-preempt-ipi-us", 0);
++uint64_t piano_preempt_ipi_skipped = 0;
++static uint64_t muyu_preempt_cd_abs = 0;
++static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
+ 
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
+@@ -4631,6 +4635,29 @@ processor_setrun(
+ 			    (preempt & AST_URGENT) == 0 &&
+ 			    (options & (SCHED_REBALANCE | SCHED_STIR_POT)) == 0) {
+ 				os_atomic_inc(&piano_eqpri_ipi_skipped, relaxed);
++			} else if (muyu_preempt_ipi_us > 0 &&
++			    processor != current_processor() &&
++			    thread->sched_pri <= BASEPRI_DEFAULT &&
++			    (preempt & AST_URGENT) == 0 &&
++			    (options & (SCHED_REBALANCE | SCHED_STIR_POT)) == 0 &&
++			    processor->cpu_id >= 0 && processor->cpu_id < MAX_CPUS) {
++				uint64_t cd = os_atomic_load(&muyu_preempt_cd_abs, relaxed);
++				if (cd == 0) {
++					nanoseconds_to_absolutetime((uint64_t)muyu_preempt_ipi_us * NSEC_PER_USEC, &cd);
++					if (cd == 0) {
++						cd = 1;
++					}
++					os_atomic_store(&muyu_preempt_cd_abs, cd, relaxed);
++				}
++				uint64_t now = mach_absolute_time();
++				uint64_t prev = os_atomic_load(&muyu_last_preempt_ipi_abs[processor->cpu_id], relaxed);
++				if (prev != 0 && now >= prev && (now - prev) < cd) {
++					atomic_bit_set(&pset->pending_AST_PREEMPT_cpu_mask, processor->cpu_id, memory_order_relaxed);
++					os_atomic_inc(&piano_preempt_ipi_skipped, relaxed);
++				} else {
++					os_atomic_store(&muyu_last_preempt_ipi_abs[processor->cpu_id], now, relaxed);
++					ipi_action = eInterruptRunning;
++				}
+ 			} else {
+ 				ipi_action = eInterruptRunning;
+ 			}
+diff --git a/osfmk/kern/sfi.c b/osfmk/kern/sfi.c
+index ad26de2..45654c7 100644
+--- a/osfmk/kern/sfi.c
++++ b/osfmk/kern/sfi.c
+@@ -205,6 +205,7 @@ static void sfi_timer_per_class_on(
+ 	timer_call_param_t      param1);
+ 
+ static uint32_t muyu_sfi_bg_pct_cfg = 0;
++static uint32_t muyu_sfi_util_pct_cfg = 0;
+ static thread_call_t muyu_sfi_arm_call = NULL;
+ 
+ static void
+@@ -214,13 +215,22 @@ muyu_sfi_arm_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused
+ 	if (pct < 10 || pct > 95) {
+ 		return;
+ 	}
++	uint32_t util_pct = muyu_sfi_util_pct_cfg;
+ 	const uint64_t win_us = 50000ULL;
+ 	const uint64_t off_us = (win_us * (100ULL - pct)) / 100ULL;
++	uint64_t util_off_us = 0;
+ 	kern_return_t kr0 = sfi_set_window(win_us);
+ 	kern_return_t kr1 = sfi_set_class_offtime(SFI_CLASS_DARWIN_BG, off_us);
+ 	kern_return_t kr2 = sfi_set_class_offtime(SFI_CLASS_MAINTENANCE, off_us);
+-	printf("muyu-sfi: armed bg_pct=%u%% win=%lluus off=%lluus kr=%d/%d/%d\n",
+-	    pct, (unsigned long long)win_us, (unsigned long long)off_us, kr0, kr1, kr2);
++	kern_return_t kr3 = sfi_set_class_offtime(SFI_CLASS_APP_NAP, off_us);
++	kern_return_t kr4 = KERN_NOT_SUPPORTED;
++	if (util_pct >= 20 && util_pct <= 95) {
++		util_off_us = (win_us * (100ULL - util_pct)) / 100ULL;
++		kr4 = sfi_set_class_offtime(SFI_CLASS_UTILITY, util_off_us);
++	}
++	printf("muyu-sfi: armed bg_pct=%u%% util_pct=%u%% win=%lluus off=%llu/%lluus kr=%d/%d/%d/%d/%d\n",
++	    pct, util_pct, (unsigned long long)win_us, (unsigned long long)off_us,
++	    (unsigned long long)util_off_us, kr0, kr1, kr2, kr3, kr4);
+ }
+ 
+ /* Called early in boot, when kernel is single-threaded */
+@@ -276,9 +286,14 @@ static void
+ muyu_sfi_startup(void)
+ {
+ 	uint32_t bg_pct = 0;
++	uint32_t util_pct = 0;
+ 	uint32_t delay_s = 45;
+ 	PE_parse_boot_argn("muyu-sfi-bg-pct", &bg_pct, sizeof(bg_pct));
++	PE_parse_boot_argn("muyu-sfi-util-pct", &util_pct, sizeof(util_pct));
+ 	PE_parse_boot_argn("muyu-sfi-delay-s", &delay_s, sizeof(delay_s));
++	if (util_pct >= 20 && util_pct <= 95) {
++		muyu_sfi_util_pct_cfg = util_pct;
++	}
+ 	if (bg_pct >= 10 && bg_pct <= 95) {
+ 		muyu_sfi_bg_pct_cfg = bg_pct;
+ 		muyu_sfi_arm_call = thread_call_allocate_with_options(
+-- 
+2.50.1 (Apple Git-155)
+

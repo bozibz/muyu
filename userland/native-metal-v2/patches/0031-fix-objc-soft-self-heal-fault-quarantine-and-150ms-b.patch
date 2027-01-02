@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:35:16 +0800
+Subject: [PATCH 31/38] fix(objc): soft self-heal fault quarantine and 150ms
+ bounded WS drain (s8e fix11/fix15d)
+
+Port Snapdragon8Elite-Hackintosh fix11 Q2 item 2 and fix15d P0-2:
+- Default _markShadowRootsFaulted: and _endInFlightDirectLease: to soft
+  self-heal (NATIVE_METAL_STRICT_FAULT_QUARANTINE=1 opt-in, default NO;
+  WindowServer excluded unless NM_V2_WS_QUARANTINE_FAULTED=1) so a single
+  GPU watchdog recovery never permanently bricks WindowServer.
+- Bound _waitForPendingSubmissions and _waitForPendingSubmissionsUpTo: to
+  150 ms default (NM_V2_WS_DRAIN_BUDGET_US, clamped 1 ms..5 s) so a hung
+  CB never wedges the WindowServer main thread.
+---
+ .../NativeAdrenoMetalV2.mm                    | 214 +++++++++++++++---
+ .../tests/nmv2_objc_runtime_test.mm           | 107 +++++++++
+ 2 files changed, 291 insertions(+), 30 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 776f92f..6076a4e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9419,23 +9419,61 @@ - (void)_waitForAllPendingShadowWritebacks {
+ 
+ - (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots {
+     if (!roots || roots.count == 0 || !_shadowCond) return;
++    static const BOOL sStrictFaultQuarantine = []() {
++        const char *e = getenv("NATIVE_METAL_STRICT_FAULT_QUARANTINE");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    static const BOOL sWsQuarantineFaulted = []() -> BOOL {
++        const char *e = getenv("NM_V2_WS_QUARANTINE_FAULTED");
++        return (e && e[0] == '1') ? YES : NO;
++    }();
++    const BOOL allowQuarantine =
++        sStrictFaultQuarantine && (!nm_v2_is_window_server_proc() || sWsQuarantineFaulted);
++    __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceShadowRoot *> *toReap = nil;
+     [_shadowCond lock];
+     for (NMV2IoSurfaceShadowRoot *r in roots) {
+         if (!r) continue;
+-        r->_faulted = YES;
+-        r->_state = NMV2IoSurfaceShadowRootStateFaulted;
+-        r->_shadowHasValidData = NO;
+-        r->_pendingWriteback = NO;
+-        r->_reserved = NO;
+-        [_liveShadowRoots removeObjectIdenticalTo:r];
++        if (allowQuarantine) {
++            r->_faulted = YES;
++            r->_state = NMV2IoSurfaceShadowRootStateFaulted;
++            r->_shadowHasValidData = NO;
++            r->_pendingWriteback = NO;
++            r->_reserved = NO;
++            [_liveShadowRoots removeObjectIdenticalTo:r];
++        } else {
++            // fix11 Q2 item 2: soft self-heal — keep the live root usable, force clean re-sync next frame.
++            r->_shadowHasValidData = NO;
++            r->_pendingWriteback = NO;
++            r->_reserved = NO;
++            if (!r->_faulted && r->_refCount == 0u && r->_pendingCommittedWriteCount == 0u &&
++                r->_state != NMV2IoSurfaceShadowRootStateDestroying) {
++                r->_state = NMV2IoSurfaceShadowRootStateDestroying;
++                [_liveShadowRoots removeObjectIdenticalTo:r];
++                if (!toReap) toReap = [[NSMutableArray alloc] init];
++                [toReap addObject:r];
++            } else if (r->_state != NMV2IoSurfaceShadowRootStateFaulted &&
++                       r->_state != NMV2IoSurfaceShadowRootStateDestroying) {
++                r->_state = NMV2IoSurfaceShadowRootStateActive;
++            }
++        }
+     }
+     { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
+     [_shadowCond broadcast];
+     [_shadowCond unlock];
++    toReap = nil;
+ 
+-    // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!
+-    NMV2_LOCK(self) {
+-        [_timedOutRetained addObjectsFromArray:roots];
++    if (allowQuarantine) {
++        // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!
++        NSMutableArray *evicted = nil;
++        NMV2_LOCK(self) {
++            [_timedOutRetained addObjectsFromArray:roots];
++            while (_timedOutRetained.count > 16) {
++                if (!evicted) evicted = [NSMutableArray array];
++                [evicted addObject:[_timedOutRetained objectAtIndex:0]];
++                [_timedOutRetained removeObjectAtIndex:0];
++            }
++        }
++        evicted = nil;
+     }
+ }
+ 
+@@ -10015,20 +10053,34 @@ - (void)_endInFlightDirectLease:(uint64_t)leaseId fenceRetired:(BOOL)fenceRetire
+     for (size_t i = 0; i < _inFlightDirectLeases.size(); ++i) {
+         if (_inFlightDirectLeases[i].leaseId == leaseId) {
+             if (!fenceRetired) {
+-                // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
+-                // ranges against future shadow imports/uploads/writebacks until device teardown!
+-                const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
+-                                       !_inFlightDirectLeases[i].readRanges.empty();
+-                for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
+-                    _faultedDirectRanges.push_back(wr);
+-                }
+-                for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
+-                    _faultedDirectRanges.push_back(rr);
+-                }
+-                if (hadRanges && _backendBox) {
+-                    os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
+-                    _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
+-                    os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
++                // fix11 Q2 item 2: default soft self-heal after a single watchdog recovery instead of
++                // permanently black-listing IOSurface ranges (NATIVE_METAL_STRICT_FAULT_QUARANTINE=1 restores).
++                static const BOOL sStrictFaultQuarantine = []() {
++                    const char *e = getenv("NATIVE_METAL_STRICT_FAULT_QUARANTINE");
++                    return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++                }();
++                static const BOOL sWsQuarantineFaulted = []() -> BOOL {
++                    const char *e = getenv("NM_V2_WS_QUARANTINE_FAULTED");
++                    return (e && e[0] == '1') ? YES : NO;
++                }();
++                const BOOL allowQuarantine =
++                    sStrictFaultQuarantine && (!nm_v2_is_window_server_proc() || sWsQuarantineFaulted);
++                if (allowQuarantine) {
++                    // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
++                    // ranges against future shadow imports/uploads/writebacks until device teardown!
++                    const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
++                                           !_inFlightDirectLeases[i].readRanges.empty();
++                    for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
++                        _faultedDirectRanges.push_back(wr);
++                    }
++                    for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
++                        _faultedDirectRanges.push_back(rr);
++                    }
++                    if (hadRanges && _backendBox) {
++                        os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
++                        _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
++                        os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
++                    }
+                 }
+             }
+             if (fenceRetired && _directLeasePool.size() < 16u &&
+@@ -25854,19 +25906,53 @@ - (void)_markWsExtUpdateLockedForCB:(NMV2CommandBuffer *)cb epoch:(uint64_t)epoc
+         _wsExtUpdateNeedsFullDrain = YES;
+     }
+ }
++static inline uint64_t nm_v2_ws_drain_budget_ns(void) {
++    // fix15d P0-2: bound WS finishExternalUpdate drain so a stalled/hung CB never wedges
++    // the WindowServer main thread indefinitely. Default 150 ms, clamped to [1 ms, 5 s].
++    static const uint64_t sDrainBudgetNs = []() -> uint64_t {
++        const char *e = getenv("NM_V2_WS_DRAIN_BUDGET_US");
++        uint64_t us = (e && e[0] != '\0') ? strtoull(e, nullptr, 10) : 150000ULL;
++        if (us == 0ULL) us = 150000ULL;
++        if (us < 1000ULL) us = 1000ULL;
++        if (us > 5000000ULL) us = 5000000ULL;
++        return us * 1000ULL;
++    }();
++    return sDrainBudgetNs;
++}
+ - (void)_waitForPendingSubmissions {
+     if ([self _isOnSubmitQueue]) return;
++    const uint64_t budgetNs = nm_v2_ws_drain_budget_ns();
++    static std::atomic<uint32_t> sDrainTimeoutLogs{0u};
+     [_queueCond lock];
++    const uint64_t deadlineNs = nm_v2_uptime_ns() + budgetNs;
++    BOOL drainedTimeout = NO;
+     while (_submitExecuting || _readyToSubmit.count > 0) {
++        const uint64_t nowNs = nm_v2_uptime_ns();
++        if (nowNs >= deadlineNs) {
++            drainedTimeout = YES;
++            break;
++        }
++        double remainSec = (double)(deadlineNs - nowNs) / 1000000000.0;
++        if (remainSec < 0.001) remainSec = 0.001;
+         _queueCondWaiters += 1u;
+-        [_queueCond wait];
++        [_queueCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:remainSec]];
+         _queueCondWaiters -= 1u;
+     }
++    const uint32_t snapExecuting = _submitExecuting ? 1u : 0u;
++    const unsigned long snapReady = (unsigned long)_readyToSubmit.count;
+     [_queueCond unlock];
++    if (drainedTimeout && sDrainTimeoutLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++        os_log(nm_v2_os_log(), "nmv2-ws-drain-timeout: budget_us=%llu executing=%u ready=%lu",
++               (unsigned long long)(budgetNs / 1000ULL), snapExecuting, snapReady);
++    }
+ }
+ - (void)_waitForPendingSubmissionsUpTo:(uint64_t)targetSeq {
+     if ([self _isOnSubmitQueue] || targetSeq == 0ULL) return;
++    const uint64_t budgetNs = nm_v2_ws_drain_budget_ns();
++    static std::atomic<uint32_t> sDrainUpToTimeoutLogs{0u};
+     [_queueCond lock];
++    const uint64_t deadlineNs = nm_v2_uptime_ns() + budgetNs;
++    BOOL drainedTimeout = NO;
+     // Termination / deadlock-freedom & no-missed-fence proof:
+     // - `_isOnSubmitQueue` returns early above to prevent self-deadlock on the submit thread.
+     // - `_submitSeq` is assigned strictly monotonically under `_queueCond` when moving a CB into
+@@ -25877,18 +25963,31 @@ - (void)_waitForPendingSubmissionsUpTo:(uint64_t)targetSeq {
+     //   failure; `_finishedSubmitSeq` advances monotonically under `_queueCond` only after
+     //   `_executeCommitOnSubmitQueue*` returns (error/timeout paths have no early returns) and
+     //   broadcasts to `_queueCondWaiters`.
+-    // - Thus while `_finishedSubmitSeq < targetSeq`, at least one CB with seq <= targetSeq is
+-    //   still executing (`_submitExecuting`) or queued (`_readyToSubmit.count > 0`), so no early
+-    //   exit / missed fence can occur in valid execution; guarding with
+-    //   `(_submitExecuting || _readyToSubmit.count > 0)` prevents an infinite hang if a future
+-    //   defect ever dropped a ready CB without advancing `_finishedSubmitSeq`.
++    // - Bounded by `nm_v2_ws_drain_budget_ns()` (default 150 ms) so a stalled CB never wedges
++    //   the WindowServer main thread indefinitely.
+     while (_finishedSubmitSeq < targetSeq &&
+            (_submitExecuting || _readyToSubmit.count > 0)) {
++        const uint64_t nowNs = nm_v2_uptime_ns();
++        if (nowNs >= deadlineNs) {
++            drainedTimeout = YES;
++            break;
++        }
++        double remainSec = (double)(deadlineNs - nowNs) / 1000000000.0;
++        if (remainSec < 0.001) remainSec = 0.001;
+         _queueCondWaiters += 1u;
+-        [_queueCond wait];
++        [_queueCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:remainSec]];
+         _queueCondWaiters -= 1u;
+     }
++    const uint32_t snapExecuting = _submitExecuting ? 1u : 0u;
++    const unsigned long snapReady = (unsigned long)_readyToSubmit.count;
++    const uint64_t snapFinished = _finishedSubmitSeq;
+     [_queueCond unlock];
++    if (drainedTimeout && sDrainUpToTimeoutLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++        os_log(nm_v2_os_log(), "nmv2-ws-drain-upto-timeout: budget_us=%llu target=%llu finished=%llu executing=%u ready=%lu",
++               (unsigned long long)(budgetNs / 1000ULL),
++               (unsigned long long)targetSeq, (unsigned long long)snapFinished,
++               snapExecuting, snapReady);
++    }
+ }
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+@@ -50466,6 +50565,61 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
+     [(NMV2CommandQueue *)queue _waitForPendingSubmissionsUpTo:targetSeq];
+ }
++
++extern "C" id nm_v2_host_test_texture_shadow_root(id<MTLTexture> tex) {
++    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return nil;
++    return ((NMV2Texture *)tex)->_iosurfaceShadowRoot;
++}
++
++extern "C" BOOL nm_v2_host_test_shadow_self_heal_probe(id<MTLDevice> device,
++                                                       id shadowRoot,
++                                                       BOOL acquireReservation,
++                                                       BOOL setPendingWriteback,
++                                                       BOOL callMarkFaulted,
++                                                       uint32_t *outState,
++                                                       uint32_t *outRefCount,
++                                                       BOOL *outReserved,
++                                                       BOOL *outPendingWriteback,
++                                                       BOOL *outHasValidData,
++                                                       BOOL *outInLiveList,
++                                                       uint32_t *outStateLiveCount,
++                                                       uint32_t *outBoxLiveCount) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st || !st->_shadowCond) return NO;
++    NMV2IoSurfaceShadowRoot *r = [shadowRoot isKindOfClass:[NMV2IoSurfaceShadowRoot class]]
++        ? (NMV2IoSurfaceShadowRoot *)shadowRoot
++        : nil;
++    if (r && acquireReservation) {
++        BOOL faulted = NO;
++        if (![st _acquireSingleShadowReservation:r outFaulted:&faulted] || faulted) return NO;
++        if (setPendingWriteback) {
++            [st->_shadowCond lock];
++            r->_pendingWriteback = YES;
++            r->_shadowHasValidData = YES;
++            [st->_shadowCond unlock];
++        }
++    }
++    if (r && callMarkFaulted) {
++        [st _markShadowRootsFaulted:@[r]];
++    }
++    [st->_shadowCond lock];
++    if (r) {
++        if (outState) *outState = (uint32_t)r->_state;
++        if (outRefCount) *outRefCount = r->_refCount;
++        if (outReserved) *outReserved = r->_reserved;
++        if (outPendingWriteback) *outPendingWriteback = r->_pendingWriteback;
++        if (outHasValidData) *outHasValidData = r->_shadowHasValidData;
++        if (outInLiveList) *outInLiveList = ([st->_liveShadowRoots indexOfObjectIdenticalTo:r] != NSNotFound);
++    }
++    if (outStateLiveCount) *outStateLiveCount = st->_liveShadowRootCount.load(std::memory_order_acquire);
++    if (outBoxLiveCount) {
++        *outBoxLiveCount = st->_backendBox
++            ? st->_backendBox->_liveShadowRootCount.load(std::memory_order_acquire)
++            : 0u;
++    }
++    [st->_shadowCond unlock];
++    return YES;
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 20b22d2..739ed76 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -184,6 +184,20 @@
+                                                             uint64_t finishedSeq,
+                                                             BOOL executing);
+ extern "C" void nm_v2_host_test_ws_wait_up_to(id<MTLCommandQueue> queue, uint64_t targetSeq);
++extern "C" id nm_v2_host_test_texture_shadow_root(id<MTLTexture> tex);
++extern "C" BOOL nm_v2_host_test_shadow_self_heal_probe(id<MTLDevice> device,
++                                                       id shadowRoot,
++                                                       BOOL acquireReservation,
++                                                       BOOL setPendingWriteback,
++                                                       BOOL callMarkFaulted,
++                                                       uint32_t *outState,
++                                                       uint32_t *outRefCount,
++                                                       BOOL *outReserved,
++                                                       BOOL *outPendingWriteback,
++                                                       BOOL *outHasValidData,
++                                                       BOOL *outInLiveList,
++                                                       uint32_t *outStateLiveCount,
++                                                       uint32_t *outBoxLiveCount);
+ 
+ static bool nmv2_test_selected(const char *name) {
+     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
+@@ -5588,6 +5602,98 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+     printf("PASS: IOSurface active RO -> concurrent RW shadow fallback, RW-seen promotion, and SkyLight CASurface formats\n");
+ }
+ 
++static void test_soft_self_heal_reaps_zero_refcount_shadow_root(id<MTLDevice> dev) {
++    const NSUInteger w = 128;
++    const NSUInteger h = 32;
++    const NSUInteger bpr = w * 4;
++    NSDictionary *props = @{
++        (id)kIOSurfaceWidth: @(w),
++        (id)kIOSurfaceHeight: @(h),
++        (id)kIOSurfaceBytesPerElement: @(4),
++        (id)kIOSurfaceBytesPerRow: @(bpr),
++        (id)kIOSurfaceAllocSize: @(bpr * h),
++        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++        (id)kIOSurfaceIsGlobal: @YES,
++    };
++    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    assert(surf != nullptr);
++
++    MTLTextureDescriptor *roDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:w
++                                                                                     height:h
++                                                                                  mipmapped:NO];
++    roDesc.usage = MTLTextureUsageShaderRead;
++    roDesc.storageMode = MTLStorageModeShared;
++
++    MTLTextureDescriptor *rwDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:w
++                                                                                     height:h
++                                                                                  mipmapped:NO];
++    rwDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    rwDesc.storageMode = MTLStorageModeShared;
++
++    __weak id weakRoot = nil;
++    @autoreleasepool {
++        id<MTLTexture> roTex = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
++        assert(roTex != nil);
++        id<MTLTexture> rwTex = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
++        assert(rwTex != nil);
++        BOOL isShadow = NO;
++        assert(nm_v2_host_test_texture_backing_info(rwTex, &isShadow, nullptr, nullptr) && isShadow);
++
++        id strongRoot = nm_v2_host_test_texture_shadow_root(rwTex);
++        assert(strongRoot != nil);
++        weakRoot = strongRoot;
++
++        uint32_t state = 0u, refCount = 0u, liveCnt = 0u, boxCnt = 0u;
++        BOOL reserved = NO, pendingWb = NO, hasValid = NO, inLive = NO;
++
++        // 1. Referenced root stays Active and live after default soft self-heal.
++        assert(nm_v2_host_test_shadow_self_heal_probe(
++            dev, strongRoot, YES, YES, YES,
++            &state, &refCount, &reserved, &pendingWb, &hasValid, &inLive, &liveCnt, &boxCnt));
++        assert(state == 1u); // NMV2IoSurfaceShadowRootStateActive
++        assert(refCount == 1u);
++        assert(!reserved && !pendingWb && !hasValid);
++        assert(inLive && liveCnt >= 1u && boxCnt == liveCnt);
++
++        // 2. Acquire reservation (simulating in-flight batch), then release the owning texture so
++        //    _releaseShadowRoot: drops _refCount to 0 and defers teardown while reserved.
++        assert(nm_v2_host_test_shadow_self_heal_probe(
++            dev, strongRoot, YES, YES, NO,
++            &state, &refCount, &reserved, &pendingWb, &hasValid, &inLive, &liveCnt, &boxCnt));
++        assert(reserved && pendingWb && hasValid && refCount == 1u && inLive);
++
++        @autoreleasepool {
++            rwTex = nil;
++        }
++        assert(nm_v2_host_test_shadow_self_heal_probe(
++            dev, strongRoot, NO, NO, NO,
++            &state, &refCount, &reserved, &pendingWb, &hasValid, &inLive, &liveCnt, &boxCnt));
++        assert(refCount == 0u && reserved && inLive && state == 1u);
++
++        // 3. Soft self-heal must reap the unreferenced root out of _liveShadowRoots and mark Destroying.
++        assert(nm_v2_host_test_shadow_self_heal_probe(
++            dev, strongRoot, NO, NO, YES,
++            &state, &refCount, &reserved, &pendingWb, &hasValid, &inLive, &liveCnt, &boxCnt));
++        assert(state == 2u); // NMV2IoSurfaceShadowRootStateDestroying
++        assert(refCount == 0u && !reserved && !pendingWb && !hasValid);
++        assert(!inLive && liveCnt == 0u && boxCnt == 0u);
++
++        // 4. Repeat call on an already-Destroying root must never overwrite state back to Active.
++        assert(nm_v2_host_test_shadow_self_heal_probe(
++            dev, strongRoot, NO, NO, YES,
++            &state, &refCount, &reserved, &pendingWb, &hasValid, &inLive, &liveCnt, &boxCnt));
++        assert(state == 2u && !inLive && liveCnt == 0u && boxCnt == 0u);
++
++        strongRoot = nil;
++        roTex = nil;
++    }
++    assert(weakRoot == nil);
++    CFRelease(surf);
++    printf("PASS: soft self-heal reaps zero-refcount shadow root and preserves Destroying state\n");
++}
++
+ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevice> dev) {
+     const char *origSharedUbwc = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+     const bool hadOrigSharedUbwc = (origSharedUbwc != nullptr);
+@@ -6477,6 +6583,7 @@ int main() {
+         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
+         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
++        NMV2_RUN_TEST(test_soft_self_heal_reaps_zero_refcount_shadow_root, dev);
+         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
+         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
+         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);

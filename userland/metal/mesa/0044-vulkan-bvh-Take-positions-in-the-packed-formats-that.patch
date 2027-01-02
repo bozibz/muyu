@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:18:28 +0800
+Subject: [PATCH] vulkan/bvh: Take positions in the packed formats that Metal
+ has
+
+Metal allows triangles in every vertex format of floats and of normalized
+integers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vulkan/runtime/bvh/vk_bvh_defines.h       |  2 ++
+ src/vulkan/runtime/bvh/vk_bvh_helpers.h       | 26 +++++++++++++++++++
+ .../runtime/vk_acceleration_structure.c       |  4 +++
+ 3 files changed, 32 insertions(+)
+
+diff --git a/src/vulkan/runtime/bvh/vk_bvh_defines.h b/src/vulkan/runtime/bvh/vk_bvh_defines.h
+--- a/src/vulkan/runtime/bvh/vk_bvh_defines.h
++++ b/src/vulkan/runtime/bvh/vk_bvh_defines.h
+@@ -329,6 +329,8 @@ struct morton_ready_count {
+ #define VK_FORMAT_R64G64B64A64_UINT          119
+ #define VK_FORMAT_R64G64B64A64_SINT          120
+ #define VK_FORMAT_R64G64B64A64_SFLOAT        121
++#define VK_FORMAT_B10G11R11_UFLOAT_PACK32    122
++#define VK_FORMAT_E5B9G9R9_UFLOAT_PACK32     123
+ 
+ #define VK_INDEX_TYPE_UINT16    0
+ #define VK_INDEX_TYPE_UINT32    1
+diff --git a/src/vulkan/runtime/bvh/vk_bvh_helpers.h b/src/vulkan/runtime/bvh/vk_bvh_helpers.h
+--- a/src/vulkan/runtime/bvh/vk_bvh_helpers.h
++++ b/src/vulkan/runtime/bvh/vk_bvh_helpers.h
+@@ -204,6 +204,32 @@ load_vertices(VOID_REF vertices, triangle_indices indices, uint32_t vertex_forma
+          vertex.z = float((data >> 20) & 0x3FF) / 0x3FF;
+          break;
+       }
++      case VK_FORMAT_A2B10G10R10_SNORM_PACK32: {
++         int32_t data = DEREF(REF(int32_t)(vertex_ptr));
++         vertex.x = max(-1.0, bitfieldExtract(data, 0, 10) / float(0x1FF));
++         vertex.y = max(-1.0, bitfieldExtract(data, 10, 10) / float(0x1FF));
++         vertex.z = max(-1.0, bitfieldExtract(data, 20, 10) / float(0x1FF));
++         break;
++      }
++      case VK_FORMAT_B8G8R8A8_UNORM:
++         vertex.x = DEREF(INDEX(uint8_t, vertex_ptr, 2)) / float(0xFF);
++         vertex.y = DEREF(INDEX(uint8_t, vertex_ptr, 1)) / float(0xFF);
++         vertex.z = DEREF(INDEX(uint8_t, vertex_ptr, 0)) / float(0xFF);
++         break;
++      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
++         /* Halves without the sign and the last bits of the mantissa. */
++         uint32_t data = DEREF(REF(uint32_t)(vertex_ptr));
++         vertex.x = unpackHalf2x16((data & 0x7FF) << 4).x;
++         vertex.y = unpackHalf2x16(((data >> 11) & 0x7FF) << 4).x;
++         vertex.z = unpackHalf2x16((data >> 22) << 5).x;
++         break;
++      }
++      case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: {
++         uint32_t data = DEREF(REF(uint32_t)(vertex_ptr));
++         vertex.xyz = vec3(data & 0x1FF, (data >> 9) & 0x1FF, (data >> 18) & 0x1FF) *
++                      exp2(float(data >> 27) - 24.0);
++         break;
++      }
+       }
+ 
+       result.vertex[i] = vertex;
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -1436,6 +1436,10 @@ vk_acceleration_struct_vtx_format_supported(VkFormat format)
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+       return true;
+    default:
+       return false;

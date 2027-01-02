@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 23 Dec 2026 23:55:00 +0800
+Subject: [PATCH] sched_amp: opt-in idle Prime-core bias for RT and critical
+ thread groups
+
+Keep MAX_CPU_CLUSTERS=2 and sched_amp untouched. Add default-off boot-arg and
+sysctl controls:
+- muyu-amp-prime-bias (machdep.muyu_amp_prime_bias, default 0)
+- muyu-amp-prime-mask (machdep.muyu_amp_prime_mask, default 0 = auto-detect
+  max topology_info.cpus[i].die_cluster_id -> cpu7 Prime X4 on SM8635)
+
+When muyu-amp-prime-bias != 0, prefer an idle CPU in the effective prime mask
+for RT and THREAD_GROUP_FLAGS_CRITICAL threads at the three pset_lock-held
+selection sites (no new locks, single predicted-not-taken branch when 0):
+1. osfmk/kern/sched_prim.c choose_processor() idle-hint fast path
+2. osfmk/kern/sched_prim.c choose_processor() idle fallback selection
+3. osfmk/kern/sched_rt.c pset_choose_processor_for_realtime_thread()
+
+License: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c            |  14 ++++++++++++++
+ osfmk/kern/sched_amp_prime_bias.h | 117 ++++++++++++++++++++++++
+ osfmk/kern/sched_prim.c           |  85 ++++++++++++++++++++++++---
+ osfmk/kern/sched_rt.c             |  27 ++++++++++++++++++++++++--
+ 4 files changed, 238 insertions(+), 5 deletions(-)
+ create mode 100644 osfmk/kern/sched_amp_prime_bias.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 4a421ee..8f3c210 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -149,6 +149,20 @@ SYSCTL_UINT(_machdep, OID_AUTO, muyu_kfeat_mask,
+     &muyu_kfeat_mask, 0,
+     "Effective muyu-kfeat uint32 bitmask");
+ 
++/* Opt-in sched_amp idle Prime-core bias (osfmk/kern/sched_prim.c, default 0). */
++extern uint32_t muyu_amp_prime_bias;
++extern uint64_t muyu_amp_prime_mask;
++
++SYSCTL_UINT(_machdep, OID_AUTO, muyu_amp_prime_bias,
++    CTLFLAG_RW | CTLFLAG_LOCKED,
++    &muyu_amp_prime_bias, 0,
++    "Opt-in sched_amp idle Prime-core bias for RT and critical TGs (default 0)");
++
++SYSCTL_QUAD(_machdep, OID_AUTO, muyu_amp_prime_mask,
++    CTLFLAG_RW | CTLFLAG_LOCKED,
++    &muyu_amp_prime_mask,
++    "Override prime CPU bitmask for muyu-amp-prime-bias (0 = auto from die_cluster_id)");
++
+ #if defined(XNU_VM_GUEST)
+ /* piano (k27 0061): the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
+ extern size_t piano_cpuidle_format(char *buf, size_t len);
+diff --git a/osfmk/kern/sched_amp_prime_bias.h b/osfmk/kern/sched_amp_prime_bias.h
+new file mode 100644
+index 0000000..786a275
+--- /dev/null
++++ b/osfmk/kern/sched_amp_prime_bias.h
+@@ -0,0 +1,117 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Clean-room Prime-core selection helpers for sched_amp (MAX_CPU_CLUSTERS=2).
++ * Standalone header without kernel dependencies so host unit tests compile it.
++ *
++ * Default-off via boot-arg/sysctl muyu-amp-prime-bias=0.
++ * When enabled (muyu-amp-prime-bias != 0), prefers an idle CPU in prime_mask
++ * (auto-detected from max topology_info.cpus[i].die_cluster_id -> cpu7 on
++ * SM8635, or overridden via muyu-amp-prime-mask) for RT and
++ * THREAD_GROUP_FLAGS_CRITICAL threads while holding pset_lock (zero new locks).
++ */
++
++#ifndef _KERN_SCHED_AMP_PRIME_BIAS_H_
++#define _KERN_SCHED_AMP_PRIME_BIAS_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define SCHED_AMP_PRIME_MAX_CPUS 64u
++
++/*
++ * Compute the prime CPU bitmask from per-CPU die_cluster_id values by selecting
++ * all CPUs sharing the maximum die_cluster_id. Returns 0 when num_cpus == 0 or
++ * when all CPUs share a single die_cluster_id (homogeneous SoC/VM).
++ */
++static inline uint64_t
++sched_amp_prime_auto_mask(const uint32_t *die_cluster_ids, uint32_t num_cpus)
++{
++	if (die_cluster_ids == (const uint32_t *)0 || num_cpus == 0u) {
++		return 0ULL;
++	}
++	const uint32_t n = num_cpus > SCHED_AMP_PRIME_MAX_CPUS ? SCHED_AMP_PRIME_MAX_CPUS : num_cpus;
++	uint32_t max_id = die_cluster_ids[0];
++	uint32_t min_id = die_cluster_ids[0];
++	for (uint32_t i = 1u; i < n; i++) {
++		if (die_cluster_ids[i] > max_id) {
++			max_id = die_cluster_ids[i];
++		}
++		if (die_cluster_ids[i] < min_id) {
++			min_id = die_cluster_ids[i];
++		}
++	}
++	if (max_id == min_id) {
++		return 0ULL;
++	}
++	uint64_t mask = 0ULL;
++	for (uint32_t i = 0u; i < n; i++) {
++		if (die_cluster_ids[i] == max_id) {
++			mask |= (1ULL << i);
++		}
++	}
++	return mask;
++}
++
++static inline uint64_t
++sched_amp_prime_effective_mask(uint64_t override_mask, uint64_t auto_mask)
++{
++	return override_mask != 0ULL ? override_mask : auto_mask;
++}
++
++static inline bool
++sched_amp_prime_should_bias(uint32_t bias_enabled, bool is_rt, bool is_critical)
++{
++	return bias_enabled != 0u && (is_rt || is_critical);
++}
++
++/*
++ * Pick an idle prime CPU index from idle_map & prime_mask when bias applies.
++ * Returns -1 when bias is disabled, thread is ineligible, or no prime CPU is idle.
++ */
++static inline int
++sched_amp_prime_pick_idle_cpu(
++	uint64_t idle_map,
++	uint64_t prime_mask,
++	uint32_t bias_enabled,
++	bool is_rt,
++	bool is_critical)
++{
++	if (!sched_amp_prime_should_bias(bias_enabled, is_rt, is_critical)) {
++		return -1;
++	}
++	const uint64_t cand = idle_map & prime_mask;
++	if (cand == 0ULL) {
++		return -1;
++	}
++	return __builtin_ctzll(cand);
++}
++
++/*
++ * Returns true if the caller should keep its existing idle hint CPU.
++ * Returns false only when bias applies, hint_cpuid is outside prime_mask,
++ * and at least one CPU in prime_mask is currently idle in idle_map.
++ */
++static inline bool
++sched_amp_prime_hint_ok(
++	int hint_cpuid,
++	uint64_t idle_map,
++	uint64_t prime_mask,
++	uint32_t bias_enabled,
++	bool is_rt,
++	bool is_critical)
++{
++	if (!sched_amp_prime_should_bias(bias_enabled, is_rt, is_critical)) {
++		return true;
++	}
++	if ((idle_map & prime_mask) == 0ULL) {
++		return true;
++	}
++	if (hint_cpuid >= 0 && hint_cpuid < (int)SCHED_AMP_PRIME_MAX_CPUS &&
++	    ((1ULL << (uint32_t)hint_cpuid) & prime_mask) != 0ULL) {
++		return true;
++	}
++	return false;
++}
++
++#endif /* _KERN_SCHED_AMP_PRIME_BIAS_H_ */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 66658b1..91d8c04 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -132,3 +132,4 @@
+ #include <os/atomic_private.h>
+ #include <os/log.h>
++#include <kern/sched_amp_prime_bias.h>
+ 
+@@ -147,5 +148,60 @@ uint64_t piano_preempt_ipi_skipped = 0;
+ static uint64_t muyu_preempt_cd_abs = 0;
+ static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
+ 
++TUNABLE_WRITEABLE(uint32_t, muyu_amp_prime_bias, "muyu-amp-prime-bias", 0);
++TUNABLE_WRITEABLE(uint64_t, muyu_amp_prime_mask, "muyu-amp-prime-mask", 0);
++
++#if __AMP__
++static uint64_t muyu_amp_prime_auto_mask_cached = UINT64_MAX;
++
++uint64_t
++muyu_amp_prime_get_mask(void)
++{
++	uint64_t ov = os_atomic_load(&muyu_amp_prime_mask, relaxed);
++	if (ov != 0ULL) {
++		return ov;
++	}
++	uint64_t cached = os_atomic_load(&muyu_amp_prime_auto_mask_cached, relaxed);
++	if (__improbable(cached == UINT64_MAX)) {
++		uint32_t die_ids[SCHED_AMP_PRIME_MAX_CPUS];
++		uint32_t n = 0u;
++		const ml_topology_info_t *t = ml_get_topology_info();
++		if (t != NULL && t->cpus != NULL) {
++			n = t->num_cpus > SCHED_AMP_PRIME_MAX_CPUS ? SCHED_AMP_PRIME_MAX_CPUS : t->num_cpus;
++			for (uint32_t i = 0u; i < n; i++) {
++				die_ids[i] = t->cpus[i].die_cluster_id;
++			}
++		}
++		cached = sched_amp_prime_auto_mask(die_ids, n);
++		if (n > 0u) {
++			os_atomic_store(&muyu_amp_prime_auto_mask_cached, cached, relaxed);
++		}
++	}
++	return cached;
++}
++
++static inline bool
++muyu_amp_prime_thread_is_critical(thread_t thread)
++{
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	return tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0;
++#else
++	(void)thread;
++	return false;
++#endif /* CONFIG_THREAD_GROUPS */
++}
++
++static inline int
++muyu_amp_prime_pick_map(processor_set_t pset, uint64_t map, thread_t thread)
++{
++	if (__probable(muyu_amp_prime_bias == 0u) || pset->pset_type != PSET_AMP_P) {
++		return -1;
++	}
++	return sched_amp_prime_pick_idle_cpu(map, muyu_amp_prime_get_mask(), muyu_amp_prime_bias,
++	    thread->sched_pri >= BASEPRI_RTQUEUES, muyu_amp_prime_thread_is_critical(thread));
++}
++#endif /* __AMP__ */
++
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
+@@ -5215,6 +5271,15 @@ choose_processor(
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++#if __AMP__
++						if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P &&
++						    !sched_amp_prime_hint_ok(processor->cpu_id, idle_map, muyu_amp_prime_get_mask(),
++						    muyu_amp_prime_bias, thread->sched_pri >= BASEPRI_RTQUEUES,
++						    muyu_amp_prime_thread_is_critical(thread))) {
++							processor = PROCESSOR_NULL;
++							break;
++						}
++#endif /* __AMP__ */
+ 						return processor;
+ 					}
+ 				}
+@@ -5287,7 +5352,13 @@ choose_processor(
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
+-		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
++		int cpuid = -1;
++#if __AMP__
++		cpuid = muyu_amp_prime_pick_map(pset, preferred_idle_map, thread);
++#endif /* __AMP__ */
++		if (cpuid < 0) {
++			cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
++		}
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(preferred_idle_map);
+ 		}
+@@ -5304,7 +5375,12 @@ choose_processor(
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
++#if __AMP__
++			cpuid = muyu_amp_prime_pick_map(pset, non_avoided_idle_map, thread);
++#endif /* __AMP__ */
++			if (cpuid < 0) {
++				cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
++			}
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+ 			}
+@@ -5318,7 +5394,12 @@ choose_processor(
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = lsb_first(idle_map);
++#if __AMP__
++		cpuid = muyu_amp_prime_pick_map(pset, idle_map, thread);
++#endif /* __AMP__ */
++		if (cpuid < 0) {
++			cpuid = lsb_first(idle_map);
++		}
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+index 4b19a02..e74d5a1 100644
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -1073,6 +1073,11 @@ skip_secondaries:
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT*/
++#if __AMP__
++#include <kern/sched_amp_prime_bias.h>
++extern uint32_t muyu_amp_prime_bias;
++extern uint64_t muyu_amp_prime_get_mask(void);
++#endif /* __AMP__ */
+ /* pset is locked */
+ processor_t
+ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
+@@ -1085,7 +1090,16 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
+ 	}
+ 
+-	int rotid = lsb_first(cpu_map);
++	int rotid = -1;
++#if __AMP__
++	if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
++		rotid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
++		    muyu_amp_prime_bias, true, false);
++	}
++#endif /* __AMP__ */
++	if (rotid < 0) {
++		rotid = lsb_first(cpu_map);
++	}
+ 	if (rotid >= 0) {
+ 		return processor_array[rotid];
+ 	}
+@@ -1100,7 +1114,16 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
+ 		cpu_map = non_realtime_map;
+ 		assert(cpu_map != 0);
+-		int cpuid = bit_first(cpu_map);
++		int cpuid = -1;
++#if __AMP__
++		if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
++			cpuid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
++			    muyu_amp_prime_bias, true, false);
++		}
++#endif /* __AMP__ */
++		if (cpuid < 0) {
++			cpuid = bit_first(cpu_map);
++		}
+ 		assert(cpuid >= 0);
+ 		return processor_array[cpuid];
+ 	}
+-- 
+2.50.1 (Apple Git-155)

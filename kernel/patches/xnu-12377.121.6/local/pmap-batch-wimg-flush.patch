@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sat, 26 Dec 2026 17:10:00 +0800
+Subject: [PATCH] arm/pmap: flush PoC dcache on cacheable->non-cacheable batch
+ attribute transitions with coalesced batched DSB SY
+
+Adapted from breezeczz/UniXNU-caihong@83d6ea5b9251d26afcfd7d17043fa1d9a4d85dca
+(patches/xnu/opd2404-pmap-batch-wimg-flush.patch, BSD-2-Clause-Patent) and
+hardened for SM8635 4K/16K IOSurface/GPU WCOMB creation:
+
+1. Fix Pass 1 WIMG predicate on !APPLE_ARM64_ARCH_FAMILY:
+   - Fix the VM_WIMG_WTHRU boolean tautology (`||` -> `&&`).
+   - Do not over-flush cacheable->cacheable transitions
+     (VM_WIMG_COPYBACK -> VM_WIMG_INNERWBACK).
+   - Continue flushing all cacheable (COPYBACK / INNERWBACK / WTHRU) ->
+     non-cacheable (WCOMB / IO / RT / etc.) transitions so dirty lines never
+     evict over non-IO-coherent SM8635 DPU/GPU writes.
+2. Batch Pass 3 PoC clean-invalidate on !APPLE_ARM64_ARCH_FAMILY:
+   - Coalesce contiguous physical (and direct-map KVA) runs up to 64 pages
+     and issue `dc civac` per cache line (`1UL << MMU_CLINE`) with ONE leading
+     `dmb sy` and ONE trailing `dsb sy` instead of one `dmb sy` + `dsb sy`
+     per page (cuts 6,989 barriers -> 1 on a 27.3 MiB 4K Retina IOSurface).
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 251305e..f1b8d32 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11195,7 +11195,18 @@ pmap_batch_set_cache_attributes_internal(
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
++			if ((wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT)
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++			    || ((wimg_bits_prev != wimg_bits_new)
++			    && (((wimg_bits_prev == VM_WIMG_COPYBACK)
++			    && (wimg_bits_new != VM_WIMG_INNERWBACK))
++			    || ((wimg_bits_prev == VM_WIMG_INNERWBACK)
++			    && (wimg_bits_new != VM_WIMG_COPYBACK))
++			    || ((wimg_bits_prev == VM_WIMG_WTHRU)
++			    && (wimg_bits_new != VM_WIMG_COPYBACK)
++			    && (wimg_bits_new != VM_WIMG_INNERWBACK))))
++#endif
++			    ) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+@@ -11316,6 +11327,15 @@ pmap_batch_set_cache_attributes_internal(
+ 		enable_dc_mva_ops();
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		/*
++		 * Order prior stores before batched PoC clean-invalidate ops, and
++		 * retire the whole batch with a single trailing DSB SY instead of
++		 * one DSB SY per page.
++		 */
++		__builtin_arm_dmb(DMB_SY);
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++
+ 		while (page_index < page_cnt) {
+ 			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
+ 
+@@ -11323,12 +11343,38 @@ pmap_batch_set_cache_attributes_internal(
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ 			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+-
+ 			page_index++;
++#else
++			const vm_offset_t run_kva = phystokv(paddr);
++			vm_size_t run_bytes = PAGE_SIZE;
++			page_index++;
++			while (page_index < page_cnt && run_bytes < (64u * PAGE_SIZE)) {
++				const pmap_paddr_t next_paddr = ptoa(user_page_list[page_index].phys_addr);
++				if (next_paddr != paddr + run_bytes) {
++					break;
++				}
++				if (!pa_valid(next_paddr)) {
++					panic("%s: page is not managed; addr: 0x%016llx", __func__, next_paddr);
++				}
++				if (phystokv(next_paddr) != run_kva + run_bytes) {
++					break;
++				}
++				run_bytes += PAGE_SIZE;
++				page_index++;
++			}
++			for (vm_offset_t va = run_kva, end = run_kva + run_bytes;
++			    va < end; va += (1UL << MMU_CLINE)) {
++				__asm__ volatile ("dc civac, %0" :: "r" (va) : "memory");
++			}
++#endif
+ 
+ #if XNU_MONITOR
+ 			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++				__builtin_arm_dsb(DSB_SY);
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+ #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 				disable_dc_mva_ops();
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+@@ -11337,6 +11383,10 @@ pmap_batch_set_cache_attributes_internal(
+ #endif /* XNU_MONITOR */
+ 		}
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		__builtin_arm_dsb(DSB_SY);
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++
+ #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 		disable_dc_mva_ops();
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */

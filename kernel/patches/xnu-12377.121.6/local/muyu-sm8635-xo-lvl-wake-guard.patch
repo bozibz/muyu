@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 11:21:00 +0800
+Subject: [PATCH] arm64: guard xo.lvl wake=3 / sleep=0 vote against cache overwrites
+
+Series #184 (local/muyu-sm8635-s2idle-bcm-all.patch) already implements
+boot-chain ACTIVE TCS + unused HLOS BCM withdrawal and seeds xo.lvl with
+wake_val=3, sleep_val=0 under opt-in piano-sleep-bcm-all=1 (default 0),
+guarding xo.lvl inside piano_rpmh_seed_tcs_slot().
+
+Also guard xo.lvl inside piano_rpmh_cache_update() so once cmd-db
+resolves xo.lvl under piano-sleep-bcm-all=1, subsequent cache updates
+cannot overwrite wake_val=PIANO_RPMH_XO_ON (3) or sleep_val=0.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/piano_rpmh.h | 6 ++++++
+ 1 file changed, 6 insertions(+)
+---
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 1ef558d..e6a5e2b 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -1156,6 +1156,12 @@ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t add
+ 	if (e == NULL) {
+ 		return false;
+ 	}
++	if (c->bcm_all_enabled && c->xo_wake_applied && c->xo_addr != 0u && addr == c->xo_addr) {
++		/* Keep xo.lvl held on at every wake (3) and off in SLEEP (0) while bcm_all is enabled. */
++		e->wake_val = PIANO_RPMH_XO_ON;
++		e->sleep_val = 0u;
++		return true;
++	}
+ 	const uint32_t old_s = e->sleep_val;
+ 	const uint32_t old_w = e->wake_val;
+ 	uint32_t stored = data;

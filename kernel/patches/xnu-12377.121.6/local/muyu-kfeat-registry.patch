@@ -1,0 +1,642 @@
+From 4afb7e5b1f873ec7b2a069f1620cd7edd7788edb Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Mon, 21 Dec 2026 13:54:07 +0800
+Subject: [PATCH] arm64: add muyu-kfeat early-parsed feature registry and gate
+ post-winW patches
+
+Introduce osfmk/kern/muyu_kfeat.h and boot-arg muyu-kfeat=<hex> parsed early in
+pe_identify_machine() before EL0 traps and BSD init. Exports read-only sysctls
+machdep.muyu_kfeat (effective mask + summary string) and machdep.muyu_kfeat_mask.
+
+Gates all 9 default-ON post-winW XNU behaviors/telemetry behind bits 0..8
+(MUYU_KFEAT_DEFAULT = 0x01ffu, preserving winZ2 behavior unchanged):
+  bit 0 (0x0001): arm64-el0-timebase-fasttrap (#166)
+  bit 1 (0x0002): kperf-timebase-scale-no-division (#167)
+  bit 2 (0x0004): native-ktrace-bg-policy (#173; ktrace-bg=1 still overrides)
+  bit 3 (0x0008): arm64-connectivity-tg-isolation (#175)
+  bit 4 (0x0010): macos-locationd-state-deadlock (#176; locationd-state-fix=0 still overrides)
+  bit 5 (0x0020): gpucache-system-shader-cache-view (#170; gpu-prime-system=0 still overrides)
+  bit 6 (0x0040): cshash-native4k-stats (#177)
+  bit 7 (0x0080): xnuconfig-work-interval-counters (#174)
+  bit 8 (0x0100): xnuconfig-timebase-trap-count (#168)
+
+Setting muyu-kfeat=0x0 disables all 9 at once for config.plist-only bisection.
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c            |  23 +++++
+ bsd/kern/kern_exec.c              |  13 ++-
+ bsd/kern/kern_ktrace.c            |   6 ++
+ bsd/kern/sys_work_interval.c      |  10 +-
+ bsd/kern/ubc_subr.c               |  55 ++++++++---
+ osfmk/arm64/locore.s              |   6 ++
+ osfmk/arm64/machine_routines.c    |  36 ++++++-
+ osfmk/arm64/sleh.c                |   9 +-
+ osfmk/kern/muyu_kfeat.h           | 159 ++++++++++++++++++++++++++++++
+ osfmk/kern/thread_group.c         |   4 +-
+ pexpert/arm/pe_identify_machine.c |   3 +
+ 11 files changed, 301 insertions(+), 23 deletions(-)
+ create mode 100644 osfmk/kern/muyu_kfeat.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 7cb693d..4a421ee 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -128,6 +128,29 @@ SYSCTL_PROC(_machdep, OID_AUTO, timebase_traps,
+     0, 0, sysctl_timebase_traps, "Q",
+     "User timebase traps handled via sleh.c since boot");
+ 
++/* Early-parsed kernel feature bitmask registry (osfmk/arm64/machine_routines.c). */
++extern uint32_t muyu_kfeat_mask;
++extern size_t muyu_kfeat_format(char *buf, size_t len);
++
++static int
++sysctl_muyu_kfeat SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[256];
++	size_t n = muyu_kfeat_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, muyu_kfeat,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_muyu_kfeat, "A",
++    "Effective muyu-kfeat bitmask and gated feature summary");
++
++SYSCTL_UINT(_machdep, OID_AUTO, muyu_kfeat_mask,
++    CTLFLAG_RD | CTLFLAG_LOCKED,
++    &muyu_kfeat_mask, 0,
++    "Effective muyu-kfeat uint32 bitmask");
++
+ #if defined(XNU_VM_GUEST)
+ /* piano (k27 0061): the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
+ extern size_t piano_cpuidle_format(char *buf, size_t len);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 415a80b..f195511 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -475,6 +475,8 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+  */
+ #define EXECUTABLE_KEY "executable_path="
+ 
++extern uint32_t muyu_kfeat_mask;
++
+ #if CONFIG_THREAD_GROUPS
+ static const char *
+ native_connectivity_tg_exec_name(const char *path)
+@@ -5543,7 +5545,8 @@ bad:
+ 	}
+ 
+ #if CONFIG_THREAD_GROUPS
+-	if (error == 0 && imgp->ip_new_thread != THREAD_NULL) {
++	if (error == 0 && imgp->ip_new_thread != THREAD_NULL &&
++	    (muyu_kfeat_mask & (1u << 3)) != 0u) {
+ 		const char *conn_tg = native_connectivity_tg_exec_name(p->p_name);
+ 		if (conn_tg != NULL) {
+ 			native_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
+@@ -6407,7 +6410,8 @@ exit_with_error:
+ 		}
+ 
+ #if CONFIG_THREAD_GROUPS
+-		if (!error && imgp->ip_new_thread != THREAD_NULL) {
++		if (!error && imgp->ip_new_thread != THREAD_NULL &&
++		    (muyu_kfeat_mask & (1u << 3)) != 0u) {
+ 			const char *conn_tg = native_connectivity_tg_exec_name(p->p_name);
+ 			if (conn_tg != NULL) {
+ 				native_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
+@@ -7045,7 +7049,7 @@ exec_extract_strings(struct image_params *imgp)
+ 		static const char kLocdEnv[] __attribute__((section("__DATA_CONST,__const"))) = "OS_ACTIVITY_MODE=off";
+ 		static int locd_fix_enabled = -1;
+ 		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+-		if (strcmp(exec_path, kLocdPath) == 0) {
++		if ((muyu_kfeat_mask & (1u << 4)) != 0u && strcmp(exec_path, kLocdPath) == 0) {
+ 			int enabled = __atomic_load_n(&locd_fix_enabled, __ATOMIC_RELAXED);
+ 			if (enabled < 0) {
+ 				int v = 1;
+@@ -8780,7 +8784,8 @@ native_owner_gpu_shader_cache_prepare(proc_t p, user_addr_t scratch)
+ 	int step = 1;
+ 	int error = 0;
+ 
+-	if (PE_parse_boot_argn("gpu-prime-system", &asked, sizeof(asked)) && asked == 0) {
++	if ((muyu_kfeat_mask & (1u << 5)) == 0u ||
++	    (PE_parse_boot_argn("gpu-prime-system", &asked, sizeof(asked)) && asked == 0)) {
+ 		native_gpu_shader_cache_view = 0;
+ 		return;
+ 	}
+diff --git a/bsd/kern/kern_ktrace.c b/bsd/kern/kern_ktrace.c
+index f327983..3c2029a 100644
+--- a/bsd/kern/kern_ktrace.c
++++ b/bsd/kern/kern_ktrace.c
+@@ -71,9 +71,15 @@ char *proc_name_address(void *p);
+ #include <kern/host.h>
+ #include <pexpert/pexpert.h>
+ 
++extern uint32_t muyu_kfeat_mask;
++
+ static int
+ native_ktrace_bg_allowed(void)
+ {
++	/* MUYU_KFEAT_KTRACE_BG_BLOCK (bit 2) = 0 allows bg tailspind ktrace (winW behavior). */
++	if ((muyu_kfeat_mask & (1u << 2)) == 0u) {
++		return 1;
++	}
+ 	static int cached = -1;
+ 	if (cached < 0) {
+ 		unsigned enabled = 0;
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 56dd036..02b237e 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -65,9 +65,15 @@ native_wi_note(const char *what, int error, int kret, uint32_t flags)
+ volatile uint64_t native_wi_stats[16][3];
+ volatile uint64_t native_wi_instance_ops[3];
+ 
++extern uint32_t muyu_kfeat_mask;
++
+ static void
+ native_wi_count_call(uint32_t create_flags, unsigned int column)
+ {
++	/* Gated by MUYU_KFEAT_WORK_INTERVAL_STATS (bit 7). */
++	if ((muyu_kfeat_mask & (1u << 7)) == 0u) {
++		return;
++	}
+ 	__atomic_fetch_add(&native_wi_stats[(create_flags & WORK_INTERVAL_TYPE_MASK) >> 28][column], 1, __ATOMIC_RELAXED);
+ }
+ 
+@@ -353,7 +359,9 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			.create_flags       = instance_params.wiip_create_flags,
+ 		};
+ 
+-		__atomic_fetch_add(&native_wi_instance_ops[operation - 6], 1, __ATOMIC_RELAXED);
++		if ((muyu_kfeat_mask & (1u << 7)) != 0u) {
++			__atomic_fetch_add(&native_wi_instance_ops[operation - 6], 1, __ATOMIC_RELAXED);
++		}
+ 		kret = kern_work_interval_instance_ctl(current_thread(), operation, &kwii_args);
+ 		if (kret != KERN_SUCCESS) {
+ 			return EINVAL;
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index c1a4d2a..de299c3 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5878,6 +5878,9 @@ unsigned long cs_validate_page_bad_hash = 0;
+ 
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ __attribute__((used)) const uint32_t cs_native4k_hash_cache_version = 1;
++extern uint32_t muyu_kfeat_mask;
++#define CS_NATIVE4K_STATS_ENABLED() ((muyu_kfeat_mask & (1u << 6)) != 0u)
++
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+ unsigned long cs_native4k_full_blocks = 0;
+ unsigned long cs_native4k_page_checks = 0;
+@@ -5972,10 +5975,13 @@ cs4k_read(void *context, uint8_t *buffer, uint32_t length, uint64_t position)
+ 	if (os_add_overflow(job->base, (off_t)position, &at)) {
+ 		return EOVERFLOW;
+ 	}
+-	const uint64_t read_start = mach_absolute_time();
++	const bool stats = CS_NATIVE4K_STATS_ENABLED();
++	const uint64_t read_start = stats ? mach_absolute_time() : 0;
+ 	error = vn_rdwr(UIO_READ, job->vp, (caddr_t)buffer, (int)length, at, UIO_SYSSPACE, 0, job->cred, &resid, job->proc);
+-	os_atomic_add(&cs_native4k_read_ticks, mach_absolute_time() - read_start, relaxed);
+-	os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
++	if (stats) {
++		os_atomic_add(&cs_native4k_read_ticks, mach_absolute_time() - read_start, relaxed);
++		os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
++	}
+ 	return error ? error : (resid ? EIO : 0);
+ }
+ 
+@@ -5989,11 +5995,14 @@ cs4k_verify(void *context, uint64_t block, const uint8_t *data, uint32_t length)
+ 	if (expected == NULL) {
+ 		return EBADEXEC;
+ 	}
+-	const uint64_t hash_start = mach_absolute_time();
++	const bool stats = CS_NATIVE4K_STATS_ENABLED();
++	const uint64_t hash_start = stats ? mach_absolute_time() : 0;
+ 	job->md->cs_init(&ctx);
+ 	job->md->cs_update(&ctx, data, length);
+ 	job->md->cs_final(digest, &ctx);
+-	os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++	if (stats) {
++		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++	}
+ 	if (bcmp(expected, digest, job->md->cs_size)) {
+ 		os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+ 		return EBADEXEC;
+@@ -6008,11 +6017,14 @@ cs4k_derive(void *context, uint64_t page, const uint8_t *data, uint32_t length)
+ 	struct cs4k_job *job = context;
+ 	union cs_hash_union ctx;
+ 	uint8_t digest[CS_HASH_MAX_SIZE];
+-	const uint64_t hash_start = mach_absolute_time();
++	const bool stats = CS_NATIVE4K_STATS_ENABLED();
++	const uint64_t hash_start = stats ? mach_absolute_time() : 0;
+ 	job->md->cs_init(&ctx);
+ 	job->md->cs_update(&ctx, data, length);
+ 	job->md->cs_final(digest, &ctx);
+-	os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++	if (stats) {
++		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++	}
+ 	memcpy((void *)(job->storage + page * job->md->cs_size), digest, job->md->cs_size);
+ }
+ 
+@@ -6166,13 +6178,16 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			error = EOVERFLOW;
+ 			goto out;
+ 		}
+-		const uint64_t read_start = mach_absolute_time();
++		const bool stats = CS_NATIVE4K_STATS_ENABLED();
++		const uint64_t read_start = stats ? mach_absolute_time() : 0;
+ 		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)length, position,
+ 		    UIO_SYSSPACE, 0, vfs_context_ucred(vfs_context_current()),
+ 		    &resid, current_proc());
+-		const uint64_t hash_start = mach_absolute_time();
+-		os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
+-		os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
++		const uint64_t hash_start = stats ? mach_absolute_time() : 0;
++		if (stats) {
++			os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
++			os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
++		}
+ 		if (error || resid) {
+ 			error = error ? error : EIO;
+ 			goto out;
+@@ -6186,7 +6201,9 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 		md->cs_update(&ctx, buffer, length);
+ 		md->cs_final(digest, &ctx);
+ 		if (bcmp(expected, digest, md->cs_size)) {
+-			os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++			if (stats) {
++				os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++			}
+ 			os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+ 			error = EBADEXEC;
+ 			goto out;
+@@ -6200,7 +6217,9 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			md->cs_final(digest, &ctx);
+ 			memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
+ 		}
+-		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++		if (stats) {
++			os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++		}
+ 	}
+ 	}
+ 	kr = mach_vm_protect(kernel_map, storage, allocation, TRUE, VM_PROT_READ);
+@@ -6276,6 +6295,13 @@ cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activa
+ 	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
+ 		return 0;
+ 	}
++	if (!CS_NATIVE4K_STATS_ENABLED()) {
++		int err = (cs_native4k_lazy && !cs_native4k_skip) ? cs_native4k_lazy_prepare(vp, blob) : 0;
++		if (err == 0 && blob->csb_native4k_lazy == NULL) {
++			err = cs_native4k_prepare(vp, blob);
++		}
++		return err;
++	}
+ 
+ 	const uint64_t start = mach_absolute_time();
+ 	int error = (cs_native4k_lazy && !cs_native4k_skip) ? cs_native4k_lazy_prepare(vp, blob) : 0;
+@@ -6344,6 +6370,9 @@ cs_native4k_forget(struct cs_blob *blob)
+ static void
+ cs_native4k_touch(const struct cs_blob *blob, vm_size_t index, bool uncached)
+ {
++	if (!CS_NATIVE4K_STATS_ENABLED()) {
++		return;
++	}
+ 	uint32_t *map = blob->csb_native4k_touched;
+ 	const vm_size_t block = index >> 2;
+ 	const uint32_t bit = 1U << (block & 31);
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index d15e91e..d455456 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -33,6 +33,7 @@
+ #include <arm64/machine_routines_asm.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/arm64_timebase_fasttrap_policy.h>
++#include <kern/muyu_kfeat.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <mach/exception_types.h>
+ #include <mach_kdp.h>
+@@ -1081,6 +1082,11 @@ Lel0_fast_timebase_trap:
+ 	cmp		x1, x2
+ 	b.ne	Lel0_fast_timebase_fallback
+ 
++	/* Gate via muyu-kfeat bit 0 (MUYU_KFEAT_TIMEBASE_FASTTRAP). */
++	adrp	x1, EXT(muyu_kfeat_mask)@page
++	ldr		w1, [x1, EXT(muyu_kfeat_mask)@pageoff]
++	tbz		w1, #MUYU_KFEAT_TIMEBASE_FASTTRAP_BIT, Lel0_fast_timebase_fallback
++
+ 	/*
+ 	 * Fall back when kdebug is actively tracing DBG_MACH_EXCP_SYNC_ARM (0x0103).
+ 	 * Background tailspind keeps KDEBUG_ENABLE_TRACE active with
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 6636deb..6c0d70a 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -973,6 +973,7 @@ ml_read_psci_conduit(void)
+  */
+ #include <kern/thread_call.h>
+ #include <kern/processor.h>
++#include <kern/muyu_kfeat.h>
+ #include <arm64/piano_pm.h>
+ #include "piano_guard_policy.h"
+ #include "piano_halt_policy.h"
+@@ -4123,6 +4124,35 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+  * otherwise), and ceil(2^64 / num) for the division by num of the decrementer conversion (0 when num is 1).
+  */
+ #define TIMEBASE_SCALE_NO_SHIFT 64
++uint32_t muyu_kfeat_mask = MUYU_KFEAT_DEFAULT;
++static bool muyu_kfeat_initialized = false;
++
++void
++muyu_kfeat_init(void)
++{
++	char raw[32];
++	uint32_t parsed = MUYU_KFEAT_DEFAULT;
++
++	if (muyu_kfeat_initialized) {
++		return;
++	}
++	muyu_kfeat_initialized = true;
++	raw[0] = '\0';
++	if (PE_parse_boot_arg_str("muyu-kfeat", raw, (int)sizeof(raw))) {
++		if (!muyu_kfeat_parse_str(raw, MUYU_KFEAT_DEFAULT, &parsed)) {
++			parsed = MUYU_KFEAT_DEFAULT;
++		}
++	}
++	__atomic_store_n(&muyu_kfeat_mask, muyu_kfeat_sanitize(parsed), __ATOMIC_RELEASE);
++}
++
++size_t
++muyu_kfeat_format(char *buf, size_t len)
++{
++	const uint32_t mask = __atomic_load_n(&muyu_kfeat_mask, __ATOMIC_ACQUIRE);
++	return muyu_kfeat_format_summary_impl(mask, buf, len, snprintf);
++}
++
+ uint32_t ml_timebase_scale_num = 1, ml_timebase_scale_den = 1;
+ uint32_t ml_timebase_scale_den_shift = 0;
+ uint64_t ml_timebase_scale_num_inverse = 0;
+@@ -4143,7 +4173,8 @@ timebase_from_counter(uint64_t counter)
+ 	if (__probable(num == den)) {
+ 		return counter;
+ 	}
+-	if (__probable(shift != TIMEBASE_SCALE_NO_SHIFT)) {
++	if (__probable((muyu_kfeat_mask & MUYU_KFEAT_TIMEBASE_NODIV) != 0u &&
++	    shift != TIMEBASE_SCALE_NO_SHIFT)) {
+ 		/* den is 1 << shift: the quotient is a shift and the remainder a mask. */
+ 		return (counter >> shift) * num + (((counter & (den - 1)) * num) >> shift);
+ 	}
+@@ -4162,7 +4193,8 @@ timebase_decrementer_to_counter(uint32_t dec_value)
+ 	const uint64_t inverse = ml_timebase_scale_num_inverse;
+ 	const uint64_t ticks = (uint64_t)dec_value * den + num - 1;
+ 
+-	if (__probable(inverse != 0)) {
++	if (__probable((muyu_kfeat_mask & MUYU_KFEAT_TIMEBASE_NODIV) != 0u &&
++	    inverse != 0)) {
+ 		return (uint64_t)(((__uint128_t)ticks * inverse) >> 64);
+ 	}
+ 	return ticks / num;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 20a56ff..648b055 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -41,6 +41,7 @@
+ 
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
++#include <kern/muyu_kfeat.h>
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
+ #include <kern/task.h>
+@@ -3039,7 +3040,9 @@ handle_mach_absolute_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 	saved_state64(state)->x[0] = now;
+-	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
++	if ((muyu_kfeat_mask & MUYU_KFEAT_TIMEBASE_TRAP_COUNT) != 0u) {
++		os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
++	}
+ }
+ 
+ static void
+@@ -3047,7 +3050,9 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_continuous_time();
+ 	saved_state64(state)->x[0] = now;
+-	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
++	if ((muyu_kfeat_mask & MUYU_KFEAT_TIMEBASE_TRAP_COUNT) != 0u) {
++		os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
++	}
+ }
+ 
+ 
+diff --git a/osfmk/kern/muyu_kfeat.h b/osfmk/kern/muyu_kfeat.h
+new file mode 100644
+index 0000000..a8ccccc
+--- /dev/null
++++ b/osfmk/kern/muyu_kfeat.h
+@@ -0,0 +1,159 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Early-parsed kernel feature bitmask registry (boot-arg: muyu-kfeat=<hex>).
++ * Allows binary-search bisection of default-ON post-winW XNU changes using
++ * config.plist only (no KC rebuild required).
++ *
++ * Bits 0..8 default ON (MUYU_KFEAT_DEFAULT = 0x01ffu) to preserve current winZ2
++ * behavior unchanged. Setting muyu-kfeat=0x0 disables all 9 gated behaviors.
++ *
++ * Note: bsd/ and pexpert/ compilation units access muyu_kfeat_mask via extern
++ * declaration rather than including this header directly (matching piano_pm.h).
++ */
++#ifndef _KERN_MUYU_KFEAT_H_
++#define _KERN_MUYU_KFEAT_H_
++
++#define MUYU_KFEAT_TIMEBASE_FASTTRAP_BIT    0  /* #166 arm64-el0-timebase-fasttrap */
++#define MUYU_KFEAT_TIMEBASE_NODIV_BIT       1  /* #167 kperf-timebase-scale-no-division */
++#define MUYU_KFEAT_KTRACE_BG_BLOCK_BIT      2  /* #173 native-ktrace-bg-policy (block tailspind unless ktrace-bg=1) */
++#define MUYU_KFEAT_CONN_TG_ISOLATION_BIT    3  /* #175 arm64-connectivity-tg-isolation */
++#define MUYU_KFEAT_LOCATIOND_FIX_BIT        4  /* #176 macos-locationd-state-deadlock (unless locationd-state-fix=0) */
++#define MUYU_KFEAT_GPU_CACHE_VIEW_BIT       5  /* #170 gpucache-system-shader-cache-view (unless gpu-prime-system=0) */
++#define MUYU_KFEAT_CS_NATIVE4K_STATS_BIT    6  /* #177 cshash-native4k-stats telemetry */
++#define MUYU_KFEAT_WORK_INTERVAL_STATS_BIT  7  /* #174 xnuconfig-work-interval-counters */
++#define MUYU_KFEAT_TIMEBASE_TRAP_COUNT_BIT  8  /* #168 xnuconfig-timebase-trap-count */
++
++#define MUYU_KFEAT_TIMEBASE_FASTTRAP        (1u << MUYU_KFEAT_TIMEBASE_FASTTRAP_BIT)
++#define MUYU_KFEAT_TIMEBASE_NODIV           (1u << MUYU_KFEAT_TIMEBASE_NODIV_BIT)
++#define MUYU_KFEAT_KTRACE_BG_BLOCK          (1u << MUYU_KFEAT_KTRACE_BG_BLOCK_BIT)
++#define MUYU_KFEAT_CONN_TG_ISOLATION        (1u << MUYU_KFEAT_CONN_TG_ISOLATION_BIT)
++#define MUYU_KFEAT_LOCATIOND_FIX            (1u << MUYU_KFEAT_LOCATIOND_FIX_BIT)
++#define MUYU_KFEAT_GPU_CACHE_VIEW           (1u << MUYU_KFEAT_GPU_CACHE_VIEW_BIT)
++#define MUYU_KFEAT_CS_NATIVE4K_STATS        (1u << MUYU_KFEAT_CS_NATIVE4K_STATS_BIT)
++#define MUYU_KFEAT_WORK_INTERVAL_STATS      (1u << MUYU_KFEAT_WORK_INTERVAL_STATS_BIT)
++#define MUYU_KFEAT_TIMEBASE_TRAP_COUNT      (1u << MUYU_KFEAT_TIMEBASE_TRAP_COUNT_BIT)
++
++#define MUYU_KFEAT_KNOWN_MASK               0x01FFu
++#define MUYU_KFEAT_DEFAULT                  0x01FFu
++#define MUYU_KFEAT_WINW_EQUIV               0x0000u
++
++#ifndef __ASSEMBLER__
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++extern uint32_t muyu_kfeat_mask;
++void muyu_kfeat_init(void);
++size_t muyu_kfeat_format(char *buf, size_t len);
++
++static inline uint32_t
++muyu_kfeat_sanitize(uint32_t raw)
++{
++	return raw & MUYU_KFEAT_KNOWN_MASK;
++}
++
++static inline bool
++muyu_kfeat_is_enabled(uint32_t mask, uint32_t bit_mask)
++{
++	return (mask & (bit_mask & MUYU_KFEAT_KNOWN_MASK)) != 0u;
++}
++
++/*
++ * Parse a freestanding unsigned 32-bit feature bitmask string (hex 0x/0X,
++ * decimal, or leading-0 octal). Rejects NULL, empty strings, signs, trailing
++ * junk, and uint32 overflow, falling back to default_mask (masked to known bits).
++ */
++static inline bool
++muyu_kfeat_parse_str(const char *s, uint32_t default_mask, uint32_t *out_mask)
++{
++	const uint32_t fallback = muyu_kfeat_sanitize(default_mask);
++	if (out_mask != NULL) {
++		*out_mask = fallback;
++	}
++	if (s == NULL) {
++		return false;
++	}
++	while (*s == ' ' || *s == '\t') {
++		s++;
++	}
++	if (*s == '\0') {
++		return false;
++	}
++
++	uint32_t base = 10u;
++	bool saw_digit = false;
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
++		base = 16u;
++		s += 2;
++	} else if (s[0] == '0' && s[1] >= '0' && s[1] <= '9') {
++		base = 8u;
++		s++;
++	}
++
++	uint64_t val = 0;
++	for (; *s != '\0' && *s != ' ' && *s != '\t'; s++) {
++		uint32_t d;
++		if (*s >= '0' && *s <= '9') {
++			d = (uint32_t)(*s - '0');
++		} else if (*s >= 'a' && *s <= 'f') {
++			d = (uint32_t)(*s - 'a' + 10);
++		} else if (*s >= 'A' && *s <= 'F') {
++			d = (uint32_t)(*s - 'A' + 10);
++		} else {
++			return false;
++		}
++		if (d >= base) {
++			return false;
++		}
++		saw_digit = true;
++		val = val * base + d;
++		if (val > UINT32_MAX) {
++			return false;
++		}
++	}
++	while (*s == ' ' || *s == '\t') {
++		s++;
++	}
++	if (!saw_digit || *s != '\0') {
++		return false;
++	}
++	if (out_mask != NULL) {
++		*out_mask = muyu_kfeat_sanitize((uint32_t)val);
++	}
++	return true;
++}
++
++static inline size_t
++muyu_kfeat_format_summary_impl(
++	uint32_t mask,
++	char *buf,
++	size_t len,
++	int (*fmt_fn)(char *, size_t, const char *, ...))
++{
++	if (buf == NULL || len == 0 || fmt_fn == NULL) {
++		return 0;
++	}
++	const uint32_t m = muyu_kfeat_sanitize(mask);
++	int n = fmt_fn(buf, len,
++	    "0x%04x/0x%04x fasttrap=%u nodiv=%u ktrace_bg_blk=%u conn_tg=%u "
++	    "locd_fix=%u gpucache=%u cs_stats=%u wi_stats=%u tb_cnt=%u",
++	    m, (uint32_t)MUYU_KFEAT_KNOWN_MASK,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_TIMEBASE_FASTTRAP) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_TIMEBASE_NODIV) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_KTRACE_BG_BLOCK) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_CONN_TG_ISOLATION) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_LOCATIOND_FIX) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_GPU_CACHE_VIEW) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_CS_NATIVE4K_STATS) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_WORK_INTERVAL_STATS) ? 1u : 0u,
++	    muyu_kfeat_is_enabled(m, MUYU_KFEAT_TIMEBASE_TRAP_COUNT) ? 1u : 0u);
++	if (n < 0) {
++		buf[0] = '\0';
++		return 0;
++	}
++	return (size_t)n < len ? (size_t)n : len - 1;
++}
++
++#endif /* !__ASSEMBLER__ */
++#endif /* _KERN_MUYU_KFEAT_H_ */
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index afd888f..5f7686d 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -38,6 +38,7 @@
+ #include <kern/queue.h>
+ #include <kern/locks.h>
+ #include <kern/thread_group.h>
++#include <kern/muyu_kfeat.h>
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_rt.h>
+ 
+@@ -965,7 +966,8 @@ native_task_release_isolated_thread_group(task_t task)
+ void
+ native_task_isolate_thread_group(task_t task, const char *name)
+ {
+-	if (task == TASK_NULL || name == NULL) {
++	if (task == TASK_NULL || name == NULL ||
++	    (muyu_kfeat_mask & MUYU_KFEAT_CONN_TG_ISOLATION) == 0u) {
+ 		return;
+ 	}
+ 	struct thread_group *existing = native_task_get_isolated_thread_group(task);
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 5f68a9b..53e8dc5 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -42,6 +42,7 @@ static uint32_t pe_arm_init_timer(void *args);
+ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
+ extern uint32_t ml_timebase_scale_den_shift;            /* log2(den), or 64 when den is not a power of two */
+ extern uint64_t ml_timebase_scale_num_inverse;          /* ceil(2^64 / num), or 0 when num is 1 */
++extern void muyu_kfeat_init(void);
+ static void
+ droidvm_virtual_timebase(void)
+ {
+@@ -89,6 +90,8 @@ pe_identify_machine(boot_args * bootArgs)
+ 		return;
+ 	}
+ 
++	muyu_kfeat_init();
++
+ 	/* Clear the gPEClockFrequencyInfo struct */
+ 	bzero((void *)&gPEClockFrequencyInfo, sizeof(clock_frequency_info_t));
+ 

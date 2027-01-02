@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:00:00 +0800
+Subject: [PATCH] ir3: Read an input at a corner of the triangle
+
+A fragment shader's per-vertex input is load_input_vertex. bary.f takes its
+weights from registers, so the value at a corner is what it makes of 0 and 1.
+
+The corners are the rasterizer's. It starts at any of the three vertices, keeps
+their direction, and the choice differs from triangle to triangle: of 1024
+random ones each vertex came first in a third.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -2947,6 +2947,7 @@
+       emit_intrinsic_barycentric(ctx, intr, dst);
+       break;
+    case nir_intrinsic_load_interpolated_input:
++   case nir_intrinsic_load_input_vertex:
+    case nir_intrinsic_load_input:
+       setup_input(ctx, intr);
+       break;
+@@ -5092,6 +5093,16 @@
+       coord =
+          ir3_create_collect(&ctx->build, ir3_get_src(ctx, &intr->src[0]), 2);
+ 
++   /* The value at a corner is the interpolation at that corner's weights. */
++   if (intr->intrinsic == nir_intrinsic_load_input_vertex) {
++      const unsigned corner = nir_src_as_uint(intr->src[0]);
++      struct ir3_instruction *ij[] = {
++         create_immed(&ctx->build, fui(corner == 1)),
++         create_immed(&ctx->build, fui(corner == 2)),
++      };
++      coord = ir3_create_collect(&ctx->build, ij, 2);
++   }
++
+    compile_assert(ctx, nir_src_is_const(intr->src[coord ? 1 : 0]));
+ 
+    unsigned frac = nir_intrinsic_component(intr);

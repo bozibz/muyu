@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:28:19 +0800
+Subject: [PATCH] arm64: keep the panic string and the console before it across
+ the reset
+
+The panic report region is not kept on this tablet, and the boot chain
+rewrites the pstore console ring from its start at every boot, so a
+panic left nothing to read afterwards but the reset-cause bits.
+
+piano-panic-record=<physical address> names 126 KiB of DRAM that
+nothing else writes. First in the panic flow, before the panic actions
+and the panic log, the kernel formats the panic string and writes it,
+with the CPU, the caller and the kernel slide, as a 256-byte record
+64 times over, and notes where the console ring stood. At the panic's
+reset, with the panic log and its backtrace printed, it copies the
+console from 1 KiB before that point on, up to 6.7 KiB, 16 times over.
+Both are plain stores into memory mapped at boot, so nothing can wait
+on a lock or a mapping, and a nested panic leaves the first record in
+place.
+
+The record then gets the calls that led to the panic behind the string,
+" <- 0c347ffc 0ae5f598 ...": the return addresses above the panic's
+caller, as many as fit and eight even behind a long string, by their low
+32 bits in the kernel file. The panic log would name them, but it does
+not reach the console here. The walk takes any mapped kernel stack, so a
+panic in an interrupt has them as well, and it runs once the string is
+stored, so a stack it faults on costs only them.
+
+DRAM is not refreshed well through the reset: the console ring in the
+same region came back with about a third of its 1 bits read as 0 and
+few 0 bits read as 1, too many for a plain majority of identical
+copies. Every odd copy is therefore complemented, so a cell's decay
+toward its own level loses a bit in some copies and never in the
+others. The next boot decodes the copies, takes each bit's majority,
+checks the record's CRC, logs the result, offers the record as
+machdep.piano_last_panic and the console (to root, bytes that are not
+text read '?') as machdep.piano_last_console, and clears the copies.
+
+To measure what a reset keeps, the boot also leaves a 2 KiB canary (half
+1 bits, half 0 bits) between the records and the console, and the next
+boot offers, as machdep.piano_panic_area, the canary's 1 bits still set
+and 0 bits now set, and the 1 bits in the plain and complemented record
+copies: thousands in the plain ones mean a record was written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 1461eec..d9243f3 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -4,6 +4,7 @@
+ #include <sys/param.h>
+ #include <sys/kernel.h>
+ #include <sys/sysctl.h>
++#include <sys/kauth.h>
+ 
+ #include <machine/machine_routines.h>
+ 
+@@ -211,6 +212,60 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_last_reset,
+     0, 0, sysctl_piano_last_reset, "A",
+     "piano: how the last macOS session ended (piano-reset-cause-sdam)");
+ 
++/* piano: the previous boot's panic string, kept across the reset (piano-panic-record) */
++extern size_t piano_panic_record_format(char *buf, size_t len);
++
++static int
++sysctl_piano_last_panic SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[384];
++	size_t n = piano_panic_record_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_last_panic,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_last_panic, "A",
++    "piano: the previous boot's panic string, kept across the reset (piano-panic-record)");
++
++/* piano: what the reset kept of the panic record's area: the canary and the cleared copies the previous boot left */
++extern size_t piano_panic_area_format(char *buf, size_t len);
++
++static int
++sysctl_piano_panic_area SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[320];
++	size_t n = piano_panic_area_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_panic_area,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_panic_area, "A",
++    "piano: what the last reset kept of the panic record's area (piano-panic-record)");
++
++/* piano: the console output from just before the previous boot's panic to its reset, kept across the reset with the record */
++extern const char *piano_panic_console(uint32_t *len);
++
++static int
++sysctl_piano_last_console SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	uint32_t len = 0;
++	const char *text = piano_panic_console(&len);
++	return SYSCTL_OUT(req, text, len + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_last_console,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_last_console, "A",
++    "piano: the console output from just before the previous boot's panic to its reset, '?' for bytes that are not text (root)");
++
+ /*
+  * piano: a deliberate panic, so what a panic leaves behind on the tablet (the reset-cause byte, the panic record, the
+  * panic flow's own reset) is checked against one known to have happened. Reads 1 when the boot argument piano-panic-test=1 armed it; writing
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 3f17969..dee7556 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -977,6 +977,7 @@ ml_read_psci_conduit(void)
+ #include "piano_halt_policy.h"
+ #include "piano_orderly_policy.h"
+ #include "piano_reset_cause.h"
++#include "piano_panic_record.h"
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1406,6 +1407,185 @@ piano_reset_cause_init(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_cause_init);
+ 
++/*
++ * The panic string kept across the reset (piano_panic_record.h) at piano-panic-record=<physical address> (board.toml [reset]:
++ * in Linux's ramoops dmesg zone 1, past the header Linux rewrites; absent or 0: off). The boot votes the copies into
++ * machdep.piano_last_panic, measures what the reset kept into machdep.piano_panic_area, and clears them; the panic flow writes
++ * them first thing (kern/debug.c, piano_panic_record_write), plain stores into memory mapped at boot, so nothing there can wait on
++ * a lock or a mapping.
++ */
++extern int vsnprintf(char *, size_t, const char *, va_list);   /* osfmk/kern/printf.c, as kern/debug.c declares it */
++static volatile uint8_t *piano_panic_area;
++static struct piano_panic_record piano_panic_last;
++static uint32_t piano_panic_last_undecided;
++static int piano_panic_last_state;              /* 0 no record, 1 intact, 2 the vote left the CRC wrong */
++static struct piano_panic_retention piano_panic_kept;
++static bool piano_panic_written, piano_panic_console_saved;
++static uint64_t piano_panic_console_mark = UINT64_MAX;
++/* The previous boot's console copy as voted, and at a panic the scratch for this boot's */
++static char piano_panic_console_text[PIANO_PANIC_CONSOLE_BYTES - 8 + 1];
++static uint32_t piano_panic_console_len, piano_panic_console_odd, piano_panic_console_undecided;
++
++void
++piano_panic_record_write(unsigned long caller, const char *fmt, va_list *args)
++{
++	volatile uint8_t *area = piano_panic_area;
++	if (area == NULL || fmt == NULL || os_atomic_xchg(&piano_panic_written, true, relaxed)) {
++		return;   /* off, or a nested panic: the first one's record stays */
++	}
++	piano_panic_console_mark = console_pstore_mark();
++	char text[PIANO_PANIC_TEXT];
++	int n;
++	if (args != NULL) {
++		va_list ap;
++		va_copy(ap, *args);
++		n = vsnprintf(text, sizeof(text), fmt, ap);
++		va_end(ap);
++	} else {
++		n = snprintf(text, sizeof(text), "%s", fmt);
++	}
++	const size_t len = n < 0 ? 0 : (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1;
++	struct piano_panic_record rec;
++	piano_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, len);
++	piano_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++	/*
++	 * The calls that led here, now that the string is safe: a damaged stack can fault. backtrace() does not walk the interrupt stack.
++	 */
++	uintptr_t pcs[40];
++	unsigned int calls = 0;
++	for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) && VM_KERNEL_ADDRESS(fp) &&
++	    ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp)); fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++		pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++	}
++	const size_t whole = piano_panic_trace(text, len, pcs, calls, caller, vm_kernel_slide);
++	piano_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, whole);
++	piano_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++}
++
++/*
++ * At the panic's reset (piano_pe_halt_restart): the console from PIANO_PANIC_CONSOLE_BEFORE bytes before the panic began on, the
++ * panic log and its backtrace among it, PIANO_PANIC_CONSOLE_COPIES times after the canary. Plain reads of the pstore ring and
++ * stores into memory mapped at boot.
++ */
++static void
++piano_panic_console_save(void)
++{
++	volatile uint8_t *area = piano_panic_area;
++	if (area == NULL || os_atomic_xchg(&piano_panic_console_saved, true, relaxed)) {
++		return;
++	}
++	uint8_t *data = (uint8_t *)piano_panic_console_text;
++	const uint32_t head[2] = {PIANO_PANIC_CONSOLE_MAGIC, console_pstore_copy_since((volatile uint8_t *)data,
++		                          PIANO_PANIC_CONSOLE_BYTES - 8, piano_panic_console_mark, PIANO_PANIC_CONSOLE_BEFORE)};
++	for (unsigned c = 0; c < PIANO_PANIC_CONSOLE_COPIES; c++) {
++		volatile uint8_t *copy = area + PIANO_PANIC_CONSOLE_AT + c * PIANO_PANIC_CONSOLE_BYTES;
++		for (size_t i = 0; i < sizeof(head); i++) {
++			copy[i] = piano_panic_encode(c, ((const uint8_t *)head)[i]);
++		}
++		for (uint32_t i = 0; i < head[1]; i++) {
++			copy[8 + i] = piano_panic_encode(c, data[i]);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++}
++
++const char *
++piano_panic_console(uint32_t *len)
++{
++	*len = piano_panic_console_len;
++	return piano_panic_console_text;
++}
++
++size_t
++piano_panic_record_format(char *buf, size_t len)
++{
++	const struct piano_panic_record *r = &piano_panic_last;
++	int n;
++	if (piano_panic_area == NULL) {
++		n = snprintf(buf, len, "off (piano-panic-record)");
++	} else if (piano_panic_last_state == 0) {
++		n = snprintf(buf, len, "none: the previous boot left no panic record");
++	} else {
++		n = snprintf(buf, len, "%s, %u bits undecided: cpu %u caller %#llx (%#llx in the kernel file): %s",
++		    piano_panic_last_state == 1 ? "intact" : "damaged (the CRC does not match after the vote)", piano_panic_last_undecided,
++		    r->cpu, r->caller, r->caller - r->slide, r->text);
++	}
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
++
++/* What the reset kept of the area: the canary, and the 1 bits in the plain and the complemented record copies, whose cleared state
++ * is all 0 and all 1 (a written record leaves thousands of 1 bits in the plain copies), and the console copy's vote. */
++size_t
++piano_panic_area_format(char *buf, size_t len)
++{
++	const struct piano_panic_retention *k = &piano_panic_kept;
++	int n = piano_panic_area == NULL ? snprintf(buf, len, "off (piano-panic-record)") :
++	    snprintf(buf, len, "canary: %u of %u 1 bits kept, %u of %u 0 bits read 1; record copies: %u of %u bits read 1 in the plain "
++	    "ones, %u of %u in the complemented ones; console: %u bytes, %u bits undecided", k->ones_kept, k->ones, k->zeros_set, k->zeros,
++	    k->plain_ones, k->copy_bits, k->complement_ones, k->copy_bits, piano_panic_console_len, piano_panic_console_undecided);
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
++
++static void
++piano_panic_record_init(void)
++{
++	uint64_t base = 0;
++	if (!PE_parse_boot_argn("piano-panic-record", &base, sizeof(base)) || base == 0 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;
++	}
++	const vm_offset_t offset = base & PAGE_MASK;
++	const vm_offset_t va = ml_io_map(base - offset, round_page(PIANO_PANIC_AREA + offset));
++	if (va == 0) {
++		printf("piano-panic-record: %#llx does not map: off\n", base);
++		return;
++	}
++	volatile uint8_t *area = (volatile uint8_t *)(va + offset);
++	piano_panic_retention(area, &piano_panic_kept);
++	const bool intact = piano_panic_record_vote(area, &piano_panic_last, &piano_panic_last_undecided);
++	piano_panic_last_state = intact ? 1 : piano_panic_last.magic == PIANO_PANIC_MAGIC ? 2 : 0;
++	/* The console copies: voted, cut to their length, bytes that are not text read '?' */
++	uint32_t head[2];   /* struct piano_panic_console's magic and len: the data goes straight to the static text */
++	(void)piano_panic_vote(area + PIANO_PANIC_CONSOLE_AT, PIANO_PANIC_CONSOLE_BYTES, PIANO_PANIC_CONSOLE_COPIES, sizeof(head),
++	    (uint8_t *)head);
++	if (head[0] == PIANO_PANIC_CONSOLE_MAGIC) {
++		const uint32_t n = head[1] < PIANO_PANIC_CONSOLE_BYTES - 8 ? head[1] : PIANO_PANIC_CONSOLE_BYTES - 8;
++		piano_panic_console_undecided = piano_panic_vote(area + PIANO_PANIC_CONSOLE_AT + 8, PIANO_PANIC_CONSOLE_BYTES,
++		    PIANO_PANIC_CONSOLE_COPIES, n, (uint8_t *)piano_panic_console_text);
++		for (uint32_t i = 0; i < n; i++) {
++			const char ch = piano_panic_console_text[i];
++			if (!((ch >= 0x20 && ch <= 0x7e) || ch == '\n' || ch == '\t' || ch == '\r')) {
++				piano_panic_console_text[i] = '?';
++				piano_panic_console_odd++;
++			}
++		}
++		piano_panic_console_len = n;
++	}
++	piano_panic_console_text[piano_panic_console_len] = 0;
++	/* Cleared: a record of zeros, the canary, and console copies of zeros (each in its copy's encoding) */
++	const struct piano_panic_record zero = {0};
++	piano_panic_record_store(area, &zero);
++	for (uint32_t i = 0; i < PIANO_PANIC_CANARY_BYTES; i++) {
++		area[PIANO_PANIC_CANARY_AT + i] = i < PIANO_PANIC_CANARY_BYTES / 2 ? 0xff : 0x00;
++	}
++	for (unsigned c = 0; c < PIANO_PANIC_CONSOLE_COPIES; c++) {
++		for (uint32_t i = 0; i < PIANO_PANIC_CONSOLE_BYTES; i++) {
++			area[PIANO_PANIC_CONSOLE_AT + c * PIANO_PANIC_CONSOLE_BYTES + i] = piano_panic_encode(c, 0);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	piano_panic_area = area;
++	char line[400];
++	piano_panic_record_format(line, sizeof(line));
++	printf("piano-panic-record: the previous boot's panic: %s\n", line);
++	piano_panic_area_format(line, sizeof(line));
++	printf("piano-panic-record: what the reset kept: %s\n", line);
++	printf("piano-panic-record: the console before its reset: %u bytes, %u of them not text (machdep.piano_last_console)\n",
++	    piano_panic_console_len, piano_panic_console_odd);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_panic_record_init);
++
+ static int
+ piano_set_restart_reason(uint8_t reason, const char *who)
+ {
+@@ -1581,6 +1748,9 @@ piano_pe_halt_restart(unsigned int type)
+ 	const char *name = fn == PIANO_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
+ 	piano_reset_cause_set(panic_active() ? PIANO_RESET_PANIC : fn == PIANO_PSCI_SYSTEM_RESET ? PIANO_RESET_RESTART :
+ 	    PIANO_RESET_POWER_OFF);
++	if (panic_active()) {
++		piano_panic_console_save();   /* the panic log is in the console by now */
++	}
+ 	piano_restart_begin("PE_halt_restart", 0);
+ 	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
+ 	    piano_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
+diff --git a/osfmk/arm64/piano_panic_record.h b/osfmk/arm64/piano_panic_record.h
+new file mode 100644
+index 0000000..aa37c1e
+--- /dev/null
++++ b/osfmk/arm64/piano_panic_record.h
+@@ -0,0 +1,221 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * The panic string kept across the reset (osfmk/arm64/machine_routines.c, piano-panic-record=<physical address>): written in the
++ * panic flow before anything else may hang, the console output from just before the panic added at the panic's reset, both read
++ * and cleared by the next macOS boot.
++ *
++ * DRAM does not keep its bits well through this board's reset: across one, the console ring in the same ramoops region came back
++ * with about a third of its 1 bits read as 0 and few 0 bits read as 1. So every odd copy is complemented: a cell decays toward its
++ * own level whatever was written, so where a plain copy lost a bit the complemented ones still say what was written, whichever
++ * way the cells decay: a bit is lost only when nearly every copy that held it at the decaying level lost it. The next boot decodes
++ * each copy (complementing back the odd ones) and takes the majority of each bit; a bit split evenly is undecided. The record's
++ * CRC says whether the vote restored it. A canary between the records and the console (half 1 bits, half 0 bits, written at
++ * every boot) measures what the reset kept. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef PIANO_PANIC_RECORD_H
++#define PIANO_PANIC_RECORD_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PIANO_PANIC_MAGIC       0x434e4150u     /* "PANC" */
++#define PIANO_PANIC_COPIES      64u
++#define PIANO_PANIC_TEXT        224u
++
++struct piano_panic_record {
++	uint32_t magic;
++	uint32_t crc;                   /* CRC-32 (zlib's) of the bytes from cpu on */
++	uint32_t cpu;
++	uint32_t len;                   /* bytes of text, at most PIANO_PANIC_TEXT - 1 */
++	uint64_t caller;                /* the panic's caller, as the panic log prints it */
++	uint64_t slide;                 /* the kernel's slide: caller - slide is the address in the kernel file */
++	char text[PIANO_PANIC_TEXT];    /* "panic(cpu N caller 0x...): " is not repeated: the panic string itself */
++};
++_Static_assert(sizeof(struct piano_panic_record) == 256, "one record is 256 bytes");
++
++/* Half 0xff, half 0x00 */
++#define PIANO_PANIC_CANARY_AT      (PIANO_PANIC_COPIES * 256u)
++#define PIANO_PANIC_CANARY_BYTES   2048u
++
++/* The console output from just before the panic on, after the canary: PIANO_PANIC_CONSOLE_COPIES copies of this. */
++#define PIANO_PANIC_CONSOLE_MAGIC  0x534e4f43u  /* "CONS" */
++#define PIANO_PANIC_CONSOLE_AT     (PIANO_PANIC_CANARY_AT + PIANO_PANIC_CANARY_BYTES)
++#define PIANO_PANIC_CONSOLE_COPIES 16u
++#define PIANO_PANIC_CONSOLE_BYTES  6912u
++#define PIANO_PANIC_CONSOLE_BEFORE 1024u        /* bytes of console kept from before the panic began */
++struct piano_panic_console {
++	uint32_t magic;
++	uint32_t len;                   /* bytes of data, oldest first */
++	uint8_t data[PIANO_PANIC_CONSOLE_BYTES - 8];
++};
++_Static_assert(sizeof(struct piano_panic_console) == PIANO_PANIC_CONSOLE_BYTES, "one console copy");
++#define PIANO_PANIC_AREA        (PIANO_PANIC_CONSOLE_AT + PIANO_PANIC_CONSOLE_COPIES * PIANO_PANIC_CONSOLE_BYTES)
++/* Linux's ramoops dmesg zone 1 past the first 0x100 bytes, where its header is (board.toml [reset] panic_record_offset). */
++_Static_assert(PIANO_PANIC_AREA <= 0x20000u - 0x100u, "the area fits the zone");
++
++/* What copy C holds of byte B: odd copies are complemented. */
++static inline uint8_t
++piano_panic_encode(unsigned c, uint8_t b)
++{
++	return (uint8_t)((c & 1u) ? ~b : b);
++}
++
++/* OUT as N bytes voted bit by bit from NCOPIES copies STRIDE bytes apart, each decoded first (the majority; a bit split evenly
++ * reads 0). Returns the bits split evenly. */
++static inline uint32_t
++piano_panic_vote(const volatile uint8_t *copies, size_t stride, unsigned ncopies, size_t n, uint8_t *out)
++{
++	uint32_t undecided = 0;
++	for (size_t i = 0; i < n; i++) {
++		unsigned ones[8] = {0};
++		for (unsigned c = 0; c < ncopies; c++) {
++			const uint8_t byte = piano_panic_encode(c, copies[c * stride + i]);
++			for (int b = 0; b < 8; b++) {
++				ones[b] += (byte >> b) & 1u;
++			}
++		}
++		uint8_t byte = 0;
++		for (int b = 0; b < 8; b++) {
++			byte |= (uint8_t)((ones[b] * 2 > ncopies) << b);
++			undecided += ones[b] * 2 == ncopies;
++		}
++		out[i] = byte;
++	}
++	return undecided;
++}
++
++/* The 1 bits in N bytes. */
++static inline uint32_t
++piano_panic_ones(const volatile uint8_t *p, size_t n)
++{
++	uint32_t ones = 0;
++	for (size_t i = 0; i < n; i++) {
++		ones += (uint32_t)__builtin_popcount(p[i]);
++	}
++	return ones;
++}
++
++/* What the reset kept, from the canary and the cleared copies the previous boot left: the 1 bits still 1 and the 0 bits that read
++ * 1 now, each of their count; and the 1 bits the plain and the complemented record copies hold. */
++struct piano_panic_retention {
++	uint32_t ones_kept, ones;
++	uint32_t zeros_set, zeros;
++	uint32_t plain_ones, complement_ones, copy_bits;
++};
++
++static inline void
++piano_panic_retention(const volatile uint8_t *area, struct piano_panic_retention *r)
++{
++	const volatile uint8_t *canary = area + PIANO_PANIC_CANARY_AT;
++	r->ones = r->zeros = PIANO_PANIC_CANARY_BYTES / 2 * 8;
++	r->ones_kept = piano_panic_ones(canary, PIANO_PANIC_CANARY_BYTES / 2);
++	r->zeros_set = piano_panic_ones(canary + PIANO_PANIC_CANARY_BYTES / 2, PIANO_PANIC_CANARY_BYTES / 2);
++	r->plain_ones = r->complement_ones = 0;
++	for (unsigned c = 0; c < PIANO_PANIC_COPIES; c++) {
++		const uint32_t ones = piano_panic_ones(area + c * 256u, 256u);
++		if (c & 1u) {
++			r->complement_ones += ones;
++		} else {
++			r->plain_ones += ones;
++		}
++	}
++	r->copy_bits = PIANO_PANIC_COPIES / 2 * 256u * 8;
++}
++
++static inline uint32_t
++piano_panic_crc32(const uint8_t *p, size_t n)
++{
++	uint32_t crc = 0xffffffffu;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= p[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++		}
++	}
++	return ~crc;
++}
++
++/* REC ready to write: TEXT (LEN bytes, cut to fit and NUL-terminated), the fields and the CRC. */
++static inline void
++piano_panic_record_fill(struct piano_panic_record *rec, uint32_t cpu, uint64_t caller, uint64_t slide, const char *text, size_t len)
++{
++	uint8_t *raw = (uint8_t *)rec;
++	for (size_t i = 0; i < sizeof(*rec); i++) {
++		raw[i] = 0;
++	}
++	len = len < PIANO_PANIC_TEXT - 1 ? len : PIANO_PANIC_TEXT - 1;
++	for (size_t i = 0; i < len; i++) {
++		rec->text[i] = text[i];
++	}
++	rec->magic = PIANO_PANIC_MAGIC;
++	rec->cpu = cpu;
++	rec->len = (uint32_t)len;
++	rec->caller = caller;
++	rec->slide = slide;
++	rec->crc = piano_panic_crc32(raw + 8, sizeof(*rec) - 8);
++}
++
++/*
++ * TEXT (LEN bytes, in PIANO_PANIC_TEXT) with the calls that led to the panic behind it: " <- 0c347ffc 0ae5f598 ...", each return
++ * address's low 32 bits in the kernel file, where the others are 0xfffffff0. PCS: N of them, the newest first; up to CALLER they are
++ * the panic's own and left out. A long text is cut for PIANO_PANIC_TRACE of them. Returns the new length.
++ */
++#define PIANO_PANIC_TRACE       8u
++static inline size_t
++piano_panic_trace(char *text, size_t len, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	const size_t arrow = 3, one = 9, count = n - first < PIANO_PANIC_TRACE ? n - first : PIANO_PANIC_TRACE;
++	const size_t cut = PIANO_PANIC_TEXT - 1 - arrow - count * one;
++	if (count == 0) {
++		return len;
++	}
++	len = len < cut ? len : cut;
++	for (size_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (; first < n && len + one < PIANO_PANIC_TEXT; first++) {
++		const uint32_t pc = (uint32_t)(pcs[first] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	return len;
++}
++
++/* REC's copies into AREA: an all-zero REC is what the boot leaves, which reads as no record. */
++static inline void
++piano_panic_record_store(volatile uint8_t *area, const struct piano_panic_record *rec)
++{
++	const uint8_t *raw = (const uint8_t *)rec;
++	for (unsigned c = 0; c < PIANO_PANIC_COPIES; c++) {
++		for (size_t i = 0; i < sizeof(*rec); i++) {
++			area[c * sizeof(*rec) + i] = piano_panic_encode(c, raw[i]);
++		}
++	}
++}
++
++/*
++ * The record as the copies in AREA vote it; *UNDECIDED counts the bits split evenly. Returns whether it is a record (the magic)
++ * the vote restored (the CRC).
++ */
++static inline bool
++piano_panic_record_vote(const volatile uint8_t *area, struct piano_panic_record *rec, uint32_t *undecided)
++{
++	uint8_t *raw = (uint8_t *)rec;
++	*undecided = piano_panic_vote(area, sizeof(*rec), PIANO_PANIC_COPIES, sizeof(*rec), raw);
++	const bool intact = rec->magic == PIANO_PANIC_MAGIC && rec->crc == piano_panic_crc32(raw + 8, sizeof(*rec) - 8);
++	rec->text[PIANO_PANIC_TEXT - 1] = 0;   /* a damaged record still reads as a string */
++	if (rec->len >= PIANO_PANIC_TEXT) {
++		rec->len = PIANO_PANIC_TEXT - 1;
++	}
++	return intact;
++}
++
++#endif /* PIANO_PANIC_RECORD_H */
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index f8be47b..97fab3d 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -11,6 +11,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stddef.h>
++#include <stdarg.h>
+ 
+ #ifdef MACH_KERNEL_PRIVATE
+ #include <arm/cpu_data_internal.h>
+@@ -97,6 +98,11 @@ int piano_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
+ /* How the last session ended (piano_reset_cause.h): a reset path's cause just before its reset; machdep.piano_last_reset. */
+ void piano_reset_cause_set(uint8_t cause);
+ size_t piano_reset_cause_format(char *buf, size_t len);
++/* The panic string kept across the reset (piano-panic-record): written from the panic flow, read into a line for the sysctl. */
++void piano_panic_record_write(unsigned long caller, const char *fmt, va_list *args);
++size_t piano_panic_record_format(char *buf, size_t len);
++size_t piano_panic_area_format(char *buf, size_t len);
++const char *piano_panic_console(uint32_t *len);
+ __END_DECLS
+ 
+ #define PIANO_WAKE_NONE         0
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 32c36f6..fa17f99 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -536,6 +536,7 @@ static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
+ static uint32_t console_pstore_early_len;
+ static bool console_pstore_wanted = true;
+ static bool console_pstore_busy;
++static uint64_t console_pstore_total;         /* bytes appended since boot: console_pstore_mark */
+ #if __arm64__
+ static volatile const uint32_t *panel_reset_regs;
+ #endif
+@@ -564,6 +565,7 @@ console_pstore_append(const char *str, uint32_t len)
+ 	buf->size = MIN(buf->size + len, cap);
+ 	buf->start = pos;
+ 	__builtin_arm_dsb(0xf);
++	console_pstore_total += len;
+ }
+ 
+ static void
+@@ -619,6 +621,43 @@ console_report_panel_reset(const char *phase)
+ }
+ #endif
+ 
++/*
++ * The pstore console ring's bytes the panic flow keeps across the reset (osfmk/arm64/machine_routines.c), since the boot chain
++ * rewrites this ring from its start at every boot. console_pstore_mark names the point the panic began; console_pstore_copy_since
++ * copies into DST, oldest first, the ring from BEFORE bytes ahead of MARK on, at most CAP bytes (the newest dropped), or without a
++ * mark the last CAP bytes. 0 without the ring.
++ */
++uint64_t
++console_pstore_mark(void)
++{
++	return console_pstore != NULL ? console_pstore_total : UINT64_MAX;
++}
++
++uint32_t
++console_pstore_copy_since(volatile uint8_t *dst, uint32_t cap, uint64_t mark, uint32_t before)
++{
++	volatile struct pstore_buffer *buf = console_pstore;
++	if (buf == NULL) {
++		return 0;
++	}
++	const uint32_t ring = console_pstore_cap, size = buf->size, start = buf->start;
++	if (size > ring || start > ring || (size < ring && start != size)) {
++		return 0;
++	}
++	const uint64_t total = console_pstore_total;
++	uint64_t want = mark <= total ? total - mark + before : cap;
++	want = want < size ? want : size;
++	const uint32_t n = want < cap ? (uint32_t)want : cap;
++	uint32_t pos = (uint32_t)((start + ring - want) % ring);
++	for (uint32_t i = 0; i < n; i++) {
++		dst[i] = buf->data[pos];
++		if (++pos == ring) {
++			pos = 0;
++		}
++	}
++	return n;
++}
++
+ void
+ console_pstore_init(void)
+ {
+diff --git a/osfmk/console/serial_protos.h b/osfmk/console/serial_protos.h
+index 220c130..026d583 100644
+--- a/osfmk/console/serial_protos.h
++++ b/osfmk/console/serial_protos.h
+@@ -88,6 +88,8 @@ extern bool enable_dklog_serial_output;
+ 
+ void console_init(void);
+ void console_pstore_init(void);
++uint64_t console_pstore_mark(void);
++uint32_t console_pstore_copy_since(volatile uint8_t *dst, uint32_t cap, uint64_t mark, uint32_t before);
+ #if __arm64__
+ void console_dump_boot_framebuffer(void);
+ #endif
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 7b56e47..a9fa87c 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -266,6 +266,7 @@ va_list *debugger_panic_args = NULL;
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ #include <arm64/piano_reset_cause.h>
+ extern void piano_reset_cause_set(uint8_t cause);
++extern void piano_panic_record_write(unsigned long caller, const char *fmt, va_list *args);
+ #endif
+ void *debugger_panic_data = NULL;
+ uint64_t debugger_panic_options = 0;
+@@ -1487,6 +1488,12 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ 		/* First, before the panic actions and the panic log, either of which may hang: the next boot learns it was a panic. */
+ 		piano_reset_cause_set(PIANO_RESET_PANIC);
++		/* And the panic string, kept across the reset (osfmk/arm64/machine_routines.c), before _doprnt consumes its arguments */
++		if (debugger_current_op == DBOP_PANIC) {
++			piano_panic_record_write(debugger_panic_caller, debugger_panic_str, debugger_panic_args);
++		} else {
++			piano_panic_record_write(0, debugger_message, NULL);
++		}
+ #endif
+ 		/* if this is a force-reset panic then capture a log and reboot immediately. */
+ 		if (debugger_panic_options & DEBUGGER_OPTION_PANICLOGANDREBOOT) {

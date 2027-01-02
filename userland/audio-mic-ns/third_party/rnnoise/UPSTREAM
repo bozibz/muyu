@@ -1,0 +1,32 @@
+RNNoise, vendored for package/PianoMicNS ("Mic (noise reduced)").
+
+Upstream: https://github.com/xiph/rnnoise
+Tag:      v0.1.1
+Commit:   6cbfd53eb348a8d394e0757b4025c6ded34eb2b6 ("use rnn_ prefix for non-exported symbols")
+Licence:  BSD-3-Clause (COPYING: Mozilla, Jean-Marc Valin, Xiph.Org Foundation, Mark Borgerding)
+
+Taken from upstream (original sha256 below): COPYING, AUTHORS, README, include/rnnoise.h, and from src/: denoise.c, rnn.c, rnn_data.c
+(the model's weights as the project publishes them), pitch.c, kiss_fft.c, celt_lpc.c and their headers. Not taken: rnn_reader.c
+(models from a file), the training tools (training/, src/rnn_train.py, src/compile.sh), the autotools files, examples/, doc/.
+Local changes in denoise.c and kiss_fft.c propagate allocation failure during setup so the driver can fall back to passthrough.
+denoise.c and rnnoise.h also provide an allocation-free reset for a discontinuity in the tap.
+  e2f59ff41d9d03adc3dcf3deff170f8c8cf4a6eb4a9b174762a7656d23200ffa  COPYING
+  348b0956050157b718a11e1464633619b709b19b45172f336cef2205aa0cec63  AUTHORS
+  ab97c68d2b59aeca4ccc7df2be1a4d2af03ebaa9ec5e51aca93b8d12233069db  README
+  9d6c8bd5607d1795b870b2a094ee2ad08cc239cae0c0c584a701a809811156f6  include/rnnoise.h
+  0214dfe2aabb3b81d88fe814b8253fc2ec6da12bbbc98e08c1011a5bd60e3b29  src/_kiss_fft_guts.h
+  1686a3ca5817bb7d99049a1801c6ab3a7e91a5d0a6804b1c1cafb36e5eeb62f8  src/arch.h
+  3ad2508b5110e2a2633977a6577a87862ad8f15df88edba36b1f4f2fabf9ff6a  src/celt_lpc.c
+  2190d9bd519c4528770a28fb0e8b599eb195782fb5dcd91378eb92e3ca7d5148  src/celt_lpc.h
+  fa6069db8f7fd18d79d5bea55cded6f9019570b2886908323270d07225c7c0ce  src/common.h
+  b56b222b3db7533e0d844531b80c4f9c62f2c3a534a59e2d83e447b722bb6231  src/denoise.c
+  0db4a5555a6b9cf249d44671c07081836dd72a8011b908b8701abd37de703b5a  src/kiss_fft.c
+  ab292aa012ca5a78f7550a5b1d653a240adfcec65f943941bd2ee88a334f669f  src/kiss_fft.h
+  e2c1075e26567b8d57706d2f0042e36d5d440721fc3fd27a6fce9f0fc8a31557  src/opus_types.h
+  72523f1c918146a2b4fd0db906ebefd280c04d64d4a3fba991aa64f686315c68  src/pitch.c
+  e2f062636f9730343a64accdc8e703be616ddcc22c5c65155f92e4318c0953c0  src/pitch.h
+  7b90ed18f065a34597d80b4c00e140a7c5eb6380ef8c9c6bf265384c944ae708  src/rnn_data.c
+  e756aad79f6f0710cd1fa4abfd9db3da693e92ac3a3a90051e2c969578452653  src/rnn_data.h
+  c6c343a607490996501fad948a7ef651b9a0c570a9b214b0901c63b226169dbb  src/rnn.c
+  7c2bcf38a81080feeb7b718eed41517afd44e446a44772121e1b156516dcdf28  src/rnn.h
+  835fcdf08d5b92e249fbe9ba6cdd9758688a5fdf134efb9da0e42989e8c18b8a  src/tansig_table.h

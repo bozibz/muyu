@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/xiph/rnnoise"
+commit = "6cbfd53eb348a8d394e0757b4025c6ded34eb2b6"
+license = "BSD-2-Clause-Patent AND BSD-3-Clause"
+component = "userland/audio-mic-ns (Mic noise-reduction AudioServerPlugIn)"
+notes = "AudioServerPlugIn skeleton adapted from UniXNU-sheng hal/ShengAudioPlugIn.c (BSD-2-Clause-Patent, 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af); RNNoise v0.1.1 vendored in third_party/rnnoise (BSD-3-Clause, 6cbfd53eb348a8d394e0757b4025c6ded34eb2b6); AudioTap.h, PianoAudioTap.cpp, MicNsCore.{h,c}, and tests/*.c are clean-room BSD-2-Clause-Patent implementations."

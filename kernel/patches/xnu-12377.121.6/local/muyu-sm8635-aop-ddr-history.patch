@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: distinguish prior AOP DDR records from new park events
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1276,6 +1276,9 @@
+ 	uint32_t scans, known, new_rows, full, torn, outside, saved, lost, max_cost;
+ 	bool valid;
+ 	struct { uint32_t time, tag, value; } events[PIANO_AOP_LIMIT];
++	/* Recognized pre-park records only. These are never window deltas. */
++	struct { uint32_t time, slot, tag, value; } prior[PIANO_AOP_ROWS];
++	uint32_t prior_count;
+ };
+ static struct piano_aop_log piano_power_events;
+ static const volatile uint32_t *piano_aop7;
+@@ -1338,6 +1341,13 @@
+ 		s->stamp[i] = t;
+ 		if (baseline) {
+ 			s->known += tag < PIANO_AOP_TAGS;
++			if (tag < 6u && s->prior_count < PIANO_AOP_ROWS) {
++				unsigned n = s->prior_count++;
++				s->prior[n].time = t;
++				s->prior[n].slot = i;
++				s->prior[n].tag = tag;
++				s->prior[n].value = arg;
++			}
+ 			continue;
+ 		}
+ 		++changed;
+@@ -1556,6 +1566,13 @@
+ 	piano_votes_append(used, line);
+ 	if (!s->valid) {
+ 		return;
++	}
++	(void)snprintf(line, sizeof(line), "aop7-prior %u", s->prior_count);
++	piano_votes_append(used, line);
++	for (unsigned i = 0; i < s->prior_count; ++i) {
++		(void)snprintf(line, sizeof(line), "aop7-old %u %u %u %#x",
++		    s->prior[i].slot, s->prior[i].time, s->prior[i].tag, s->prior[i].value);
++		piano_votes_append(used, line);
+ 	}
+ 	for (unsigned i = 0; i < PIANO_AOP_TAGS; ++i) {
+ 		if (s->counts[i]) {

@@ -1,0 +1,18 @@
+# Third-Party Notices for `userland/audio-mic-ns`
+
+All newly written / clean-room reimplemented files in `userland/audio-mic-ns/`
+(`MicNsCore.{h,c}`, `tests/*.c`, `build.sh`, `ORIGIN.toml`) and
+`drivers/board/muyu/audio/output/{AudioTap.h,PianoAudioTap.cpp}` are licensed
+under `BSD-2-Clause-Patent`.
+
+Third-party components included or referenced:
+
+- **RNNoise v0.1.1** (`third_party/rnnoise/`), `BSD-3-Clause`:
+  Upstream: https://github.com/xiph/rnnoise (commit `6cbfd53eb348a8d394e0757b4025c6ded34eb2b6`).
+  Copyright (c) 2017, Mozilla; Copyright (c) 2007-2017, Jean-Marc Valin;
+  Copyright (c) 2005-2017, Xiph.Org Foundation; Copyright (c) 2003-2004, Mark Borgerding.
+  Full license text: `third_party/rnnoise/COPYING`.
+  *(Integrator note: add RNNoise v0.1.1 `BSD-3-Clause` attribution to the repository root `NOTICE` during Phase 2 integration.)*
+
+- **UniXNU-sheng** (`hal/ShengAudioPlugIn.c`, commit `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af`), `BSD-2-Clause-Patent`:
+  Copyright (c) 2026, UniXNU contributors. AudioServerPlugIn skeleton used by `PianoMicNS.c`.

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Ported from UniXNU/scripts/build-boot-runtime.py (484b8a6c688ff05271750ee98a81ebfb4a422453). -->
+<plist version="1.0">
+<dict>
+	<key>AVConfBasedMirroringReceiverAllowAllDevices</key>
+	<false/>
+	<key>AVConfBasedMirroringSenderAllowAllDevices</key>
+	<false/>
+	<key>receiverSupports444</key>
+	<false/>
+</dict>
+</plist>

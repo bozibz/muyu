@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:01:23 +0800
+Subject: [PATCH] tu: Draw line loops
+
+The hardware has a primitive type for them, which freedreno's Gallium driver
+uses for OpenGL. Vulkan has no such topology; let a driver built on Turnip set
+one past Vulkan's last.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 1 +
+ src/freedreno/vulkan/tu_util.h        | 7 +++++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1424,6 +1424,7 @@ tu6_update_msaa_disable(struct tu_cmd_buffer *cmd)
+       topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+       topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+       topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
++      topology == TU_PRIMITIVE_TOPOLOGY_LINE_LOOP ||
+       (topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
+        cmd->state.shaders[MESA_SHADER_TESS_EVAL] &&
+        cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant &&
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -216,6 +216,7 @@ tu6_primtype_line(enum pc_di_primtype type)
+     case DI_PT_LINESTRIP:
+     case DI_PT_LINE_ADJ:
+     case DI_PT_LINESTRIP_ADJ:
++    case DI_PT_LINELOOP:
+        return true;
+     default:
+        return false;
+@@ -228,6 +229,11 @@ tu6_primtype_patches(enum pc_di_primtype type)
+    return type >= DI_PT_PATCHES0 && type <= DI_PT_PATCHES31;
+ }
+ 
++/* What Vulkan has no name for: a line strip that ends where it began. Set like
++ * any other with vkCmdSetPrimitiveTopology().
++ */
++#define TU_PRIMITIVE_TOPOLOGY_LINE_LOOP ((VkPrimitiveTopology) 11)
++
+ static inline enum pc_di_primtype
+ tu6_primtype(VkPrimitiveTopology topology)
+ {
+@@ -244,6 +250,7 @@ tu6_primtype(VkPrimitiveTopology topology)
+       [VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY] = DI_PT_TRISTRIP_ADJ,
+       /* Return PATCH0 and update in tu_pipeline_builder_parse_tessellation */
+       [VK_PRIMITIVE_TOPOLOGY_PATCH_LIST]                    = DI_PT_PATCHES0,
++      [TU_PRIMITIVE_TOPOLOGY_LINE_LOOP]                     = DI_PT_LINELOOP,
+    };
+    assert(topology < ARRAY_SIZE(lookup));
+    return lookup[topology];

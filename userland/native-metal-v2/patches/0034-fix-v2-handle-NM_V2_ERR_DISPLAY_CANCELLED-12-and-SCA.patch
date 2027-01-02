@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 29 Dec 2026 20:40:06 +0800
+Subject: [PATCH 34/38] fix(v2): handle NM_V2_ERR_DISPLAY_CANCELLED (-12) and
+ SCANOUT_CANCEL_RETURN (PR #140)
+
+Port UniXNU/NativeMetal f1194d1 display-cancel handling:
+- Add params_flags::SCANOUT_CANCEL_RETURN (512) and NM_V2_ERR_DISPLAY_CANCELLED (-12).
+- Strictly classify kIOReturnAborted on Method 19/21 as NM_V2_ERR_DISPLAY_CANCELLED
+  only when SCANOUT_CANCEL_RETURN is advertised by the kernel.
+- Add nm_v2_merge_submit_and_wait_rc() so earlier fence FAULT/TIMEOUT/BACKEND
+  takes precedence over later pre-submit display cancel, while pure pre-submit
+  display cancel skips pool purge / epoch bump / fault quarantine.
+---
+ .../NativeAdrenoMetalV2.mm                    | 54 ++++++++++++-------
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  7 +--
+ rust/backend-xnu-adreno/src/abi.rs            |  3 ++
+ rust/backend-xnu-adreno/src/lib.rs            | 51 +++++++++++++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 28 +++++++---
+ 5 files changed, 112 insertions(+), 31 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index cd94d63..8f41d93 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -25991,6 +25991,13 @@ - (void)_markWsExtUpdateLockedForCB:(NMV2CommandBuffer *)cb epoch:(uint64_t)epoc
+         _wsExtUpdateNeedsFullDrain = YES;
+     }
+ }
++static inline int32_t nm_v2_merge_submit_and_wait_rc(int32_t commitRc, int32_t waitRc) {
++    if (waitRc == NM_V2_ERR_TIMEOUT) return NM_V2_ERR_TIMEOUT;
++    if (waitRc == NM_V2_ERR_FAULT) return NM_V2_ERR_FAULT;
++    if (commitRc == NM_V2_ERR_DISPLAY_CANCELLED && waitRc != NM_V2_OK) return waitRc;
++    return (commitRc != NM_V2_OK) ? commitRc : waitRc;
++}
++
+ static inline uint64_t nm_v2_ws_drain_budget_ns(void) {
+     // fix15d P0-2: bound WS finishExternalUpdate drain so a stalled/hung CB never wedges
+     // the WindowServer main thread indefinitely. Default 150 ms, clamped to [1 ms, 5 s].
+@@ -27898,8 +27905,15 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+         }
+         if (wrc != NM_V2_OK) {
+             _status = MTLCommandBufferStatusError;
+-            if (!_error) {
+-                _error = nm_make_error(wrc, @"nm_v2_wait_fence failed");
++            if (!_error ||
++                (_error.code == NM_V2_ERR_DISPLAY_CANCELLED &&
++                 wrc != NM_V2_ERR_DISPLAY_CANCELLED)) {
++                _error = nm_make_error(wrc,
++                                       (wrc == NM_V2_ERR_DISPLAY_CANCELLED)
++                                           ? @"command buffer cancelled before submit by display sleep"
++                                           : (wrc == NM_V2_ERR_TIMEOUT)
++                                                 ? @"nm_v2_wait_fence timed out"
++                                                 : @"nm_v2_wait_fence failed");
+             }
+         } else if (_status != MTLCommandBufferStatusError) {
+             _status = MTLCommandBufferStatusCompleted;
+@@ -28117,8 +28131,9 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+         const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
+         // Only purge device-wide pools / shared 1 MiB descriptor arenas on actual GPU/backend/
+         // unretired failures (fault, timeout, backend/OOM, panic). CPU-side pre-submit rejections
+-        // (NM_V2_ERR_EMIT / PLAN / INVALID_ARG / UNSUPPORTED with fenceRetired == YES) never touched
+-        // GPU hardware and must not trigger 120 Hz 1 MiB BO thrash across healthy command buffers.
++        // (NM_V2_ERR_EMIT / PLAN / INVALID_ARG / UNSUPPORTED / DISPLAY_CANCELLED with
++        // fenceRetired == YES) never issued a new GPU fence and must not trigger broad pool purges
++        // or IOSurface cache epoch bumps.
+         const BOOL shouldPurgePools = isUnretiredOrFaulted ||
+             (wrc == NM_V2_ERR_TIMEOUT) ||
+             (wrc == NM_V2_ERR_BACKEND) ||
+@@ -28393,10 +28408,16 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+                         nm_v2_diag_logf("split segment commit failed rc=%d fence=%llu draws=%u dispatches=%u detail=%s",
+                                         crc, (unsigned long long)segFence, _diagDrawCount, _diagDispatchCount,
+                                         nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+-                        commitRc = (segWaitRc == NM_V2_ERR_TIMEOUT) ? NM_V2_ERR_TIMEOUT : crc;
++                        commitRc = nm_v2_merge_submit_and_wait_rc(crc, segWaitRc);
+                         hasExistingError = YES;
+                         NMV2_LOCK(self) {
+-                            if (!_error) _error = nm_make_error(commitRc, @"split segment nm_v2_batch_commit failed");
++                            if (!_error) {
++                                _error = nm_make_error(
++                                    commitRc,
++                                    (commitRc == NM_V2_ERR_DISPLAY_CANCELLED)
++                                        ? @"split segment cancelled before submit by display sleep"
++                                        : @"split segment nm_v2_batch_commit failed");
++                            }
+                         }
+                         break;
+                     }
+@@ -28712,7 +28733,10 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+             _gpuStartTime = tSched;
+             if (commitRc != NM_V2_OK) {
+                 _status = MTLCommandBufferStatusError;
+-                _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
++                _error = nm_make_error(commitRc,
++                                       (commitRc == NM_V2_ERR_DISPLAY_CANCELLED)
++                                           ? @"command buffer cancelled before submit by display sleep"
++                                           : @"nm_v2_batch_commit failed");
+             } else {
+                 _fenceValue = submittedFence;
+                 _status = MTLCommandBufferStatusScheduled;
+@@ -28912,9 +28936,7 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             allRetired = (allSubmittedFencesRetired && tailRetired);
+-            finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+-                ? NM_V2_ERR_TIMEOUT
+-                : ((commitRc != NM_V2_OK) ? commitRc : wrc);
++            finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+         }
+         if (tailDirectLeaseId != 0ULL && st) {
+             [st _retireOrDeferDirectLease:tailDirectLeaseId
+@@ -29030,9 +29052,7 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+                 }
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+-                const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+-                    ? NM_V2_ERR_TIMEOUT
+-                    : ((commitRc != NM_V2_OK) ? commitRc : wrc);
++                const int32_t finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+                 [self _completeWithWaitCode:finalRc
+                                fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                                 deviceState:st
+@@ -29053,9 +29073,7 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+         } else {
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+-            const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+-                ? NM_V2_ERR_TIMEOUT
+-                : ((commitRc != NM_V2_OK) ? commitRc : wrc);
++            const int32_t finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+             [self _completeWithWaitCode:finalRc
+                            fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                             deviceState:st
+@@ -30059,9 +30077,7 @@ - (void)waitUntilCompleted {
+                 const uint64_t waitLeftNs = (nowNs < dwDeadlineNs) ? (dwDeadlineNs - nowNs) : 1ULL;
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, dwFence, waitLeftNs);
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+-                const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+-                    ? NM_V2_ERR_TIMEOUT
+-                    : ((dwCommitRc != NM_V2_OK) ? dwCommitRc : wrc);
++                const int32_t finalRc = nm_v2_merge_submit_and_wait_rc(dwCommitRc, wrc);
+                 [self _completeWithWaitCode:finalRc
+                                fenceRetired:(dwAllRetired && tailRetired)
+                                 deviceState:st
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 91c5b3c..ef9e205 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -20,9 +20,10 @@ enum {
+     NM_V2_ERR_PLAN        = -3,
+     NM_V2_ERR_EMIT        = -4,
+     NM_V2_ERR_UNSUPPORTED = -5,
+-    NM_V2_ERR_FAULT       = -6,
+-    NM_V2_ERR_TIMEOUT     = -10,
+-    NM_V2_ERR_PANIC       = -99,
++    NM_V2_ERR_FAULT             = -6,
++    NM_V2_ERR_TIMEOUT           = -10,
++    NM_V2_ERR_DISPLAY_CANCELLED = -12,
++    NM_V2_ERR_PANIC             = -99,
+ };
+ 
+ typedef struct NmV2DeviceInfo {
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index ffa33db..6830fb3 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -65,6 +65,9 @@ pub mod params_flags {
+     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
+     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
+     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
++    /// Methods 19/21 return `kIOReturnAborted` (`0xe000_02eb` / `-536_870_165`) strictly on a
++    /// pre-submission scanout-protection / system-sleep display-cancel rejection (zero new GPU fence issued).
++    pub const SCANOUT_CANCEL_RETURN: u32 = 512;
+     /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
+     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
+     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index ca2ca29..ad7b027 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -83,7 +83,7 @@ const K_IORETURN_BUSY: i32 = crate::transport::K_IORETURN_BUSY;
+ /// XNU `kIOReturnTimeout` (`0xe00002d6` / `-536870186`).
+ const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+ /// XNU `kIOReturnAborted` (`0xe00002eb` / `-536870165`).
+-const K_IORETURN_ABORTED: i32 = 0xe000_02ebu32 as i32;
++pub const K_IORETURN_ABORTED: i32 = 0xe000_02ebu32 as i32;
+ /// XNU `kIOReturnNotResponding` (`0xe00002ed` / `-536870163`).
+ const K_IORETURN_NOT_RESPONDING: i32 = 0xe000_02edu32 as i32;
+ const SUBMIT_BUSY_DEADLINE: Duration = Duration::from_millis(2_000);
+@@ -755,6 +755,24 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         self.status_page.is_some() && self.status_epoch_valid
+     }
+ 
++    /// Whether the connected kernel advertises `NativeAdrenoParamsScanoutCancelReturn` (bit 9).
++    pub fn scanout_cancel_return_supported(&self) -> bool {
++        (self.params.flags & params_flags::SCANOUT_CANCEL_RETURN) != 0
++    }
++
++    /// True strictly when `err` is a pre-submit display-cancel rejection (`kIOReturnAborted` from
++    /// Method 19 or 21) AND the connected backend advertised `SCANOUT_CANCEL_RETURN` (bit 9).
++    pub fn is_scanout_display_cancel_error(&self, err: &XnuAdrenoError) -> bool {
++        self.scanout_cancel_return_supported()
++            && matches!(
++                err,
++                XnuAdrenoError::IoKitError {
++                    method: method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX,
++                    status: K_IORETURN_ABORTED,
++                }
++            )
++    }
++
+     fn oldest_in_flight_fence_value(&self) -> u64 {
+         let ring_f = self
+             .pm4_ring
+@@ -7796,5 +7814,36 @@ mod tests {
+             [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]
+         );
+     }
++
++    #[test]
++    fn p3_scanout_cancel_flag_and_error_classification() {
++        let mut tr_on = MockXnuTransport::default();
++        tr_on.params_flags |= params_flags::SCANOUT_CANCEL_RETURN;
++        let b_on = XnuAdrenoBackend::new(tr_on, 1).unwrap();
++        assert!(b_on.scanout_cancel_return_supported());
++        assert!(b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
++            method: method::SUBMIT_MANIFEST,
++            status: K_IORETURN_ABORTED,
++        }));
++        assert!(b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
++            method: method::SUBMIT_MANIFEST_FLEX,
++            status: K_IORETURN_ABORTED,
++        }));
++        assert!(!b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
++            method: method::SUBMIT,
++            status: K_IORETURN_ABORTED,
++        }));
++        assert!(!b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
++            method: method::SUBMIT_MANIFEST_FLEX,
++            status: K_IORETURN_TIMEOUT,
++        }));
++
++        let b_off = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        assert!(!b_off.scanout_cancel_return_supported());
++        assert!(!b_off.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
++            method: method::SUBMIT_MANIFEST_FLEX,
++            status: K_IORETURN_ABORTED,
++        }));
++    }
+ }
+ 
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8e80b6d..95f60ae 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -381,9 +381,25 @@ pub const NM_V2_ERR_EMIT: i32 = -4;
+ pub const NM_V2_ERR_UNSUPPORTED: i32 = -5;
+ pub const NM_V2_ERR_FAULT: i32 = -6;
+ pub const NM_V2_ERR_TIMEOUT: i32 = -10;
++pub const NM_V2_ERR_DISPLAY_CANCELLED: i32 = -12;
+ pub const NM_V2_ERR_PANIC: i32 = -99;
+ 
+ const K_IORETURN_TIMEOUT: i32 = -536_870_186;
++
++#[cold]
++#[inline(never)]
++fn record_submit_error(
++    g: &mut DeviceInner,
++    err: &backend_xnu_adreno::XnuAdrenoError,
++) -> i32 {
++    if g.backend.is_scanout_display_cancel_error(err) {
++        g.last_error = format!("submit_ibs display cancelled (pre-submit): {:?}", err);
++        NM_V2_ERR_DISPLAY_CANCELLED
++    } else {
++        g.last_error = format!("submit_ibs failed: {:?}", err);
++        NM_V2_ERR_BACKEND
++    }
++}
+ static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+ 
+ #[repr(C)]
+@@ -12414,8 +12430,7 @@ fn batch_commit_impl(
+                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
+                             g.finish_retired_tokens(freed);
+                         }
+-                        g.last_error = format!("submit_ibs failed: {:?}", e);
+-                        return NM_V2_ERR_BACKEND;
++                        return record_submit_error(&mut g, &e);
+                     }
+                 }
+             } else {
+@@ -12644,8 +12659,7 @@ fn batch_commit_impl(
+                         Err(e) => {
+                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
+                             g.finish_retired_tokens(freed);
+-                            g.last_error = format!("submit_ibs failed: {:?}", e);
+-                            return NM_V2_ERR_BACKEND;
++                            return record_submit_error(&mut g, &e);
+                         }
+                     }
+                 } else {
+@@ -12662,8 +12676,7 @@ fn batch_commit_impl(
+                     match r {
+                         Ok(f) => (f, false),
+                         Err(e) => {
+-                            g.last_error = format!("submit_ibs failed: {:?}", e);
+-                            return NM_V2_ERR_BACKEND;
++                            return record_submit_error(&mut g, &e);
+                         }
+                     }
+                 }
+@@ -12682,8 +12695,7 @@ fn batch_commit_impl(
+             {
+                 Ok(f) => (f, false),
+                 Err(e) => {
+-                    g.last_error = format!("submit_ibs failed: {:?}", e);
+-                    return NM_V2_ERR_BACKEND;
++                    return record_submit_error(&mut g, &e);
+                 }
+             }
+         };

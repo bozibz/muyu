@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: correlate selected AOP power events with CPU park on muyu
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -432,6 +432,7 @@
+ static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static bool piano_sleep_aop7;                 /* muyu-aop-events=1, diagnostic only */
+ static bool piano_sleep_drv_trace;            /* muyu-rpmh-trace=1, requires piano-sleep-vx=1 */
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
+ static uint32_t piano_sleep_wdt_suspend;          /* piano-sleep-wdt-suspend=0/1: opt-in Gunyah WDT pause across llcc-off (default 0) */
+@@ -496,6 +497,10 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-rpmh-trace", &v, sizeof(v))) {
+ 		piano_sleep_drv_trace = piano_sleep_vx && v == 1u;
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-aop-events", &v, sizeof(v))) {
++		piano_sleep_aop7 = piano_sleep_drv_trace && v == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-vx-mon", &v, sizeof(v))) {
+@@ -1055,6 +1060,123 @@
+ static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
+ static uint32_t piano_trace_frequency;
+ 
++/* OS4.0.4.0 AOP service log. XblRamdump.elf identifies MSGRAM7 as
++ * 0xc370000+0x400. The RV32 writer stores 59 timestamp/tag/value records,
++ * followed by unrelated state. Only report recognized power events. */
++#define PIANO_AOP_MSG7 0x0c370000ULL
++enum { PIANO_AOP_ROWS = 59, PIANO_AOP_LIMIT = 128, PIANO_AOP_BYTES = 0x400 };
++_Static_assert(PIANO_AOP_ROWS * 16 == 0x3b0 && 0x3b0 <= PIANO_AOP_BYTES, "MSGRAM7 layout");
++static const char piano_power_tags[][9] = {
++	"RSC_NEED", "DDR VOTE", "Enab DDR", "EnabDDR ", " DDR_ON ", "DDR  OFF",
++	"IDLE_CHK", "SYS_IDLE", "BCM_CHNG", "MMNoCOFF", "MMNOC_ON", "CNOC_ON ",
++	"CNOC OFF", "AOP_TIME", "PDC_IRQ ", "CXC_CHNG", "ICBASYNC", "DDR_LOG ",
++	"SIGNALS ", " WAITING"
++};
++enum { PIANO_AOP_TAGS = sizeof(piano_power_tags) / sizeof(piano_power_tags[0]) };
++struct piano_aop_log {
++	uint64_t start, end;
++	uint32_t stamp[PIANO_AOP_ROWS], counts[PIANO_AOP_TAGS];
++	uint32_t scans, known, new_rows, full, torn, outside, saved, lost, max_cost;
++	bool valid;
++	struct { uint32_t time, tag, value; } events[PIANO_AOP_LIMIT];
++};
++static struct piano_aop_log piano_power_events;
++static const volatile uint32_t *piano_aop7;
++
++static unsigned
++piano_aop_tag(uint32_t x, uint32_t y)
++{
++	for (unsigned i = 0; i != PIANO_AOP_TAGS; ++i) {
++		const char *s = piano_power_tags[i];
++		uint32_t a, b;
++		__builtin_memcpy(&a, s, sizeof(a));
++		__builtin_memcpy(&b, s + 4, sizeof(b));
++		if (x == a && y == b) {
++			return i;
++		}
++	}
++	return PIANO_AOP_TAGS;
++}
++
++/* No additional timers or firmware requests. 32-bit AOP ticks wrap in
++ * ~224 seconds. Reject longer intervals, partial writes and old records. */
++static void
++piano_aop_scan(bool baseline)
++{
++	struct piano_aop_log *s = &piano_power_events;
++	if (baseline) {
++		*s = (struct piano_aop_log){ 0 };
++		s->valid = piano_aop7 && piano_trace_frequency == 19200000u;
++	}
++	if (!s->valid || s->scans >= PIANO_CH_MAX_RETURNS + 2u) {
++		return;
++	}
++	const uint64_t now = piano_counter();
++	if (baseline) {
++		s->start = now;
++	}
++	if (now < s->start || now - s->start > UINT32_MAX) {
++		s->valid = false;
++		return;
++	}
++	unsigned changed = 0, ones = 0;
++	for (unsigned i = 0; i != PIANO_AOP_ROWS; ++i) {
++		const volatile uint32_t *r = piano_aop7 + 4u * i;
++		const uint32_t t = r[0];
++		ones += t == UINT32_MAX;
++		if (t == s->stamp[i] || !t) {
++			continue;
++		}
++		const uint32_t a = r[1], b = r[2];
++		if (a == 0xffu || b == 0xffu) {
++			++s->torn;
++			continue;
++		}
++		const unsigned tag = piano_aop_tag(a, b);
++		const uint32_t arg = tag < PIANO_AOP_TAGS ? r[3] : 0;
++		if (r[0] != t || r[1] != a || r[2] != b || (tag < PIANO_AOP_TAGS && r[3] != arg)) {
++			++s->torn;
++			continue;
++		}
++		s->stamp[i] = t;
++		if (baseline) {
++			s->known += tag < PIANO_AOP_TAGS;
++			continue;
++		}
++		++changed;
++		if (tag == PIANO_AOP_TAGS) {
++			continue;
++		}
++		const uint32_t elapsed = t - (uint32_t)s->start;
++		if (elapsed > now - s->start) {
++			++s->outside;
++			continue;
++		}
++		++s->counts[tag];
++		if (tag < 6u) {
++			if (s->saved == PIANO_AOP_LIMIT) {
++				++s->lost;
++				continue;
++			}
++			s->events[s->saved].time = elapsed;
++			s->events[s->saved].tag = tag;
++			s->events[s->saved++].value = arg;
++		}
++	}
++	if (ones == PIANO_AOP_ROWS || (baseline && !s->known)) {
++		s->valid = false;
++	}
++	s->new_rows += changed;
++	s->full += changed == PIANO_AOP_ROWS;
++	++s->scans;
++	s->end = piano_counter();
++	const uint64_t cost = s->end - now;
++	if (cost > s->max_cost) {
++		s->max_cost = cost > UINT32_MAX ? UINT32_MAX : (uint32_t)cost;
++	}
++}
++
++
+ static uint32_t
+ piano_trace_smem_rd(void *ctx __unused, uint32_t offset)
+ {
+@@ -1222,6 +1344,31 @@
+ }
+ 
+ static void
++piano_aop_emit(size_t *used)
++{
++	const struct piano_aop_log *s = &piano_power_events;
++	char line[256];
++	(void)snprintf(line, sizeof(line),
++	    "aop7 valid=%u scans=%u start=%llu end=%llu known=%u changed=%u full=%u torn=%u outside=%u saved=%u lost=%u max-cost=%u",
++	    (unsigned)s->valid, s->scans, s->start, s->end, s->known, s->new_rows, s->full,
++	    s->torn, s->outside, s->saved, s->lost, s->max_cost);
++	piano_votes_append(used, line);
++	if (!s->valid) {
++		return;
++	}
++	for (unsigned i = 0; i < PIANO_AOP_TAGS; ++i) {
++		if (s->counts[i]) {
++			(void)snprintf(line, sizeof(line), "aop7-count %u %u", i, s->counts[i]);
++			piano_votes_append(used, line);
++		}
++	}
++	for (unsigned i = 0; i < s->saved; ++i) {
++		(void)snprintf(line, sizeof(line), "aop7-ev %u %u %#x", s->events[i].time, s->events[i].tag, s->events[i].value);
++		piano_votes_append(used, line);
++	}
++}
++
++static void
+ piano_channel_emit(size_t *used)
+ {
+ 	const struct piano_channel_trace *s = &piano_drv_trace;
+@@ -1312,6 +1459,9 @@
+ 	piano_trace_emit(&used);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_emit(&used);
++		if (piano_sleep_aop7) {
++			piano_aop_emit(&used);
++		}
+ 	}
+ 	if (piano_vx_monitor) {
+ 		piano_vx_edge_emit(&used, &piano_trace[0], "entry");
+@@ -4276,6 +4426,9 @@
+ 		}
+ 		if (piano_sleep_drv_trace) {
+ 			piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, false);
++			if (piano_sleep_aop7) {
++				piano_aop_scan(false);
++			}
+ 		}
+ 		if (came_back == 0u) {
+ 			/* SDAM2 forensics flags bit 5: the first idle in this loop returned. */
+@@ -4728,6 +4881,9 @@
+ 	piano_trace_sample(false);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_start(&piano_drv_trace, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
++		if (piano_sleep_aop7) {
++			piano_aop_scan(true);
++		}
+ 	}
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+@@ -4742,6 +4898,9 @@
+ 	const uint64_t cnt1 = piano_counter();
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, true);
++		if (piano_sleep_aop7) {
++			piano_aop_scan(false);
++		}
+ 	}
+ 	piano_trace_sample(true);
+ 	const uint64_t lvl_ent = pc->entries[level] - lvl_ent0;
+@@ -5235,6 +5394,12 @@
+ 		    piano_sleep_pd != 0 ? "piano-sleep-pd=1" : "piano-sleep-pd-probe=1");
+ 	}
+ 	piano_pm_probe();
++	/* Fixed service telemetry only. No arbitrary addresses, writes or QMP
++	 * messages. Do not combine the two long reports in the 16 KiB sysctl. */
++	if (piano_sleep_aop7 && !piano_vx_monitor && !piano_aop7) {
++		piano_aop7 = (const volatile uint32_t *)io_map(
++		    PIANO_AOP_MSG7, PIANO_AOP_BYTES, VM_WIMG_IO, VM_PROT_READ, true);
++	}
+ 	if (piano_sleep_vx == 1u && piano_sys_pm_vx == NULL) {
+ 		if (piano_sys_pm_vx_window_valid(PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE)) {
+ 			/* Strictly read-only Device-nGnRnE mapping (zero MMIO writes possible). */

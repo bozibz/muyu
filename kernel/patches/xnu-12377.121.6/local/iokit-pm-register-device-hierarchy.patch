@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 29 Dec 2026 15:11:00 +0800
+Subject: [PATCH] iokit/pm: walk provider chain in
+ IOPlatformExpert::PMRegisterDevice
+
+Port IOPlatformExpert::PMRegisterDevice hierarchy walk (from
+Snapdragon8Elite-Hackintosh v0.7.6.1 467ef50 k27/patches/k273/0010, MIT):
+
+Walk theNub -> getProvider() until finding the nearest ancestor already
+attached in gIOPowerPlane (guarding against self-cycles), falling back
+to IOPMrootDomain when no provider is in gIOPowerPlane. Fixes Apple's
+USB Host stack attaching ports/devices directly to IOPMrootDomain with
+0 power children and prematurely suspending USB ports into U3.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ iokit/Kernel/IOPlatformExpert.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 1991431..2a165c6 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -554,7 +554,20 @@ IOPlatformExpert::PMInstantiatePowerDomains( void )
+ void
+ IOPlatformExpert::PMRegisterDevice(IOService * theNub, IOService * theDevice)
+ {
+-	root->addPowerChild( theDevice );
++	IOService * parent = theNub;
++
++	while (parent != NULL) {
++		if ((parent != theDevice) && parent->inPlane(gIOPowerPlane)) {
++			break;
++		}
++		parent = parent->getProvider();
++	}
++
++	if (parent == NULL) {
++		parent = root;
++	}
++
++	parent->addPowerChild( theDevice );
+ }
+ 
+ //*********************************************************************************

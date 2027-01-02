@@ -1,0 +1,678 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 21 Dec 2026 18:30:00 +0800
+Subject: [PATCH] arm64: opt-in SM8635 s2idle PSCI power-down (piano-sleep-pd=1)
+
+Unclamp SM8635 (cliffs) s2idle from level 0 (WFI) behind an explicit
+opt-in boot-arg piano-sleep-pd=1 (default 0 preserves the exact existing
+non-power-down clamp from muyu-sm8635-pm-audit-fixes.patch).
+
+When piano-sleep-pd=1:
+- Save/restore AAPCS64 callee-saved GPRs (x19..x30), SP, DAIF, SIMD/FP
+  (d8..d15, FPCR, FPSR), GIC ICC_*, and CNTV_{CVAL,CTL}_EL0 around
+  PSCI_CPU_SUSPEND64, cleaning piano_idle[cpu] to PoC before SMC and
+  returning to the exact park/s2idle frame from piano_cpuidle_reset_resume()
+  via clean-room longjmp (no GPL code copied).
+- Allow pc (level 1), rail-pc (level 2), and l3-off (level 3, only when
+  piano_llcc_ss3_ok() is true) once LowResetVectorBase PA is populated.
+- Anti-brick safety: auto-cap piano-sleep-max to 15 s when unset (0),
+  warn if piano-sleep-wdt=0, and downgrade cleanly l3-off -> rail-pc ->
+  pc -> WFI on PSCI_E_DENIED or error (decoupled from pd_ok so non-PD
+  retention platforms keep their exact level >= 2 fallback with pd=0).
+- Report pd=0/1 and per-state s2idle entry counts (wfi/pc/rail-pc/l3-off,
+  pd_resumes, err, denied) in machdep.piano_sleep and wake logs.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -141,6 +141,35 @@
+ 
+ #define PIANO_IDLE_LEVELS       PIANO_PM_LEVELS
+ #define piano_idle_e            piano_pm_states_e
++
++/*
++ * Clean-room AAPCS64 context saved across s2idle power-down warm reset (piano-sleep-pd=1).
++ *
++ * PAC note: On winZ10, cpuidle empirically survived 116,339 pc/rail-pc/l3-off warm-resets
++ * (41 min uptime, rejected=0, last error=0, SCTLR_EL1.EnIA/IB/DA/DB=1), confirming SM8635
++ * firmware/Gunyah preserves AP*Key_EL1 across StateType=1 power-down. Therefore we do not
++ * read AP*Key_EL1 directly (avoiding EL2 trap risk if HCR_EL2.APK=0), while saving all
++ * callee-saved GPRs, SP, DAIF, and callee-saved SIMD/FP registers (d8..d15, FPCR, FPSR)
++ * because XNU arm64e leaves CPACR_EL1.FPEN=0b11 enabled.
++ */
++struct piano_s2idle_ctx {
++	uint64_t regs[12];   /* 0..95:    x19..x28, x29 (fp), x30 (lr) */
++	uint64_t sp;         /* 96 */
++	uint64_t daif;       /* 104 */
++	uint64_t resume_pc;  /* 112 */
++	uint64_t cntv_ctl;   /* 120 */
++	uint64_t cntv_cval;  /* 128 */
++	uint64_t fp_regs[8]; /* 136..199: d8..d15 */
++	uint64_t fpcr;       /* 200 */
++	uint64_t fpsr;       /* 208 */
++};
++
++_Static_assert(offsetof(struct piano_s2idle_ctx, sp) == 96, "s2idle ctx sp offset");
++_Static_assert(offsetof(struct piano_s2idle_ctx, daif) == 104, "s2idle ctx daif offset");
++_Static_assert(offsetof(struct piano_s2idle_ctx, resume_pc) == 112, "s2idle ctx resume_pc offset");
++_Static_assert(offsetof(struct piano_s2idle_ctx, fp_regs) == 136, "s2idle ctx fp_regs offset");
++_Static_assert(offsetof(struct piano_s2idle_ctx, fpcr) == 200, "s2idle ctx fpcr offset");
++_Static_assert(offsetof(struct piano_s2idle_ctx, fpsr) == 208, "s2idle ctx fpsr offset");
+ 
+ struct piano_idle_cpu {
+ 	const struct piano_pm_state *table;
+@@ -163,9 +192,11 @@
+ 	uint64_t seen_short_wfi, seen_timer_cnt, seen_ipi_cnt;
+ 	/* power-down (piano-cpuidle-pd): what the reset path restores, and the entry being accounted */
+ 	volatile uint32_t pd_pending;
++	volatile uint32_t s2idle_pd_resume;
+ 	uint32_t pd_level;
+ 	uint64_t pd_t0;
+ 	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
++	struct piano_s2idle_ctx s2idle_ctx;
+ 	bool     ready;
+ } __attribute__((aligned(128)));
+ 
+@@ -1002,57 +1033,230 @@
+ 	}
+ 	return piano_llcc_live ? piano_pm_pick_domain_island(&p, param, piano_llcc_island_cb, NULL) :
+ 	       piano_pm_pick_domain(&p, param);
++}
++
++/* Forward declarations for s2idle power-down telemetry (defined in k27 0062 section). */
++static uint32_t piano_sleep_pd;
++static _Atomic uint64_t piano_sleep_state_entries[PIANO_IDLE_LEVELS];
++static _Atomic uint64_t piano_sleep_pd_resumes;
++static _Atomic uint64_t piano_sleep_pd_denied;
++static _Atomic uint64_t piano_sleep_pd_errors;
++static _Atomic uint64_t piano_sleep_pd_state_denied[PIANO_IDLE_LEVELS];
++static _Atomic uint64_t piano_sleep_pd_state_errors[PIANO_IDLE_LEVELS];
++static _Atomic int64_t  piano_sleep_pd_state_last_err[PIANO_IDLE_LEVELS];
++
++/*
++ * Clean-room AAPCS64 context save + PoC cache clean + PSCI CPU_SUSPEND64 SMC
++ * for s2idle power-down states (piano-sleep-pd=1).
++ *
++ * Returns 0 with *ret_out set to the PSCI return code if SMC returned in place,
++ * or 1 if the CPU resumed via LowResetVectorBase -> arm_init_idle_cpu ->
++ * piano_cpuidle_reset_resume -> piano_s2idle_pd_longjmp.
++ */
++__attribute__((noinline))
++static int
++piano_s2idle_pd_suspend(struct piano_s2idle_ctx *ctx, uint32_t param, uint64_t resume_pa,
++    uint64_t ctx_id, const void *clean_base, uint64_t clean_len, int64_t *ret_out)
++{
++	if (ml_psci_conduit != PIANO_CONDUIT_SMC) {
++		*ret_out = PSCI_E_INVALID;
++		return 0;
++	}
++	register uint64_t x0 __asm__("x0") = PSCI_CPU_SUSPEND64;
++	register uint64_t x1 __asm__("x1") = (uint64_t)param;
++	register uint64_t x2 __asm__("x2") = resume_pa;
++	register uint64_t x3 __asm__("x3") = ctx_id;
++	register uint64_t x4 __asm__("x4") = (uint64_t)(uintptr_t)ctx;
++	register uint64_t x5 __asm__("x5") = (uint64_t)(uintptr_t)clean_base;
++	register uint64_t x6 __asm__("x6") = clean_len;
++
++	__asm__ volatile (
++	    "mrs   x9, DAIF\n\t"
++	    "str   x9, [x4, #104]\n\t"
++	    "stp   x19, x20, [x4, #0]\n\t"
++	    "stp   x21, x22, [x4, #16]\n\t"
++	    "stp   x23, x24, [x4, #32]\n\t"
++	    "stp   x25, x26, [x4, #48]\n\t"
++	    "stp   x27, x28, [x4, #64]\n\t"
++	    "stp   x29, x30, [x4, #80]\n\t"
++	    "mov   x9, sp\n\t"
++	    "str   x9, [x4, #96]\n\t"
++	    "stp   d8, d9, [x4, #136]\n\t"
++	    "stp   d10, d11, [x4, #152]\n\t"
++	    "stp   d12, d13, [x4, #168]\n\t"
++	    "stp   d14, d15, [x4, #184]\n\t"
++	    "mrs   x9, FPCR\n\t"
++	    "str   x9, [x4, #200]\n\t"
++	    "mrs   x9, FPSR\n\t"
++	    "str   x9, [x4, #208]\n\t"
++	    "adr   x9, 1f\n\t"
++	    "str   x9, [x4, #112]\n\t"
++	    /* Clean [clean_base, clean_base + clean_len) to PoC using CTR_EL0.DminLine. */
++	    "mrs   x9, CTR_EL0\n\t"
++	    "ubfx  x9, x9, #16, #4\n\t"
++	    "mov   x10, #4\n\t"
++	    "lsl   x10, x10, x9\n\t"
++	    "sub   x11, x10, #1\n\t"
++	    "add   x12, x5, x6\n\t"
++	    "bic   x9, x5, x11\n\t"
++	    "0:\n\t"
++	    "cmp   x9, x12\n\t"
++	    "b.hs  3f\n\t"
++	    "dc    cvac, x9\n\t"
++	    "add   x9, x9, x10\n\t"
++	    "b     0b\n\t"
++	    "3:\n\t"
++	    "dsb   sy\n\t"
++	    "smc   #0\n\t"
++	    "mov   x1, x0\n\t"
++	    "mov   x0, #0\n\t"
++	    "b     2f\n\t"
++	    "1:\n\t"
++	    "hint  #36\n\t"                /* bti j landing pad */
++	    "mov   x1, #0\n\t"
++	    "mov   x0, #1\n\t"
++	    "2:\n\t"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++	    :
++	    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory"
++	);
++	*ret_out = (int64_t)x1;
++	return (int)x0;
+ }
+ 
++__attribute__((noreturn, noinline))
++static void
++piano_s2idle_pd_longjmp(const struct piano_s2idle_ctx *ctx)
++{
++	register uint64_t x0 __asm__("x0") = (uint64_t)(uintptr_t)ctx;
++	__asm__ volatile (
++	    "msr   DAIFSet, #0xf\n\t"
++	    "ldp   x19, x20, [x0, #0]\n\t"
++	    "ldp   x21, x22, [x0, #16]\n\t"
++	    "ldp   x23, x24, [x0, #32]\n\t"
++	    "ldp   x25, x26, [x0, #48]\n\t"
++	    "ldp   x27, x28, [x0, #64]\n\t"
++	    "ldp   x29, x30, [x0, #80]\n\t"
++	    "ldp   d8, d9, [x0, #136]\n\t"
++	    "ldp   d10, d11, [x0, #152]\n\t"
++	    "ldp   d12, d13, [x0, #168]\n\t"
++	    "ldp   d14, d15, [x0, #184]\n\t"
++	    "ldr   x9, [x0, #200]\n\t"
++	    "msr   FPCR, x9\n\t"
++	    "ldr   x9, [x0, #208]\n\t"
++	    "msr   FPSR, x9\n\t"
++	    "ldr   x9, [x0, #96]\n\t"
++	    "mov   sp, x9\n\t"
++	    "ldr   x9, [x0, #104]\n\t"
++	    "msr   DAIF, x9\n\t"
++	    "ldr   x9, [x0, #112]\n\t"
++	    "br    x9\n\t"
++	    :
++	    : "r"(x0)
++	    : "x9", "memory"
++	);
++	__builtin_unreachable();
++}
++
+ /*
+  * Enter LEVEL (0: WFI) with interrupts masked, POWER_STATE its param; T0 the counter when the idle period started. Returns the
+  * level that was in force. ALLOW_PD: the idle loop only (a power-down comes back through cpu_idle_exit, into the idle thread).
++ * S2IDLE_PD: opt-in s2idle power-down (piano-sleep-pd=1), saves thread context and jumps back from piano_cpuidle_reset_resume().
+  */
+ static int
+-piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0, bool allow_pd)
++piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0,
++    bool allow_pd, bool s2idle_pd)
+ {
+ 	const int cpu = cdp->cpu_number;
+-	if (level > 0 && (allow_pd || (power_state & PIANO_PM_POWER_DOWN) == 0)) {
++	const bool pd_ok = allow_pd || s2idle_pd;
++	if (level > 0 && (pd_ok || (power_state & PIANO_PM_POWER_DOWN) == 0)) {
+ 		uint32_t param = power_state;
+ 		if (allow_pd && piano_cpuidle_pd && level == 1) {
+ 			param |= PIANO_PM_POWER_DOWN;
+ 		}
+-		const bool is_pd = allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0);
+-		if (is_pd) {
+-			pc->icc_pmr = __builtin_arm_rsr64(ICC_PMR_EL1);
+-			pc->icc_bpr1 = __builtin_arm_rsr64(ICC_BPR1_EL1);
+-			pc->icc_ctlr = __builtin_arm_rsr64(ICC_CTLR_EL1);
+-			pc->icc_igrpen1 = __builtin_arm_rsr64(ICC_IGRPEN1_EL1);
+-			pc->icc_sre = __builtin_arm_rsr64(ICC_SRE_EL1);
+-			pc->pd_level = (uint32_t)level;
+-			pc->pd_t0 = t0;
+-			pc->pd_pending = 1;
+-			clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
+-			__builtin_arm_dsb(DSB_SY);
+-		}
+-		uint64_t called = piano_counter();
+-		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+-		if (r == PSCI_E_DENIED && level >= 2) {
+-			/* OSI: a CPU of the domain was not suspended after all; fall back to rail-pc (level 2) before pc (level 1). */
+-			pc->denied[level]++;
+-			level = (level >= 3 && !pc->disabled[2]) ? 2 : 1;
+-			param = pc->table[level].param;
+-			if (allow_pd && piano_cpuidle_pd && level == 1) {
+-				param |= PIANO_PM_POWER_DOWN;
+-			}
+-			if (allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0)) {
+-				pc->pd_level = (uint32_t)level;
+-				pc->pd_pending = 1;
+-				clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
+-				__builtin_arm_dsb(DSB_SY);
++		int64_t r = 0;
++		uint64_t called = t0;
++		while (level > 0) {
++			const bool is_pd = pd_ok && ((param & PIANO_PM_POWER_DOWN) != 0);
++			if (is_pd) {
++				pc->icc_pmr = __builtin_arm_rsr64(ICC_PMR_EL1);
++				pc->icc_bpr1 = __builtin_arm_rsr64(ICC_BPR1_EL1);
++				pc->icc_ctlr = __builtin_arm_rsr64(ICC_CTLR_EL1);
++				pc->icc_igrpen1 = __builtin_arm_rsr64(ICC_IGRPEN1_EL1);
++				pc->icc_sre = __builtin_arm_rsr64(ICC_SRE_EL1);
++				pc->pd_level = (uint32_t)level;
++				pc->pd_t0 = t0;
++				if (s2idle_pd) {
++					pc->s2idle_ctx.cntv_cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++					pc->s2idle_ctx.cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++					pc->s2idle_pd_resume = 1;
++				} else {
++					pc->s2idle_pd_resume = 0;
++				}
++				pc->pd_pending = 1;
++				if (!s2idle_pd) {
++					clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
++					__builtin_arm_dsb(DSB_SY);
++				}
+ 			}
+ 			called = piano_counter();
+-			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
++			if (s2idle_pd && is_pd) {
++				int from_reset = piano_s2idle_pd_suspend(&pc->s2idle_ctx, param, piano_resume_pa,
++				    (uint64_t)cpu, pc, sizeof(*pc), &r);
++				if (from_reset != 0) {
++					/* Resumed via piano_cpuidle_reset_resume(): already accounted and unmasked. */
++					return level;
++				}
++				pc->s2idle_pd_resume = 0;
++			} else {
++				r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
++			}
++			if (r == PSCI_E_DENIED && level >= 2) {
++				/* OSI: a CPU of the domain was not suspended after all; downgrade l3-off -> rail-pc -> pc -> WFI.
++				 * Decouple retry_on_denied from pd_ok so non-PD retention states keep their exact level >= 2
++				 * fallback when piano-sleep-pd=0 (e.g. SM8750). */
++				pc->denied[level]++;
++				if (s2idle_pd) {
++					os_atomic_inc(&piano_sleep_pd_denied, relaxed);
++					os_atomic_inc(&piano_sleep_pd_state_denied[level], relaxed);
++					os_atomic_store(&piano_sleep_pd_state_last_err[level], r, relaxed);
++				}
++				const bool retry_on_denied = pd_ok || ((power_state & PIANO_PM_POWER_DOWN) == 0);
++				int next = piano_s2idle_pd_fallback_level(level, r, pc->disabled, retry_on_denied);
++				if (next > 0 && next < level &&
++				    (pd_ok || (pc->table[next].param & PIANO_PM_POWER_DOWN) == 0)) {
++					level = next;
++					param = pc->table[level].param;
++					if (allow_pd && piano_cpuidle_pd && level == 1) {
++						param |= PIANO_PM_POWER_DOWN;
++					}
++					if (!s2idle_pd) {
++						/* Keep existing cpuidle / pd=0 single-retry behavior unchanged. */
++						if (allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0)) {
++							pc->pd_level = (uint32_t)level;
++							pc->pd_pending = 1;
++							clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
++							__builtin_arm_dsb(DSB_SY);
++						}
++						called = piano_counter();
++						r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
++						break;
++					}
++					continue;
++				}
++			}
++			break;
+ 		}
+ 		pc->pd_pending = 0;
++		pc->s2idle_pd_resume = 0;
+ 		os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+ 		if (r != 0) {
+ 			pc->rejected[level]++;
++			if (s2idle_pd) {
++				os_atomic_inc(&piano_sleep_pd_errors, relaxed);
++				os_atomic_inc(&piano_sleep_pd_state_errors[level], relaxed);
++				os_atomic_store(&piano_sleep_pd_state_last_err[level], r, relaxed);
++			}
+ 			pc->last_error = r;
+ 			if (r == PSCI_E_INVALID && ++pc->consecutive[level] >= 16) {
+ 				pc->disabled[level] = 1;
+@@ -1060,7 +1257,7 @@
+ 			__builtin_arm_dsb(DSB_SY);
+ 			__builtin_arm_wfi();
+ 			level = 0;
+-		} else if (piano_counter() - called < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
++		} else if (!s2idle_pd && piano_counter() - called < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
+ 			/* Back at once with nothing pending: a CPU_SUSPEND that did not suspend would turn the idle loop into a spin
+ 			 * of SMCs, so 64 of these in a row turn the level off for this CPU (WFI blocks until an interrupt). */
+ 			pc->consecutive[level] = 0;
+@@ -1086,6 +1283,12 @@
+ 	return level;
+ }
+ 
++static inline int
++piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0, bool allow_pd)
++{
++	return piano_idle_do_ext(cdp, pc, level, power_state, t0, allow_pd, false);
++}
++
+ void
+ piano_cpuidle_enter(cpu_data_t *cdp)
+ {
+@@ -1122,13 +1325,27 @@
+ 	__builtin_arm_wsr64(ICC_CTLR_EL1, pc->icc_ctlr);
+ 	__builtin_arm_wsr64(ICC_IGRPEN1_EL1, pc->icc_igrpen1);
+ 	__builtin_arm_isb(ISB_SY);
+-	ClearIdlePop(FALSE);   /* the decrementer again: its compare value did not survive the reset */
++	const bool from_s2idle = pc->s2idle_pd_resume != 0;
++	const uint32_t lvl = pc->pd_level < PIANO_IDLE_LEVELS ? pc->pd_level : 0u;
++	if (from_s2idle) {
++		/* Preserve the exact s2idle virtual timer deadline & mask instead of calling ClearIdlePop(). */
++		__builtin_arm_wsr64("CNTV_CVAL_EL0", pc->s2idle_ctx.cntv_cval);
++		__builtin_arm_wsr64("CNTV_CTL_EL0", pc->s2idle_ctx.cntv_ctl);
++		__builtin_arm_isb(ISB_SY);
++		pc->s2idle_pd_resume = 0;
++	} else {
++		ClearIdlePop(FALSE);   /* the decrementer again: its compare value did not survive the reset */
++	}
+ 	pc->pd_pending = 0;
+ 	os_atomic_andnot(&piano_idle_mask, 1u << cdp->cpu_number, release);
+ 	pc->reset_resumes++;
+-	pc->entries[pc->pd_level]++;
+-	pc->ticks[pc->pd_level] += piano_counter() - pc->pd_t0;
++	pc->entries[lvl]++;
++	pc->ticks[lvl] += piano_counter() - pc->pd_t0;
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
++	if (from_s2idle) {
++		os_atomic_inc(&piano_sleep_pd_resumes, relaxed);
++		piano_s2idle_pd_longjmp(&pc->s2idle_ctx);
++	}
+ }
+ 
+ int
+@@ -2336,7 +2553,10 @@
+ 		}
+ 		uint32_t param = 0;
+ 		int level = piano_idle_pick(pc, cpu, piano_park_level, mach_absolute_time(), UINT64_MAX, &param);
+-		(void)piano_idle_do(cdp, pc, level, param, piano_counter(), false);
++		int actual = piano_idle_do_ext(cdp, pc, level, param, piano_counter(), false, piano_sleep_pd != 0);
++		if (actual >= 0 && actual < PIANO_IDLE_LEVELS) {
++			os_atomic_inc(&piano_sleep_state_entries[actual], relaxed);
++		}
+ 		if (piano_park_release) {
+ 			break;
+ 		}
+@@ -2427,22 +2647,9 @@
+ static uint32_t
+ piano_sleep_level(void)
+ {
+-	uint32_t level = piano_sleep_state < PIANO_IDLE_LEVELS ? piano_sleep_state : PIANO_IDLE_LEVELS - 1;
+-	if (level == 3 && !piano_llcc_ss3_ok()) {   /* k27 0064: live, the island as it is now */
+-		level = 2;
+-	}
+-	/* Park and suspend resume in place (allow_pd=false). Only accept a shallow
+-	 * non-power-down prefix; on cliffs all three PSCI states lose CPU context. */
+-	for (uint32_t i = 1; i <= level; i++) {
+-		if ((piano_pm_states_e[i].param | piano_pm_states_p[i].param) & PIANO_PM_POWER_DOWN) {
+-			level = i - 1;
+-			break;
+-		}
+-	}
+-	if (level > 0 && piano_psci_suspend_features < 0) {
+-		level = 0;
+-	}
+-	return level;
++	return piano_s2idle_resolve_level(piano_sleep_state, piano_sleep_pd != 0,
++	    piano_llcc_ss3_ok(), piano_psci_suspend_features >= 0, piano_resume_pa != 0,
++	    piano_pm_states_e, piano_pm_states_p);
+ }
+ 
+ /* Arm the virtual timer TICKS from now (counter ticks), unmasked: CPU_SUSPEND or WFI returns when it fires. */
+@@ -2712,7 +2919,10 @@
+ 		uint32_t param = 0;
+ 		uint64_t abs = mach_absolute_time();
+ 		int l = piano_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
+-		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false);
++		int actual = piano_idle_do_ext(cdp, pc, l, param, piano_counter(), false, piano_sleep_pd != 0);
++		if (actual >= 0 && actual < PIANO_IDLE_LEVELS) {
++			os_atomic_inc(&piano_sleep_state_entries[actual], relaxed);
++		}
+ 		uint32_t id = piano_take_pending(ipi);
+ 		if (id == PIANO_INTID_VTIMER) {
+ 			piano_sleep_last_polls++;
+@@ -2977,8 +3187,8 @@
+ 		piano_s2idle_lid_opened();
+ 	}
+ 	piano_wdt_arm();
+-	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+-	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
++	printf("piano-sleep: suspend %u: CPUs down to %s (pd=%u), wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
++	    piano_idle_e[level].name, piano_sleep_pd, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+ 	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_max_s ? " timer" : "", piano_sleep_poll_ms,
+ 	    piano_wdt_on ? "armed (32 s bite)" : "off");
+@@ -2987,6 +3197,12 @@
+ 	}
+ 	piano_rpmh_log("entry", n);
+ 
++	uint64_t s_ent0[PIANO_IDLE_LEVELS];
++	for (int sl = 0; sl < PIANO_IDLE_LEVELS; sl++) {
++		s_ent0[sl] = os_atomic_load(&piano_sleep_state_entries[sl], relaxed);
++	}
++	const uint64_t s_res0 = os_atomic_load(&piano_sleep_pd_resumes, relaxed);
++
+ 	/* 1. park the others */
+ 	uint32_t want = 0;
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+@@ -3137,20 +3353,29 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+ 	const uint64_t ms = (cnt1 - cnt0) * 1000 / frq;
++	uint64_t s_ent[PIANO_IDLE_LEVELS];
++	for (int sl = 0; sl < PIANO_IDLE_LEVELS; sl++) {
++		s_ent[sl] = os_atomic_load(&piano_sleep_state_entries[sl], relaxed) - s_ent0[sl];
++	}
++	const uint64_t s_res = os_atomic_load(&piano_sleep_pd_resumes, relaxed) - s_res0;
+ 	piano_sleep_last_ms = ms;
+ 	piano_sleep_total_ms += ms;
+ 	piano_sleep_last_reason = reason;
+ 	piano_sleep_reasons[reason]++;
+ 	if (reason == PIANO_WAKE_IRQ) {
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+-		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000, piano_sleep_last_irq,
++		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu llcc-off=%llu res=%llu\n",
++		    n, ms / 1000, ms % 1000, piano_sleep_last_irq,
+ 		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious, piano_sleep_last_ipcc,
+-		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
++		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej, piano_sleep_pd,
++		    s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_ent[4], s_ent[5], s_res);
+ 	} else {
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+-		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000,
++		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu llcc-off=%llu res=%llu\n",
++		    n, ms / 1000, ms % 1000,
+ 		    piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis,
+-		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
++		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej,
++		    piano_sleep_pd, s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_ent[4], s_ent[5], s_res);
+ 	}
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);
+@@ -3214,13 +3439,32 @@
+ size_t
+ piano_sleep_format(char *buf, size_t len)
+ {
+-	size_t n = (size_t)snprintf(buf, len, "%s; state %u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
+-	    "last %llu ms by %s, total %llu ms; wakes:", piano_sleep_on ? "on" : "off", piano_sleep_state, piano_sleep_poll_ms,
+-	    piano_sleep_wake, piano_sleep_max_s, piano_sleep_count, piano_sleep_aborts, piano_sleep_last_ms,
++	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
++	    "last %llu ms by %s, total %llu ms; wakes:", piano_sleep_on ? "on" : "off", piano_sleep_state, piano_sleep_pd,
++	    piano_sleep_poll_ms, piano_sleep_wake, piano_sleep_max_s, piano_sleep_count, piano_sleep_aborts, piano_sleep_last_ms,
+ 	    piano_s2idle_reason_name(piano_sleep_last_reason), piano_sleep_total_ms);
+ 	for (int r = 2; r < (int)(sizeof(piano_wake_names) / sizeof(piano_wake_names[0])) && n < len; r++) {
+ 		n += (size_t)snprintf(buf + n, len - n, " %s %llu", piano_wake_names[r], piano_sleep_reasons[r]);
+ 	}
++	if (n < len) {
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; states wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu(err=%llu,den=%llu,last=%lld) llcc-off=%llu(err=%llu,den=%llu,last=%lld) (pd_resumes=%llu, err=%llu, denied=%llu)",
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[0], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[1], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[2], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[3], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_errors[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_denied[4], relaxed),
++		    (long long)os_atomic_load(&piano_sleep_pd_state_last_err[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[5], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_errors[5], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_denied[5], relaxed),
++		    (long long)os_atomic_load(&piano_sleep_pd_state_last_err[5], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_resumes, relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_errors, relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_denied, relaxed)));
++	}
+ 	if (n < len) {   /* k27 0064: the drivers' cancels; the island live or as read at boot */
+ 		n += (size_t)snprintf(buf + n, len - n, "; driver cancels %s (%llu cancelled, %llu refused); ", piano_sleep_cancel_on == 1 ?
+ 		    "on" : "off", piano_cancel.total, piano_cancel.refused);
+@@ -3291,6 +3527,8 @@
+ 	}
+ 	piano_rpmh_ensure_init();
+ 	PE_parse_boot_argn("piano-sleep-state", &piano_sleep_state, sizeof(piano_sleep_state));
++	PE_parse_boot_argn("piano-sleep-pd", &piano_sleep_pd, sizeof(piano_sleep_pd));
++	piano_sleep_pd = (piano_sleep_pd == 1u) ? 1u : 0u;
+ 	PE_parse_boot_argn("piano-sleep-poll", &piano_sleep_poll_ms, sizeof(piano_sleep_poll_ms));
+ 	PE_parse_boot_argn("piano-sleep-wake", &piano_sleep_wake, sizeof(piano_sleep_wake));
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+@@ -3311,21 +3549,28 @@
+ 		piano_sleep_poll_ms = 1000;
+ 	}
+ 	uint32_t reset_after = 0;
+-	if (piano_sleep_max_s == 0 && (piano_sleep_test_s != 0 ||
+-	    (PE_parse_boot_argn("piano-reset-after", &reset_after, sizeof(reset_after)) && reset_after != 0))) {
+-		piano_sleep_max_s = 30;                   /* an unattended test always comes back */
++	const bool reset_after_on = PE_parse_boot_argn("piano-reset-after", &reset_after, sizeof(reset_after)) && reset_after != 0;
++	const uint32_t req_max_s = piano_sleep_max_s;
++	piano_sleep_max_s = piano_s2idle_effective_max_s(req_max_s, piano_sleep_pd != 0, piano_sleep_test_s != 0, reset_after_on);
++	if (piano_sleep_pd != 0 && req_max_s == 0) {
++		printf("piano-sleep: piano-sleep-pd=1 with piano-sleep-max=0: bounded safety wake capped at %u s\n", piano_sleep_max_s);
+ 	}
++	if (piano_sleep_pd != 0 && piano_sleep_wdt == 0) {
++		printf("piano-sleep: WARNING: piano-sleep-pd=1 with piano-sleep-wdt=0 disables watchdog recovery\n");
++	}
+ 	piano_pm_probe();
+ 	piano_llcc_live_init();   /* k27 0064 */
++	/* Ensure LowResetVectorBase PA is populated before piano_sleep_level() checks resume_ready. */
++	piano_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+ 	const uint32_t level = piano_sleep_level();
+ 	piano_pm_domains_setup((int)level);
+ 	piano_wdt_call = thread_call_allocate_with_options(piano_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	piano_sleep_on = true;
+-	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s while suspended (%s), wake mask %#x (1 power key, "
+-	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms%s\n", piano_idle_e[level].name,
+-	    piano_osi ? "OS-initiated" : "platform-coordinated", piano_sleep_wake, piano_sleep_poll_ms,
+-	    piano_sleep_test_s ? ", test sleeps (piano-sleep-test)" : "");
++	printf("piano-sleep: system sleep is suspend-to-idle: CPUs down to %s (pd=%u) while suspended (%s), wake mask %#x (1 power key, "
++	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms, max %u s%s\n", piano_idle_e[level].name,
++	    piano_sleep_pd, piano_osi ? "OS-initiated" : "platform-coordinated", piano_sleep_wake, piano_sleep_poll_ms,
++	    piano_sleep_max_s, piano_sleep_test_s ? ", test sleeps (piano-sleep-test)" : "");
+ 	if (piano_llcc_live && piano_sleep_state >= 3 && level < 3) {
+ 		printf("piano-sleep: ss3 while suspended once the LLCC island reads reserved at a suspend's entry (piano-llcc-island-live=1)\n");
+ 	}
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -193,4 +193,92 @@
+ 	return test != 0 && attempt == test;
+ }
+ 
++/* ---- 3. s2idle power-down opt-in policy (piano-sleep-pd=1, default 0) ---- */
++
++/* Anti-brick default wake ceiling (seconds) when piano-sleep-pd=1 and piano-sleep-max=0. */
++#define PIANO_S2IDLE_PD_DEFAULT_MAX_S  15u
++
++/*
++ * Resolve the effective s2idle suspend level.
++ *
++ * - Default (allow_pd == false): preserve the non-power-down prefix clamp so
++ *   all-PD platforms (SM8635 cliffs: pc/rail-pc/l3-off all carry bit 30) stay
++ *   at level 0 (WFI).
++ * - Opt-in (allow_pd == true, piano-sleep-pd=1): permit levels 1..2 (pc/rail-pc)
++ *   and level 3 (l3-off) only when llcc_ok is true and resume_ready is true.
++ * - Without PSCI CPU_SUSPEND support (psci_ok == false), always clamp to 0 (WFI).
++ */
++static inline uint32_t
++piano_s2idle_resolve_level(uint32_t req_state, bool allow_pd, bool llcc_ok, bool psci_ok,
++    bool resume_ready, const struct piano_pm_state *e_tbl, const struct piano_pm_state *p_tbl)
++{
++	uint32_t level = req_state < PIANO_PM_LEVELS ? req_state : PIANO_PM_LEVELS - 1u;
++	if (level >= 3u && !llcc_ok) {
++		level = 2u;
++	}
++	if (!allow_pd) {
++		for (uint32_t i = 1u; i <= level; i++) {
++			if ((e_tbl[i].param | p_tbl[i].param) & PIANO_PM_POWER_DOWN) {
++				level = i - 1u;
++				break;
++			}
++		}
++	} else if (level > 0u && !resume_ready) {
++		level = 0u;
++	}
++	if (level > 0u && !psci_ok) {
++		level = 0u;
++	}
++	return level;
++}
++
++/*
++ * Compute the bounded wake timer (piano-sleep-max seconds).
++ * An explicit non-zero req_max_s always wins. When unset (0):
++ *   - piano-sleep-pd=1 enforces PIANO_S2IDLE_PD_DEFAULT_MAX_S (15 s) so an
++ *     experimental power-down suspend can never sleep indefinitely.
++ *   - piano-sleep-test or piano-reset-after keeps the existing 30 s cap.
++ */
++static inline uint32_t
++piano_s2idle_effective_max_s(uint32_t req_max_s, bool pd_on, bool test_on, bool reset_after_on)
++{
++	if (req_max_s != 0u) {
++		return req_max_s;
++	}
++	if (pd_on) {
++		return PIANO_S2IDLE_PD_DEFAULT_MAX_S;
++	}
++	if (test_on || reset_after_on) {
++		return 30u;
++	}
++	return 0u;
++}
++
++/*
++ * Downgrade target after PSCI CPU_SUSPEND64 returns an error.
++ * Strictly decreases failed_level (guaranteed termination in <= 3 calls):
++ *   - On PSCI_E_DENIED (-3) with retry_on_denied true: step down
++ *     l3-off/ss3 (3) -> rail-pc/cl5 (2) -> pc/ret (1) -> wfi (0),
++ *     skipping any disabled level.
++ *   - retry_on_denied is intentionally decoupled from pd_ok so non-PD
++ *     retention platforms (e.g. SM8750) keep their exact level >= 2
++ *     fallback when piano-sleep-pd=0.
++ *   - On any other error or when retry_on_denied is false: abort to wfi (0).
++ */
++static inline int
++piano_s2idle_pd_fallback_level(int failed_level, int64_t err, const uint8_t disabled[PIANO_PM_LEVELS],
++    bool retry_on_denied)
++{
++	if (!retry_on_denied || err != -3 || failed_level < 2) {
++		return 0;
++	}
++	int start = failed_level < PIANO_PM_LEVELS ? failed_level - 1 : PIANO_PM_LEVELS - 2;
++	for (int cand = start; cand >= 1; cand--) {
++		if (!disabled[cand]) {
++			return cand;
++		}
++	}
++	return 0;
++}
++
+ #endif /* PIANO_S2IDLE_POLICY_H */

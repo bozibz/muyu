@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Three-layer ownership manifest for xiaomipad7pro-macos (muyu / SM8635).
+#
+#   L0: Upstream-derived code pinned to a specific commit + optional local patch queue.
+#   L1: SM8635 SoC shared layer (drivers, bring-up, platform hooks shared across SM8635 boards).
+#   L2: muyu (Xiaomi Pad 7 Pro) device-specific layer, board config, firmware packaging, docs, and local tools.
+#
+# Every git-tracked file must match exactly one rule (first matching [[rules]] entry wins).
+# Validate coverage with: python3 tools/checks/check-layers.py [--info | --strict] [--refs-dir DIR]
+
+schema_version = 1
+
+[upstreams.erhai]
+repo = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+local_ref = "erhai-full"
+fork_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+exact_path_peak = "47bb61bf886c4047b21b314a09341cd0636bf227"
+head_commit = "190aa67ffd3069f0e4b33e0123f2e9b8c246e615"
+head_tag = "v0.14.0"
+note = "Primary structural ancestor. Peak blob match at 821a644b (706 blobs, 2026-12-09); peak exact-path match at 47bb61bf (513/2549, 2026-12-09)."
+
+[upstreams.unixnu]
+repo = "https://github.com/UniXNU/UniXNU"
+local_ref = "UniXNU"
+fork_commit = "647db5f144b5e6face7dfcd6fde3d4bcbefb53d4"
+head_commit = "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
+note = "Indirect ancestor via erhai and UniXNU-xiaomipad8pro imports; early shared tooling/headers match 42 blobs."
+
+[upstreams.adreno740]
+repo = "https://github.com/UniXNU/Adreno740"
+local_ref = "Adreno740"
+fork_commit = "c6cb924f630e3ce5e173192e29b132400fe9f828"
+head_commit = "0bd6c5e4528833401bd635224862c3f111587866"
+note = "KMD ancestor. 34/106 exact matches inside drivers/soc/gpu/drivers/Adreno740/; PR #36/#37/#38 selectively ported, PR #39 gpu_render_sched excluded."
+
+[upstreams.nativemetal]
+repo = "https://github.com/UniXNU/NativeMetal"
+local_ref = "NativeMetal"
+pinned_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+head_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+patch_queue = "userland/native-metal-v2/patches"
+pin_file = "pins/native-metal-v2.lock.toml"
+note = "NativeMetal V2 userland compiler/frontend pinned at HEAD with 23 local A735/muyu patches."
+
+[upstreams.software_aes]
+repo = "https://github.com/UniXNU/SoftwareAES"
+pinned_commit = "e060206f9128b40569edf12b46991828fa4633d3"
+origin_file = "drivers/common/crypto/ORIGIN.toml"
+
+[upstreams.unixnu_xiaomipad8pro]
+repo = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+pinned_commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+note = "Source of PianoDwc3, PianoNullEthernet, ARMPlatformStandIn, CmdDb.h, and k27/k273 tooling."
+
+# Same-chip (WCN7850) reference upstreams — tracked for cherry-picking only.
+# Do NOT replace our PianoWifi or Sm8750Bluetooth bases with these repositories.
+[references.ath12k_wifi]
+repo = "https://github.com/UniXNU/Ath12kWifi"
+local_ref = "Ath12kWifi"
+head_commit = "aa9a1b024ffb5ca782fda6a4f43c23e32f5383af"
+chip = "WCN7850"
+base_in_repo = "drivers/soc/wifi/PianoWifi"
+role = "reference-only"
+note = "Linux ath12k-based WCN7850 Wi-Fi driver (0 exact blob matches). Reference for MHI M3 sleep, SAE, AWDL/AirDrop, and host sim tests."
+
+[references.qca_bluetooth]
+repo = "https://github.com/UniXNU/QcaBluetooth"
+local_ref = "QcaBluetooth"
+head_commit = "2e10ce0cb3282d24ba511dc3ac11b9d108ec2073"
+chip = "WCN7850"
+base_in_repo = "drivers/soc/bluetooth"
+role = "reference-only"
+note = "WCN7850 Bluetooth driver (1 blob match). Reference for LE event mask, AWDL/LE scan coex, extended discovery, and 16K signing."
+
+[references.unixnu_sheng]
+repo = "https://github.com/UniXNU/UniXNU-sheng"
+local_ref = "UniXNU-sheng"
+head_commit = "b33607ab68f27a16f64ddf6562a2d2d1a8f6eb66"
+role = "reference-only"
+note = "SM8550/sheng macOS package layout reference, specifically package/Wifi*.{h,cpp} and AWDL/scan policy helpers."
+
+# ---------------------------------------------------------------------------
+# L0: Upstream-derived trees with pinned commit / ORIGIN.toml / patch queue
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "l0-nativemetal-v2"
+layer = "L0"
+globs = ["userland/native-metal-v2/**"]
+upstream = "nativemetal"
+upstream_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+patch_queue = "userland/native-metal-v2/patches"
+notes = "Pinned NativeMetal V2 patches + series + PAC rewrite helper."
+
+[[rules]]
+id = "l0-crypto-aes"
+layer = "L0"
+globs = ["drivers/common/crypto/**"]
+upstream = "software_aes"
+upstream_commit = "e060206f9128b40569edf12b46991828fa4633d3"
+origin_file = "drivers/common/crypto/ORIGIN.toml"
+notes = "UniXNU/SoftwareAES."
+
+[[rules]]
+id = "l0-adreno740-kmd"
+layer = "L0"
+globs = ["drivers/soc/gpu/drivers/Adreno740/**"]
+upstream = "adreno740"
+upstream_commit = "c6cb924f630e3ce5e173192e29b132400fe9f828"
+origin_file = "drivers/soc/gpu/drivers/Adreno740/ORIGIN.toml"
+notes = "Adreno740 KMD with SM8635/A735 adaptations and selective PR #36/#37/#38 ports."
+
+[[rules]]
+id = "l0-unixnu-xiaomipad8pro-drivers"
+layer = "L0"
+globs = [
+    "drivers/common/network/**",
+    "drivers/common/platform/**",
+    "drivers/common/include/CmdDb.h",
+    "drivers/common/include/CmdDb.UPSTREAM",
+    "drivers/soc/usb/host/PianoDwc3/**",
+]
+upstream = "unixnu_xiaomipad8pro"
+upstream_commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+notes = "Imported via ORIGIN.toml from UniXNU-xiaomipad8pro."
+
+[[rules]]
+id = "l0-unixnu-xiaomipad8pro-tools"
+layer = "L0"
+globs = ["tools/k27/**", "tools/k273/**"]
+upstream = "unixnu_xiaomipad8pro"
+upstream_commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+notes = "k27/k273 kernelcache and ADT tooling imported via ORIGIN.toml."
+
+[[rules]]
+id = "l0-kernel-patches"
+layer = "L0"
+globs = ["kernel/patches/**", "kernel/config/**"]
+upstream = "erhai"
+upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+patch_queue = "kernel/patches/xnu-12377.121.6"
+notes = "XNU 12377.121.6 patch series and kernel configs forked from erhai."
+
+[[rules]]
+id = "l0-boot-patches"
+layer = "L0"
+globs = ["boot/patches/**"]
+upstream = "erhai"
+upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+patch_queue = "boot/patches"
+notes = "UniXNU/ADT boot patches."
+
+[[rules]]
+id = "l0-image-patches"
+layer = "L0"
+globs = ["image/patches/**"]
+upstream = "erhai"
+upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+patch_queue = "image/patches"
+notes = "apfsprogs and linux-apfs-rw patches."
+
+[[rules]]
+id = "l0-erhai-turnip-contracts"
+layer = "L0"
+globs = [
+    "drivers/soc/gpu/gpu_abi.h",
+    "drivers/soc/gpu/GpuFrame.h",
+    "drivers/common/include/SurfacePixels.h",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "Frozen TurnipMetal GPU/display shared contract headers ported from erhai v0.15.0 c5dee36 (BSD-2-Clause-Patent)."
+
+[[rules]]
+id = "l0-erhai-turnip-gpu-core"
+layer = "L0"
+globs = [
+    "drivers/soc/gpu/kits/ArmSmmu4K/**",
+    "drivers/soc/gpu/core/**",
+    "drivers/soc/gpu/package/MuyuGpuGovernor.h",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "ArmSmmu4KPaged, Sm8750Gpu/core, and A830Governor (MuyuGpuGovernor.h) ported from erhai v0.15.0 c5dee36 (MIT)."
+
+[[rules]]
+id = "l0-erhai-turnip-userland"
+layer = "L0"
+globs = ["userland/metal/**"]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+patch_queue = "userland/metal/mesa"
+notes = "TurnipMetal userland driver, backend, compiler, native macOS builder, and 31 MIT Mesa 410402205e patches ported from erhai v0.15.0 c5dee36 for SM8635 Adreno A735 (BSD-2-Clause-Patent + MIT)."
+
+[[rules]]
+id = "l0-erhai-turnip-pins"
+layer = "L0"
+globs = [
+    "pins/mesa.lock.toml",
+    "pins/metal-compiler.lock.toml",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "TurnipMetal Mesa 410402205e and LLVM 21.1.8 compiler pin lockfiles ported from erhai v0.15.0 c5dee36 (BSD-2-Clause-Patent)."
+
+[[rules]]
+id = "l0-common-core"
+layer = "L0"
+globs = [
+    "drivers/common/block-io/**",
+    "drivers/common/include/**",
+    "drivers/common/log/**",
+    "drivers/common/policy/**",
+    "drivers/common/ramblock/**",
+    "drivers/common/smmu/**",
+]
+upstream = "erhai"
+upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+notes = "Common driver infrastructure shared with erhai."
+
+[[rules]]
+id = "l0-erhai-boot-mailbox"
+layer = "L0"
+globs = [
+    "drivers/common/boot-mailbox/**",
+    "drivers/common/privilege/**",
+]
+upstream = "erhai"
+upstream_commit = "190aa67ffd3069f0e4b33e0123f2e9b8c246e615"
+notes = "ErhaiBootMailbox and CallerPrivilege ported from erhai 190aa67 (BSD-2-Clause-Patent)."
+
+[[rules]]
+id = "l0-upstream-diff-and-pins"
+layer = "L0"
+globs = ["pins/**"]
+upstream = "erhai"
+upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
+notes = "Upstream lock/pin manifests."
+
+# ---------------------------------------------------------------------------
+# L1: SM8635 SoC shared layer
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "l1-common-hid"
+layer = "L1"
+globs = ["drivers/common/hid/**"]
+notes = "Shared SM8635 HID event and sensor contract headers + host tests."
+
+[[rules]]
+id = "l1-common-irq"
+layer = "L1"
+globs = ["drivers/common/irq/**"]
+notes = "Shared SM8635 interrupt, TLMM, PDC, and adaptive-poll helpers (canonical PianoIrq.h)."
+
+[[rules]]
+id = "l1-common-power"
+layer = "L1"
+globs = ["drivers/common/power/**"]
+notes = "Clean-room SM8635 predictive cpuidle governor helper."
+
+[[rules]]
+id = "l1-soc-drivers"
+layer = "L1"
+globs = ["drivers/soc/**"]
+notes = "SM8635 SoC drivers: GPU glue, DPU/DP/GOP display, USB, UFS, ADSP, power, thermal, video, Wi-Fi (PianoWifi), BT (Sm8750Bluetooth), frametrace."
+
+[[rules]]
+id = "l1-boot-soc"
+layer = "L1"
+globs = [
+    "boot/adt/**",
+    "boot/darwin/**",
+    "boot/diagnostic/**",
+    "boot/guard/**",
+    "boot/menu/**",
+    "boot/stage0/**",
+]
+notes = "SM8635 ADT generation, Darwin handoff, stage0 and diagnostic boot."
+
+[[rules]]
+id = "l1-firmware-soc"
+layer = "L1"
+globs = [
+    "firmware/boot-manager/**",
+    "firmware/diagnostic/**",
+    "firmware/ufs-loader/**",
+]
+notes = "UEFI boot-manager, diagnostic firmware, and UFS loader."
+
+# ---------------------------------------------------------------------------
+# L2: muyu (Xiaomi Pad 7 Pro) device layer, packaging, docs, tools, and tests
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "l2-board-muyu"
+layer = "L2"
+globs = [
+    "boards/**",
+    "inputs/muyu-memory.json",
+    "kernel/experimental/xnu-12377.121.6/muyu-sm8635-*.patch",
+    "kernel/experimental/xnu-12377.121.6/muyu-sm8635-*.patch.license",
+    "drivers/board/muyu/**",
+    "drivers/common/MuyuDevProxy/**",
+    "drivers/common/config/**",
+    "firmware/muyu/**",
+]
+notes = "muyu board config, audio/touch/input/backlight drivers, and board firmware."
+
+[[rules]]
+id = "l2-image-userland"
+layer = "L2"
+globs = [
+    "image/*",
+    "image/bringup/**",
+    "userland/**",
+]
+notes = "macOS volume/root builders and device userland services/utilities."
+
+[[rules]]
+id = "l2-tools-tests-docs"
+layer = "L2"
+globs = [
+    "tools/**",
+    "tests/**",
+    "docs/**",
+    ".github/**",
+    "LICENSE",
+    "LICENSES/**",
+    "NOTICE",
+    "PROVENANCE.md",
+    "README.md",
+    "README.zh-CN.md",
+    "VERSION",
+    "layers.toml",
+    "porting.toml",
+    ".gitattributes",
+    ".gitignore",
+]
+notes = "Repository checks, host tests, docs, and metadata."

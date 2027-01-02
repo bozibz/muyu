@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:00:00 +0800
+Subject: [PATCH] vm: bound opt-in shared-region unnest backtraces
+
+SPDX-License-Identifier: APSL-2.0
+
+Log at most four suspect unnest call stacks when the existing diagnostic
+control is set to 4. Keep the mapping behavior unchanged.
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 0b3cc71..643d96b 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -42,6 +42,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/debug.h>
++#include <kern/backtrace.h>
+ #include <kern/extmod_statistics.h>
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+@@ -847,6 +848,18 @@ log_unnest_badness(
+ 		}
+ 	}
+ 
++	/* Opt-in diagnostic; bound stack logging to four suspect unnest events. */
++	if (shared_region_unnest_logging == 4 && s < lowest_unnestable_addr) {
++		static unsigned int samples;
++		if (__sync_fetch_and_add(&samples, 1) < 4) {
++			uintptr_t frames[16];
++			unsigned int count = backtrace(frames, 16, NULL, NULL);
++			for (unsigned int i = 0; i < count; ++i) {
++				printf("unnest caller[%u] = %p\n", i, (void *)frames[i]);
++			}
++		}
++	}
++
+ 	DTRACE_VM4(log_unnest_badness,
+ 	    vm_map_t, m,
+ 	    vm_map_offset_t, s,

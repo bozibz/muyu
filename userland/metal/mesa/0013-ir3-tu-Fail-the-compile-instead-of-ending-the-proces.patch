@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:45:01 +0800
+Subject: [PATCH] ir3, tu: Fail the compile instead of ending the process
+
+A shader the compiler cannot handle reached abort() or exit(), and one that
+never ends or that spilling cannot fit went on into undefined behaviour.
+Leave through ir3_compile_shader_nir()'s error path, and have
+tu_shader_create() report a missing variant.
+
+With a variable workgroup size, the caller bounds the size by the waves there
+can be, so too few of them for some size is no failure.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3.c              | 12 ++++++++----
+ src/freedreno/ir3/ir3_compiler_nir.c | 15 +++++++++------
+ src/freedreno/ir3/ir3_context.c      |  6 +-----
+ src/freedreno/ir3/ir3_context.h      |  8 ++++----
+ src/freedreno/ir3/ir3_ra.c           |  8 ++++++--
+ src/freedreno/ir3/ir3_shader.c       |  2 +-
+ src/freedreno/vulkan/tu_shader.cc    |  9 ++++++++-
+ 7 files changed, 37 insertions(+), 23 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 95a4658..1ceb90c 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -284,13 +284,17 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+        *
+        * TODO: Could we spill branchstack or is there other way around?
+        * Blob just explodes in such case.
++       *
++       * With a variable workgroup size, the caller bounds the size by the
++       * waves there can be.
+        */
+-      if (v->has_barrier && (max_waves < waves_per_wg)) {
++      if (v->has_barrier && !v->local_size_variable &&
++          max_waves < waves_per_wg) {
+          mesa_loge(
+             "Compute shader (%s) which has workgroup barrier cannot be used "
+             "because it's impossible to have enough concurrent waves.",
+             v->name);
+-         exit(1);
++         return 0;
+       }
+ 
+       /* Due to round_robin_errata we may be unable to support forward progress
+@@ -302,7 +306,7 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+                "Compute shader (%s) requires forward progress but uses more "
+                "than 8 waves.",
+                v->name);
+-            exit(1);
++            return 0;
+          }
+          max_waves = MIN2(max_waves, 8);
+       }
+@@ -711,7 +715,7 @@ ir3_find_end(struct ir3 *ir)
+             return instr;
+       }
+    }
+-   UNREACHABLE("couldn't find end instruction");
++   return NULL;
+ }
+ 
+ static struct ir3_instruction *
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index d39e355..de84215 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -4527,8 +4527,6 @@ emit_block(struct ir3_context *ctx, nir_block *nblock)
+       ctx->cur_instr = instr;
+       emit_instr(ctx, instr);
+       ctx->cur_instr = NULL;
+-      if (ctx->error)
+-         return;
+    }
+ 
+    for (int i = 0; i < ARRAY_SIZE(ctx->block->successors); i++) {
+@@ -5906,14 +5904,13 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+ 
+    bool is_preamble_speculatable = ir3_nir_is_preamble_speculatable(ctx->s);
+ 
+-   emit_instructions(ctx);
+-
+-   if (ctx->error) {
+-      DBG("EMIT failed!");
++   if (setjmp(ctx->error)) {
+       ret = -1;
+       goto out;
+    }
+ 
++   emit_instructions(ctx);
++
+    ir = so->ir = ctx->ir;
+ 
+    if (so->type == MESA_SHADER_FRAGMENT && so->reads_shading_rate &&
+@@ -6130,6 +6127,12 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+ 
+    IR3_PASS(ir, ir3_remove_unreachable);
+ 
++   if (!ir3_find_end(ir)) {
++      mesa_loge("Shader (%s) never ends.", so->name);
++      ret = -1;
++      goto out;
++   }
++
+    IR3_PASS(ir, ir3_array_to_ssa);
+ 
+    ir3_calc_reconvergence(so);
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+index d1c5fad..449368e 100644
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -353,12 +353,8 @@ ir3_context_error(struct ir3_context *ctx, const char *format, ...)
+    va_end(ap);
+    nir_log_shader_annotated(ctx->s, errors);
+    ralloc_free(errors);
+-   ctx->error = true;
+ 
+-   /* Make sure this is really NORETURN, even on release builds where
+-    * UNREACHABLE might fall-through.
+-    */
+-   abort();
++   longjmp(ctx->error, 1);
+ }
+ 
+ static struct ir3_instruction *
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+index 093215d..e169e57 100644
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -9,6 +9,8 @@
+ #ifndef IR3_CONTEXT_H_
+ #define IR3_CONTEXT_H_
+ 
++#include <setjmp.h>
++
+ #include "ir3.h"
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+@@ -135,10 +137,8 @@ struct ir3_context {
+ 
+    unsigned prefetch_limit;
+ 
+-   /* set if we encounter something we can't handle yet, so we
+-    * can bail cleanly and fallback to TGSI compiler f/e
+-    */
+-   bool error;
++   /* Where ir3_context_error() returns to, to fail the compile. */
++   jmp_buf error;
+ };
+ 
+ struct ir3_context_funcs {
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index 463cd70..13c6cf6 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2899,8 +2899,12 @@ ir3_ra(struct ir3_shader_variant *v)
+       d("\thalf: %u", max_pressure.half);
+       d("\tshared: %u", max_pressure.shared);
+ 
+-      assert(max_pressure.full <= limit_pressure.full &&
+-             max_pressure.half <= limit_pressure.half);
++      if (max_pressure.full > limit_pressure.full ||
++          max_pressure.half > limit_pressure.half) {
++         mesa_loge("Shader (%s) needs more registers than spilling leaves it.",
++                   v->name);
++         goto fail;
++      }
+       spilled = true;
+    }
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index c0f2d4c..64e3ae3 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -518,7 +518,7 @@ compile_variant(struct ir3_shader *shader, struct ir3_shader_variant *v)
+    }
+ 
+    assemble_variant(v, shader->nir->info.internal);
+-   if (!v->bin) {
++   if (!v->bin || !v->info.max_waves) {
+       mesa_loge("assemble failed! (%s:%s)", shader->nir->info.name,
+                 shader->nir->info.label);
+       return false;
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 853f02d..337b12c 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3843,16 +3843,23 @@ tu_shader_create(struct tu_compiler *tc,
+    shader->variant =
+       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+ 
+-   if (ir3_exceeds_safe_constlen(shader->variant)) {
++   bool compiled = shader->variant != NULL;
++   if (compiled && ir3_exceeds_safe_constlen(shader->variant)) {
+       struct ir3_shader_key safe_constlen_key = *ir3_key;
+       safe_constlen_key.safe_constlen = true;
+       shader->safe_const_variant =
+          ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
+                                    executable_info);
++      compiled = shader->safe_const_variant != NULL;
+    }
+ 
+    ir3_shader_destroy(ir3_shader);
+ 
++   if (!compiled) {
++      tu_shader_free(shader, tc->alloc);
++      return VK_ERROR_UNKNOWN;
++   }
++
+    shader->view_mask = key->multiview_mask;
+ 
+    switch (shader->variant->type) {

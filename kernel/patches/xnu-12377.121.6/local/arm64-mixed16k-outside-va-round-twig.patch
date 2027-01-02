@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 10:46:00 +0800
+Subject: [PATCH] arm64: round outside-memory VA span to twig size for mixed16k
+
+On 16 KiB pages (XNU_ARM64_16K_PAGES=1), ARM_TT_L1_SIZE is 64 GiB
+rather than 1 GiB. ROUND_L1(length) rounds a 2 GiB outside-memory span
+up to 64 GiB, placing arm_vm_outside_va at 0xffffffdf00000000 below
+VM_MIN_KERNEL_AND_KEXT_ADDRESS + 4 GiB (0xffffffe100000000) and
+panicking early in arm_vm_init() before console_pstore_init().
+
+arm_vm_outside_base and arm_vm_outside_end are already aligned to
+ARM_TT_TWIG_SIZE (2 MiB on 4 KiB pages, 32 MiB on 16 KiB pages) in
+arm_vm_outside_init(), and pmap_adopt_outside_page() expands any
+missing L1/L2/L3 tables dynamically via pmap_expand(). Round length with
+ROUND_TWIG(length) instead of ROUND_L1(length).
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 53f709f..cd2ffa1 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2291,12 +2291,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	if (arm_vm_outside_end != 0) {
+ 		/*
+ 		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
+-		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
++		 * span's own length (to a whole twig entry) under it, far above the low globals' alias at the bottom.
+ 		 */
+ 		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
+ 		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
+ 
+-		arm_vm_outside_va = under - ROUND_L1(length);
++		arm_vm_outside_va = under - ROUND_TWIG(length);
+ 		arm_vm_outside_va_end = arm_vm_outside_va + length;
+ 		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rponeawa <rponeawa@qq.com>
+Date: Sun, 15 Nov 2026 06:17:11 +0000
+Subject: [PATCH] vm: probe every page in loader-listed outside memory
+
+Origin: https://github.com/UniXNU/UniXNU/commit/0282fdd9322527e8ceb39e68151504b3a59a8e47
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 453c294..55bd343 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3086,9 +3086,9 @@ ml_adopt_outside_memory(void)
+ 			const kern_return_t kr = pmap_adopt_outside_page(pn);
+ 
+ 			if (kr == KERN_PROTECTION_FAILURE) {
+-				/* Another owner's memory: the rest of the run is left alone, so a run costs one refused load. */
+-				refused += (uint32_t)atop(end - pa);
+-				break;
++				/* Protected pages stay unmanaged; probe every page of the free run. */
++				refused++;
++				continue;
+ 			}
+ 			if (kr != KERN_SUCCESS) {
+ 				refused++;

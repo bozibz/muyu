@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sun, 27 Dec 2026 12:25:00 +0800
+Subject: [PATCH] arm64: keep per-voter ARC proxy votes across subsequent HLOS votes
+
+DRV-2 holds a single word per ARC rail. Track proxy votes in per-(voter, addr)
+slots inside struct piano_rpmh_cache (PIANO_RPMH_MAX_PROXIES = 8) and raise
+every active RPMh write to at least the maximum active proxy level on that rail
+while keeping the HLOS's own vote unmodified in the cache. Release a voter's
+slot with level 0; multiple voters on the same rail never overwrite each other
+downward. Clean-room port of erhai 8a3f9a21 design (APSL-2.0).
+
+License: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -413,7 +413,12 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 			}
+ 			bool rec = (off == 0u && !piano_rpmh_first_logged);
+ 			struct piano_rpmh_tx_diag diag = { 0 };
+-			kr = piano_rpmh_amc_send_chunk_locked(&cmds[off], chunk, &diag);
++			struct piano_rpmh_cmd sent[PIANO_RPMH_MAX_NCPT];
++			for (uint32_t c = 0u; c < chunk; c++) {
++				sent[c] = cmds[off + c];
++				sent[c].data = piano_rpmh_raised(&piano_rpmh_cache, sent[c].addr, sent[c].data);
++			}
++			kr = piano_rpmh_amc_send_chunk_locked(sent, chunk, &diag);
+ 			if (kr != KERN_SUCCESS) {
+ 				piano_rpmh_tx_err++;
+ 				break;
+@@ -479,6 +484,57 @@ piano_rpmh_adsp_handover(void)
+ 	piano_rpmh_lock_release(istate);
+ }
+ 
++/*
++ * A vote on an ARC rail beside the HLOS's own (piano_rpmh_raised): e.g., a remote processor's
++ * proxy vote while starting or a PHY's while its link rate requires it. Level 0 releases the
++ * voter's slot; voters must release before sleep because sleep/wake TCSes record only HLOS votes.
++ * 待对照 muyu 实时 FDT/厂商模块核实: SM8635 DRV-2 proxy voter concurrency and rail word aggregation.
++ */
++kern_return_t
++piano_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level)
++{
++	if (addr == 0u) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	piano_rpmh_ensure_init();
++	if (piano_rsc_drv2 == NULL) {
++		return KERN_FAILURE;
++	}
++	boolean_t istate = FALSE;
++	if (!piano_rpmh_lock_acquire(&istate)) {
++		return KERN_OPERATION_TIMED_OUT;
++	}
++	kern_return_t kr = KERN_RESOURCE_SHORTAGE;
++	struct piano_rpmh_proxy *slot = piano_rpmh_proxy_slot(&piano_rpmh_cache, voter, addr);
++	if (slot == NULL) {
++		if (level == 0u) {
++			kr = KERN_SUCCESS;
++		}
++	} else {
++		const struct piano_rpmh_proxy before = *slot;
++		if (before.level == 0u && level == 0u) {
++			kr = KERN_SUCCESS;
++		} else {
++			*slot = (struct piano_rpmh_proxy){ voter, addr, level };
++			const struct piano_rpmh_cmd cmd = {
++				.addr = addr,
++				.data = piano_rpmh_raised(&piano_rpmh_cache, addr, piano_rpmh_own_vote(&piano_rpmh_cache, addr)),
++				.wait = 1u,
++			};
++			struct piano_rpmh_tx_diag diag = { 0 };
++			kr = piano_rpmh_amc_send_chunk_locked(&cmd, 1u, &diag);
++			if (kr != KERN_SUCCESS) {
++				*slot = before;
++				piano_rpmh_tx_err++;
++			} else {
++				piano_rpmh_tx_count++;
++			}
++		}
++	}
++	piano_rpmh_lock_release(istate);
++	return kr;
++}
++
+ static void
+ piano_rpmh_write_ctrl_tcs(uint32_t tcs_id, const struct piano_rpmh_tcs_batch *b)
+ {
+@@ -4092,6 +4148,12 @@ piano_rpmh_adsp_handover(void)
+ {
+ }
+ 
++kern_return_t
++piano_rpmh_proxy_arc(uint32_t voter __unused, uint32_t addr __unused, uint32_t level __unused)
++{
++	return KERN_FAILURE;
++}
++
+ void
+ piano_s2idle_set_display_quiesced(bool quiesced __unused)
+ {
+
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 30b53a3..aa71324 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -61,6 +61,7 @@ extern uint32_t sm8750_rpmh_drv2_owner;
+ kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+ kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+ void piano_rpmh_adsp_handover(void);
++kern_return_t piano_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
+ void piano_s2idle_set_display_quiesced(bool quiesced);
+ void piano_s2idle_set_video_quiesced(bool quiesced);
+ #endif
+@@ -84,6 +85,7 @@ void piano_s2idle_set_video_quiesced(bool quiesced);
+ #define PIANO_RPMH_FAST_PATH_TCS_CNT   1u
+ #define PIANO_RPMH_TOTAL_TCS           8u
+ #define PIANO_RPMH_MAX_NCPT            16u
++#define PIANO_RPMH_MAX_PROXIES         8u
+ #define PIANO_RPMH_SLEEP_SLOTS_MAX     (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
+ #define PIANO_RPMH_FAST_PATH_SLOTS_MAX (PIANO_RPMH_FAST_PATH_TCS_CNT * PIANO_RPMH_MAX_NCPT)
+ 
+@@ -214,7 +216,18 @@ struct piano_rpmh_boot_active_cap {
+ 	bool                               captured;
+ };
+ 
++/*
++ * One voter's ARC level beside the HLOS's own vote (piano_rpmh_proxy_arc); level 0: free.
++ * 待对照 muyu 实时 FDT/厂商模块核实: SM8635 DRV-2 proxy voter concurrency and rail word aggregation.
++ */
++struct piano_rpmh_proxy {
++	uint32_t voter;
++	uint32_t addr;
++	uint32_t level;
++};
++
+ struct piano_rpmh_cache {
++	struct piano_rpmh_proxy       proxies[PIANO_RPMH_MAX_PROXIES];
+ 	struct piano_rpmh_bcm_meta    bcms[PIANO_RPMH_MAX_BCMS];
+ 	uint32_t                      bcm_count;
+ 	struct piano_rpmh_cache_entry entries[PIANO_RPMH_MAX_CACHE];
+@@ -2256,4 +2269,60 @@ piano_ddr_stats_format_delta(const struct piano_ddr_stats_snap *before,
+ 	piano_line_packer_finish(&packer);
+ }
+ 
++/*
++ * DRV-2 keeps one word per ARC rail. Each proxy vote sits in its own (voter, addr) slot;
++ * every active write for that rail goes out at least at the maximum of all active proxy
++ * votes and the caller's own vote, while the cache keeps only the HLOS's own vote.
++ * 待对照 muyu 实时 FDT/厂商模块核实: SM8635 DRV-2 rail word aggregation and proxy release ordering.
++ */
++static inline uint32_t
++piano_rpmh_raised(const struct piano_rpmh_cache *c, uint32_t addr, uint32_t own)
++{
++	if (c == NULL) {
++		return own;
++	}
++	for (uint32_t i = 0u; i < PIANO_RPMH_MAX_PROXIES; i++) {
++		if (c->proxies[i].addr == addr && c->proxies[i].level > own) {
++			own = c->proxies[i].level;
++		}
++	}
++	return own;
++}
++
++/* The HLOS's own awake vote on an ARC as the cache has it, or 0 when absent. */
++static inline uint32_t
++piano_rpmh_own_vote(const struct piano_rpmh_cache *c, uint32_t addr)
++{
++	if (c == NULL) {
++		return 0u;
++	}
++	for (uint32_t i = 0u; i < c->count; i++) {
++		if (c->entries[i].addr == addr && c->entries[i].wake_val != UINT32_MAX) {
++			return c->entries[i].wake_val;
++		}
++	}
++	return 0u;
++}
++
++/* Active slot matching (voter, addr), else the first free slot (level == 0), else NULL. */
++static inline struct piano_rpmh_proxy *
++piano_rpmh_proxy_slot(struct piano_rpmh_cache *c, uint32_t voter, uint32_t addr)
++{
++	if (c == NULL || addr == 0u) {
++		return NULL;
++	}
++	struct piano_rpmh_proxy *free_slot = NULL;
++	for (uint32_t i = 0u; i < PIANO_RPMH_MAX_PROXIES; i++) {
++		struct piano_rpmh_proxy *p = &c->proxies[i];
++		if (p->level == 0u) {
++			if (free_slot == NULL) {
++				free_slot = p;
++			}
++		} else if (p->voter == voter && p->addr == addr) {
++			return p;
++		}
++	}
++	return free_slot;
++}
++
+ #endif /* _ARM64_PIANO_RPMH_H_ */

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The upstream of this tree: the import commit holds these upstream paths unchanged at this commit,
+# each here without its leading package/; tools/lab/upstream-diff compares and merges later commits.
+url = "https://github.com/UniXNU/SoftwareAES"
+commit = "e060206f9128b40569edf12b46991828fa4633d3"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "NativeAES.cpp",
+    "OriginalAESABI.h",
+    "LICENSE",
+]

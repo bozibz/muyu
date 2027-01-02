@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Wed, 23 Dec 2026 23:41:31 +0800
+Subject: [PATCH] arm64: add default-off read-only sys-pm-vx@c320000 status
+ dump
+
+Verified directly against muyu-stock-dtb.dtb:
+  sys-pm-vx@c320000: compatible = "qcom,sys-pm-violators", "qcom,sys-pm-cliffs";
+                     reg = <0xc320000 0x400>; qcom,qmp = <0x23>;
+
+- New clean-room header osfmk/arm64/piano_sys_pm_vx.h with zero write callbacks,
+  strict DTB window check (0x0C320000 / 0x400), all-0xffffffff fail-closed handling,
+  bounded closing-paren-safe summary formatting, and chunked log emission
+  (<= 220 B per line including prefix and trailing "\n", strictly < 256 B
+  SERIAL_CONS_BUF_SIZE) so 16+ full-width active words never truncate.
+- Default-off boot-arg piano-sleep-vx=0 (added to piano_s2idle_gates): unmapped,
+  zero MMIO reads/writes, reports vx=off in machdep.piano_sleep.
+- When piano-sleep-vx=1, maps read-only via io_map(..., VM_WIMG_IO, VM_PROT_READ, true),
+  captures at piano_sleep_init() and after suspend wake, logs piano-vx: summary
+  via piano_sys_pm_vx_emit_log(), and exposes ; vx=ro@0xc320000(...) in machdep.piano_sleep.
+
+License: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index d53b0ed..3ccd173 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -69,6 +69,7 @@ extern char *proc_name_address(void *);
+ #include <console/serial_protos.h>
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_rpmh_stats.h>
++#include <arm64/piano_sys_pm_vx.h>
+ #include <arm64/piano_pdc.h>
+ #include <arm64/piano_ipcc.h>
+ #include <arm64/piano_reset_cause.h>   /* the wake-reason byte's high half */
+@@ -423,6 +424,35 @@ static void piano_rpmh_emit_printf(void *ctx, const char *line);
+ static uint32_t piano_sleep_mmcx_release;         /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video quiesced (default 0) */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
++static const volatile uint8_t *piano_sys_pm_vx;
++static struct piano_sys_pm_vx_snap piano_sys_pm_vx_snap;
++
++static uint32_t
++piano_sys_pm_vx_rd32(void *ctx __unused, uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_sys_pm_vx + off);
++}
++
++static void
++piano_sys_pm_vx_emit_printf(void *ctx __unused, const char *line)
++{
++	printf("%s\n", line);
++}
++
++static void
++piano_sys_pm_vx_capture_and_log(const char *tag, bool emit_log)
++{
++	if (!piano_s2idle_vx_allowed(piano_sleep_vx, piano_sys_pm_vx != NULL)) {
++		return;
++	}
++	piano_sys_pm_vx_capture(piano_sleep_vx, PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE,
++	    piano_sys_pm_vx_rd32, NULL, &piano_sys_pm_vx_snap);
++	if (emit_log) {
++		(void)piano_sys_pm_vx_emit_log(&piano_sys_pm_vx_snap, tag,
++		    piano_sys_pm_vx_emit_printf, NULL);
++	}
++}
+ 
+ static void
+ piano_s2idle_gates_parse(void)
+@@ -447,6 +477,10 @@ piano_s2idle_gates_parse(void)
+ 	if (PE_parse_boot_argn("piano-sleep-mmcx-release", &v, sizeof(v))) {
+ 		piano_sleep_mmcx_release = piano_s2idle_gate_norm(v);
+ 	}
++	v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-vx", &v, sizeof(v))) {
++		piano_sleep_vx = piano_s2idle_gate_norm(v);
++	}
+ }
+ 
+ static void
+@@ -854,6 +888,7 @@ piano_rpmh_log_tcs_snap(uint32_t n)
+ 	piano_disp_rsc_format_snap(&piano_rpmh_cache, &piano_disp_rsc_snap, n, piano_rpmh_emit_printf, NULL);
+ 	piano_ddr_stats_capture(piano_rpmh_stats, &piano_ddr_stats_wake);
+ 	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, n, piano_rpmh_emit_printf, NULL);
++	piano_sys_pm_vx_capture_and_log("wake", true);
+ }
+ 
+ static inline void
+@@ -4264,6 +4299,18 @@ piano_sleep_format(char *buf, size_t len)
+ 			    (unsigned)PIANO_SLEEP_SDAM_OFFSET, sdam_ok ? "ready" : "off"));
+ 		}
+ 	}
++	if (n < len) {
++		if (piano_sleep_vx == 0u) {
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=off"));
++		} else if (piano_sys_pm_vx == NULL) {
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=unmapped"));
++		} else {
++			char vx_buf[224];
++			(void)piano_sys_pm_vx_format(&piano_sys_pm_vx_snap, vx_buf, sizeof(vx_buf),
++			    PIANO_SYS_PM_VX_SYSCTL_SHOW);
++			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=%s", vx_buf));
++		}
++	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+ 	}
+@@ -4324,6 +4371,22 @@ piano_sleep_init(void)
+ 		    piano_sleep_pd != 0 ? "piano-sleep-pd=1" : "piano-sleep-pd-probe=1");
+ 	}
+ 	piano_pm_probe();
++	if (piano_sleep_vx == 1u && piano_sys_pm_vx == NULL) {
++		if (piano_sys_pm_vx_window_valid(PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE)) {
++			/* Strictly read-only Device-nGnRnE mapping (zero MMIO writes possible). */
++			piano_sys_pm_vx = (const volatile uint8_t *)io_map(
++			    PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE, VM_WIMG_IO, VM_PROT_READ, true);
++			if (piano_sys_pm_vx != NULL) {
++				piano_sys_pm_vx_capture_and_log("boot", true);
++			} else {
++				printf("piano-vx: read-only map of %#llx+%#x failed\n",
++				    (unsigned long long)PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE);
++			}
++		} else {
++			printf("piano-vx: window %#llx+%#x rejected (DTB mismatch)\n",
++			    (unsigned long long)PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE);
++		}
++	}
+ 	piano_llcc_live_init();   /* k27 0064 */
+ 	/* Ensure LowResetVectorBase PA is populated before piano_sleep_level() checks resume_ready. */
+ 	piano_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index 6bf1f45..2e09de9 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -403,9 +403,10 @@ struct piano_s2idle_gates {
+ 	uint32_t rpmh_flush; /* piano-sleep-rpmh-flush=0/1: RPMh SLEEP/WAKE TCS flush writes (default 0) */
+ 	uint32_t bcm_all;      /* piano-sleep-bcm-all=0/1: boot-chain ACTIVE TCS + unused HLOS BCM withdrawal & xo.lvl wake vote (default 0) */
+ 	uint32_t mmcx_release; /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video both quiesced (default 0) */
++	uint32_t vx;           /* piano-sleep-vx=0/1: opt-in strictly read-only sys-pm-vx@c320000 status dump (default 0) */
+ };
+ 
+-#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u, 0u }
++#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u, 0u, 0u }
+ 
+ static inline uint32_t
+ piano_s2idle_gate_norm(uint32_t val)
+@@ -443,6 +444,12 @@ piano_s2idle_bcm_all_allowed(uint32_t bcm_all_gate)
+ 	return bcm_all_gate == 1u;
+ }
+ 
++static inline bool
++piano_s2idle_vx_allowed(uint32_t vx_gate, bool mapped)
++{
++	return vx_gate == 1u && mapped;
++}
++
+ /* ---- 6. PMIC RTC alarm feeding the 32 s Gunyah WDT during s2idle ---- */
+ 
+ #define PIANO_S2IDLE_RTC_FEED_S      10u /* Gunyah WDT bark 30 s / bite 32 s */
+diff --git a/osfmk/arm64/piano_sys_pm_vx.h b/osfmk/arm64/piano_sys_pm_vx.h
+new file mode 100644
+index 0000000..f2b483f
+--- /dev/null
++++ b/osfmk/arm64/piano_sys_pm_vx.h
+@@ -0,0 +1,292 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Clean-room, strictly read-only status dumper for SM8635 sys-pm-vx@c320000
++ * (muyu-stock-dtb.dtb: compatible = "qcom,sys-pm-violators", "qcom,sys-pm-cliffs";
++ * reg = <0xc320000 0x400>; qcom,qmp = <0x23>).
++ *
++ * Default-off via boot-arg piano-sleep-vx=0 (unmapped, zero MMIO reads/writes).
++ * Zero write callbacks exist in this API.
++ */
++
++#ifndef _ARM64_PIANO_SYS_PM_VX_H_
++#define _ARM64_PIANO_SYS_PM_VX_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PIANO_SYS_PM_VX_PA           0x0C320000ULL
++#define PIANO_SYS_PM_VX_SIZE         0x400u
++#define PIANO_SYS_PM_VX_WORDS        (PIANO_SYS_PM_VX_SIZE / 4u)
++#define PIANO_SYS_PM_VX_MAX_ACTIVE   16u
++#define PIANO_SYS_PM_VX_SYSCTL_SHOW  8u
++/*
++ * XNU SERIAL_CONS_BUF_SIZE = 256; keep every emitted log line (including
++ * "piano-vx: <tag> " prefix and trailing "\n") <= 220 bytes so 16+ full-width
++ * 0xdeadbeef entries never truncate or drop their closing ')'.
++ */
++#define PIANO_SYS_PM_VX_LOG_LINE_MAX 220u
++
++typedef void (*piano_sys_pm_vx_emit_fn)(void *ctx, const char *line);
++
++struct piano_sys_pm_vx_word {
++	uint16_t off;
++	uint32_t val;
++};
++
++struct piano_sys_pm_vx_snap {
++	bool                        mapped;
++	bool                        valid;
++	bool                        all_ff;
++	uint32_t                    words_read;
++	uint32_t                    nonzero_cnt;
++	uint32_t                    ff_cnt;
++	uint32_t                    w0;
++	uint32_t                    w1;
++	struct piano_sys_pm_vx_word active[PIANO_SYS_PM_VX_MAX_ACTIVE];
++	uint32_t                    active_cnt;
++};
++
++static inline bool
++piano_sys_pm_vx_window_valid(uint64_t pa, uint32_t size)
++{
++	/* Fail closed unless both base and size match muyu-stock-dtb.dtb exactly. */
++	return pa == PIANO_SYS_PM_VX_PA && size == PIANO_SYS_PM_VX_SIZE;
++}
++
++static inline size_t
++piano_vx_append_str(char *out, size_t cap, size_t pos, const char *s)
++{
++	if (cap == 0u || s == NULL) {
++		return pos;
++	}
++	while (*s != '\0' && pos + 1u < cap) {
++		out[pos++] = *s++;
++	}
++	out[pos] = '\0';
++	return pos;
++}
++
++static inline size_t
++piano_vx_append_u32(char *out, size_t cap, size_t pos, uint32_t v)
++{
++	char tmp[10];
++	size_t n = 0u;
++	if (v == 0u) {
++		return piano_vx_append_str(out, cap, pos, "0");
++	}
++	while (v != 0u && n < sizeof(tmp)) {
++		tmp[n++] = (char)('0' + (v % 10u));
++		v /= 10u;
++	}
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (cap > 0u) {
++		out[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_vx_append_hex(char *out, size_t cap, size_t pos, uint32_t v)
++{
++	static const char hex[] = "0123456789abcdef";
++	char tmp[8];
++	size_t n = 0u;
++	pos = piano_vx_append_str(out, cap, pos, "0x");
++	if (v == 0u) {
++		return piano_vx_append_str(out, cap, pos, "0");
++	}
++	while (v != 0u && n < sizeof(tmp)) {
++		tmp[n++] = hex[v & 0xfu];
++		v >>= 4;
++	}
++	while (n > 0u && pos + 1u < cap) {
++		out[pos++] = tmp[--n];
++	}
++	if (cap > 0u) {
++		out[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_vx_format_prefix(const char *tag, char *out, size_t cap)
++{
++	size_t p = piano_vx_append_str(out, cap, 0u, "piano-vx: ");
++	const char *t = (tag != NULL && tag[0] != '\0') ? tag : "snap";
++	/* Clamp overly long tags so prefix always leaves room for entry items. */
++	size_t tlen = 0u;
++	while (t[tlen] != '\0' && tlen < 24u && p + 1u < cap) {
++		out[p++] = t[tlen++];
++	}
++	out[p] = '\0';
++	return piano_vx_append_str(out, cap, p, " ");
++}
++
++static inline size_t
++piano_vx_format_head(const struct piano_sys_pm_vx_snap *snap, char *out, size_t cap)
++{
++	size_t p = piano_vx_append_str(out, cap, 0u, "ro@0xc320000(nz=");
++	p = piano_vx_append_u32(out, cap, p, snap->nonzero_cnt);
++	p = piano_vx_append_str(out, cap, p, ",ff=");
++	p = piano_vx_append_u32(out, cap, p, snap->ff_cnt);
++	p = piano_vx_append_str(out, cap, p, ",w0=");
++	p = piano_vx_append_hex(out, cap, p, snap->w0);
++	p = piano_vx_append_str(out, cap, p, ",w1=");
++	return piano_vx_append_hex(out, cap, p, snap->w1);
++}
++
++static inline size_t
++piano_vx_format_entry(const struct piano_sys_pm_vx_word *w, bool with_comma, char *out, size_t cap)
++{
++	size_t p = with_comma ? piano_vx_append_str(out, cap, 0u, ",+") : piano_vx_append_str(out, cap, 0u, "+");
++	p = piano_vx_append_hex(out, cap, p, w->off);
++	p = piano_vx_append_str(out, cap, p, "=");
++	return piano_vx_append_hex(out, cap, p, w->val);
++}
++
++static inline void
++piano_sys_pm_vx_capture(uint32_t gate, uint64_t pa, uint32_t size,
++    uint32_t (*rd32)(void *ctx, uint32_t off), void *ctx,
++    struct piano_sys_pm_vx_snap *out)
++{
++	if (out == NULL) {
++		return;
++	}
++	*out = (struct piano_sys_pm_vx_snap){ 0 };
++	if (gate != 1u || rd32 == NULL || !piano_sys_pm_vx_window_valid(pa, size)) {
++		return;
++	}
++	out->mapped = true;
++	for (uint32_t off = 0u; off < size; off += 4u) {
++		const uint32_t v = rd32(ctx, off);
++		if (off == 0u) {
++			out->w0 = v;
++		} else if (off == 4u) {
++			out->w1 = v;
++		}
++		out->words_read++;
++		if (v == 0xFFFFFFFFu) {
++			out->ff_cnt++;
++		} else if (v != 0u) {
++			out->nonzero_cnt++;
++			if (out->active_cnt < PIANO_SYS_PM_VX_MAX_ACTIVE) {
++				out->active[out->active_cnt].off = (uint16_t)off;
++				out->active[out->active_cnt].val = v;
++				out->active_cnt++;
++			}
++		}
++	}
++	out->all_ff = (out->words_read > 0u && out->ff_cnt == out->words_read);
++	out->valid = (out->words_read > 0u && !out->all_ff);
++}
++
++static inline size_t
++piano_sys_pm_vx_format(const struct piano_sys_pm_vx_snap *snap, char *buf, size_t len, uint32_t max_items)
++{
++	if (buf == NULL || len == 0u) {
++		return 0u;
++	}
++	buf[0] = '\0';
++	if (snap == NULL || !snap->mapped) {
++		return piano_vx_append_str(buf, len, 0u, "off");
++	}
++	if (snap->all_ff) {
++		return piano_vx_append_str(buf, len, 0u, "unavail(all-ff)");
++	}
++	if (!snap->valid) {
++		return piano_vx_append_str(buf, len, 0u, "unavail");
++	}
++	/* Reserve 1 byte for ')' so bounded single-buffer callers never drop the closing paren. */
++	size_t body_cap = len > 1u ? len - 1u : len;
++	size_t p = piano_vx_format_head(snap, buf, body_cap);
++	uint32_t lim = snap->active_cnt < max_items ? snap->active_cnt : max_items;
++	for (uint32_t i = 0u; i < lim; i++) {
++		char item[32];
++		size_t ilen = piano_vx_format_entry(&snap->active[i], true, item, sizeof(item));
++		if (p + ilen >= body_cap) {
++			break;
++		}
++		p = piano_vx_append_str(buf, body_cap, p, item);
++	}
++	return piano_vx_append_str(buf, len, p, ")");
++}
++
++/*
++ * Emit sys-pm-vx snapshot across chunked log lines, each <= PIANO_SYS_PM_VX_LOG_LINE_MAX
++ * (220 B including "piano-vx: <tag> " prefix and trailing "\n", strictly < 256 B
++ * SERIAL_CONS_BUF_SIZE) so 16+ full-width 0xdeadbeef entries never truncate or drop ')'.
++ */
++static inline uint32_t
++piano_sys_pm_vx_emit_log(const struct piano_sys_pm_vx_snap *snap, const char *tag,
++    piano_sys_pm_vx_emit_fn emit, void *ctx)
++{
++	if (emit == NULL) {
++		return 0u;
++	}
++	/* Reserve 1 byte for caller's trailing '\n' and 1 byte for NUL terminator. */
++	const size_t max_chars = PIANO_SYS_PM_VX_LOG_LINE_MAX - 1u;
++	char line[PIANO_SYS_PM_VX_LOG_LINE_MAX];
++	size_t prefix_len = piano_vx_format_prefix(tag, line, sizeof(line));
++	if (snap == NULL || !snap->mapped) {
++		(void)piano_vx_append_str(line, sizeof(line), prefix_len, "off");
++		emit(ctx, line);
++		return 1u;
++	}
++	if (snap->all_ff) {
++		(void)piano_vx_append_str(line, sizeof(line), prefix_len, "unavail(all-ff)");
++		emit(ctx, line);
++		return 1u;
++	}
++	if (!snap->valid) {
++		(void)piano_vx_append_str(line, sizeof(line), prefix_len, "unavail");
++		emit(ctx, line);
++		return 1u;
++	}
++
++	char head[96];
++	(void)piano_vx_format_head(snap, head, sizeof(head));
++	size_t p = piano_vx_append_str(line, sizeof(line), prefix_len, head);
++	uint32_t emitted_lines = 0u;
++	bool line_has_item = false;
++	const uint32_t lim = snap->active_cnt;
++
++	if (lim == 0u) {
++		(void)piano_vx_append_str(line, sizeof(line), p, ")");
++		emit(ctx, line);
++		return 1u;
++	}
++
++	for (uint32_t i = 0u; i < lim; i++) {
++		const bool is_last = (i + 1u == lim);
++		const size_t need_close = is_last ? 1u : 0u;
++		char item[32];
++		size_t ilen = piano_vx_format_entry(&snap->active[i], true, item, sizeof(item));
++		if (p + ilen + need_close > max_chars) {
++			emit(ctx, line);
++			emitted_lines++;
++			p = piano_vx_format_prefix(tag, line, sizeof(line));
++			line_has_item = false;
++			ilen = piano_vx_format_entry(&snap->active[i], false, item, sizeof(item));
++		}
++		p = piano_vx_append_str(line, sizeof(line), p, item);
++		line_has_item = true;
++		if (is_last) {
++			(void)piano_vx_append_str(line, sizeof(line), p, ")");
++			emit(ctx, line);
++			emitted_lines++;
++			line_has_item = false;
++		}
++	}
++	if (line_has_item) {
++		(void)piano_vx_append_str(line, sizeof(line), p, ")");
++		emit(ctx, line);
++		emitted_lines++;
++	}
++	return emitted_lines;
++}
++
++#endif /* _ARM64_PIANO_SYS_PM_VX_H_ */
+-- 
+2.50.1 (Apple Git-155)

@@ -1,0 +1,601 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Wed, 30 Dec 2026 04:36:32 +0800
+Subject: [PATCH] arm64/piano_pm: wire clean-room predictive cpuidle governor
+ (muyu-cpuidle-gov)
+
+Wire a lock-free, allocation-free, per-CPU predictive cpuidle residency
+governor (osfmk/arm64/piano_cpuidle_pred.h) into piano_cpuidle_enter(),
+piano_idle_do_ext() (normal cpuidle only, never s2idle), and
+piano_cpuidle_reset_resume() (!from_s2idle).
+
+- Default-on (muyu-cpuidle-gov=1; accepts legacy alias piano-cpuidle-gov),
+  instant rollback via boot-arg muyu-cpuidle-gov=0 or runtime sysctl
+  machdep.piano_cpuidle_gov=0 / machdep.muyu_cpuidle_gov=0.
+- Strictly downward cap (0 <= pred <= hard_level): never weakens APC1
+  rail-pc guard, LLCC ISLAND1 guard, latency holds, or timer residency
+  gates, and never touches rtcPop or s2idle paths.
+- Exports piano_cpuidle_gov_{get_mode,set_mode,snapshot} for MuyuThermal
+  sysctl integration (machdep.muyu_cpuidle_gov_stats wired=piano_pm).
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c           |  19 +++
+ osfmk/arm64/piano_cpuidle_pred.h | 258 +++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_pm.c           | 157 ++++++++++++++++++-
+ osfmk/arm64/piano_pm.h           |   4 +
+ 4 files changed, 433 insertions(+), 5 deletions(-)
+ create mode 100644 osfmk/arm64/piano_cpuidle_pred.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index b5ccbb4..23ac54e 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -171,6 +171,8 @@ extern size_t piano_cpuidle_format(char *buf, size_t len);
+ extern size_t piano_cpuidle_format_raw(char *buf, size_t len);
+ extern int piano_cpuidle_level(void);
+ extern int piano_cpuidle_set_level(int level);
++extern int piano_cpuidle_gov_get_mode(void);
++extern int piano_cpuidle_gov_set_mode(int mode);
+ 
+ static int
+ sysctl_piano_cpuidle SYSCTL_HANDLER_ARGS
+@@ -229,6 +231,23 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
+     0, 0, sysctl_piano_cpuidle_level, "I",
+     "piano-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
+ 
++static int
++sysctl_piano_cpuidle_gov SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, piano_cpuidle_gov_get_mode(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		error = piano_cpuidle_gov_set_mode(new_value);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_gov,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_gov, "I",
++    "piano-cpuidle: predictive idle governor (0=legacy fixed threshold, 1=predictive; boot-arg muyu-cpuidle-gov)");
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t piano_sleep_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/arm64/piano_cpuidle_pred.h b/osfmk/arm64/piano_cpuidle_pred.h
+new file mode 100644
+index 0000000..ce16367
+--- /dev/null
++++ b/osfmk/arm64/piano_cpuidle_pred.h
+@@ -0,0 +1,258 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Clean-room predictive cpuidle governor helper for SM8635 (muyu) piano_pm.c.
++ *
++ * Design note:
++ *   TEO/menu-inspired conceptual idle residency predictor (no GPL/Linux code
++ *   copied): compares measured idle residency against planned timer distance,
++ *   maintains a per-CPU 8-slot recent ring and 6-bin intercept/hit histograms
++ *   with periodic bit-shift decay and unanimous-quiet recovery, and caps the
++ *   selected idle state strictly downward (0 <= pred <= hard_level).
++ *
++ * Constraints:
++ *   - Pure C11 inline header, freestanding (<stdbool.h>, <stddef.h>, <stdint.h>)
++ *   - Zero dynamic allocation, zero locks, zero floating point, zero timers
++ *   - Never alters rtcPop or s2idle state selection; rollback via muyu-cpuidle-gov=0
++ */
++#ifndef PIANO_CPUIDLE_PRED_H
++#define PIANO_CPUIDLE_PRED_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PIANO_CPUIDLE_PRED_LEVELS          PIANO_PM_LEVELS
++#define PIANO_CPUIDLE_PRED_RING_SIZE       8u   /* Must be a power of 2 */
++#define PIANO_CPUIDLE_PRED_DECAY_PERIOD    64u
++#define PIANO_CPUIDLE_PRED_DECAY_SHIFT     1u
++#define PIANO_CPUIDLE_PRED_MAX_SPAN_US     (UINT64_MAX >> 1)
++
++#define PIANO_CPUIDLE_GOV_MODE_LEGACY      0u
++#define PIANO_CPUIDLE_GOV_MODE_PREDICTIVE  1u
++#define PIANO_CPUIDLE_GOV_DEFAULT_MODE     PIANO_CPUIDLE_GOV_MODE_PREDICTIVE
++
++struct piano_cpuidle_pred_sample {
++	uint64_t duration_us;
++	uint8_t  was_intercept;
++};
++
++struct piano_cpuidle_pred_cpu {
++	struct piano_cpuidle_pred_sample ring[PIANO_CPUIDLE_PRED_RING_SIZE];
++	uint32_t ring_head;
++	uint32_t ring_count;
++	uint32_t intercept_bins[PIANO_CPUIDLE_PRED_LEVELS];
++	uint32_t hit_bins[PIANO_CPUIDLE_PRED_LEVELS];
++	uint32_t total_obs;
++	uint32_t decay_ops;
++	uint64_t selected[PIANO_CPUIDLE_PRED_LEVELS];
++	uint64_t blocked_by_predicted_short;
++	uint64_t intercepts;
++	uint64_t hits;
++	uint64_t clamped_zero_delta;
++};
++
++static inline void
++piano_cpuidle_pred_init(struct piano_cpuidle_pred_cpu *c)
++{
++	if (c == NULL) {
++		return;
++	}
++	uint8_t *p = (uint8_t *)c;
++	for (size_t i = 0; i < sizeof(*c); i++) {
++		p[i] = 0u;
++	}
++}
++
++/* Overflow-free conversion of arch counter delta [t0, t1) to microseconds. */
++static inline uint64_t
++piano_cpuidle_pred_ticks_to_us(uint64_t t0, uint64_t t1, uint64_t freq_hz, bool *clamped_out)
++{
++	if (t1 <= t0 || freq_hz == 0ULL) {
++		if (clamped_out != NULL) {
++			*clamped_out = true;
++		}
++		return 0ULL;
++	}
++	uint64_t delta = t1 - t0;
++	if (delta > PIANO_CPUIDLE_PRED_MAX_SPAN_US) {
++		if (clamped_out != NULL) {
++			*clamped_out = true;
++		}
++		return 0ULL;
++	}
++	uint64_t secs = delta / freq_hz;
++	uint64_t rem = delta % freq_hz;
++	uint64_t us = (secs * 1000000ULL) + ((rem * 1000000ULL) / freq_hz);
++	if (clamped_out != NULL) {
++		*clamped_out = false;
++	}
++	return us;
++}
++
++/* Classify an idle duration (us) into state residency bin 0..5.
++ * Note: SM8635 stock DTB gives cx-ret residency 8550 us < l3-off 9144 us;
++ * require l3-off's residency gate before classifying into cx-ret/llcc-off. */
++static inline uint32_t
++piano_cpuidle_pred_bin_for_us(const struct piano_pm_state *table, uint64_t duration_us)
++{
++	if (duration_us < table[1].residency_us) {
++		return 0u;
++	}
++	if (duration_us < table[2].residency_us) {
++		return 1u;
++	}
++	if (duration_us < table[3].residency_us) {
++		return 2u;
++	}
++	if (duration_us >= table[5].residency_us) {
++		return 5u;
++	}
++	if (duration_us >= table[4].residency_us) {
++		return 4u;
++	}
++	return 3u;
++}
++
++/* Deepest per-CPU level 0..max_level allowed by hard gates (disabled, latency, timer). */
++static inline int
++piano_cpuidle_pred_hard_cpu_level(
++    const struct piano_pm_state *table,
++    const uint64_t *residency_abs,
++    const uint8_t *disabled,
++    int max_level,
++    uint64_t now_abs,
++    uint64_t until_abs,
++    uint32_t latency_us)
++{
++	if (table == NULL || residency_abs == NULL || disabled == NULL || max_level <= 0) {
++		return 0;
++	}
++	if (max_level >= PIANO_CPUIDLE_PRED_LEVELS) {
++		max_level = PIANO_CPUIDLE_PRED_LEVELS - 1;
++	}
++	int hard = 0;
++	for (int l = 1; l <= max_level; l++) {
++		if (disabled[l] != 0u) {
++			break;
++		}
++		if (table[l].exit_us > latency_us) {
++			break;
++		}
++		if (!piano_pm_fits(now_abs, until_abs, residency_abs[l])) {
++			break;
++		}
++		hard = l;
++	}
++	return hard;
++}
++
++/* Record one completed normal-cpuidle residency sample for this CPU. */
++static inline void
++piano_cpuidle_pred_record(
++    struct piano_cpuidle_pred_cpu *c,
++    const struct piano_pm_state *table,
++    uint64_t planned_us,
++    uint64_t measured_us,
++    bool timer_woke)
++{
++	if (c == NULL || table == NULL) {
++		return;
++	}
++	if (measured_us > PIANO_CPUIDLE_PRED_MAX_SPAN_US) {
++		measured_us = PIANO_CPUIDLE_PRED_MAX_SPAN_US;
++		c->clamped_zero_delta++;
++	}
++	uint32_t meas_bin = piano_cpuidle_pred_bin_for_us(table, measured_us);
++	uint32_t plan_bin = piano_cpuidle_pred_bin_for_us(table, planned_us);
++	bool is_intercept = (!timer_woke && meas_bin < plan_bin);
++
++	c->ring[c->ring_head].duration_us = measured_us;
++	c->ring[c->ring_head].was_intercept = is_intercept ? 1u : 0u;
++	c->ring_head = (c->ring_head + 1u) & (PIANO_CPUIDLE_PRED_RING_SIZE - 1u);
++	if (c->ring_count < PIANO_CPUIDLE_PRED_RING_SIZE) {
++		c->ring_count++;
++	}
++
++	if (is_intercept) {
++		c->intercept_bins[meas_bin]++;
++		c->intercepts++;
++	} else {
++		c->hit_bins[meas_bin]++;
++		c->hits++;
++	}
++
++	c->total_obs++;
++	if (c->total_obs >= PIANO_CPUIDLE_PRED_DECAY_PERIOD) {
++		for (uint32_t b = 0u; b < PIANO_CPUIDLE_PRED_LEVELS; b++) {
++			c->intercept_bins[b] >>= PIANO_CPUIDLE_PRED_DECAY_SHIFT;
++			c->hit_bins[b] >>= PIANO_CPUIDLE_PRED_DECAY_SHIFT;
++		}
++		c->total_obs = 0u;
++		c->decay_ops++;
++	}
++}
++
++/* Cap `hard_level` strictly downward (0 <= ret <= hard_level) based on recent
++ * short non-timer intercepts, with unanimous 8/8 clean-ring quiet recovery. */
++static inline int
++piano_cpuidle_pred_cap(
++    const struct piano_cpuidle_pred_cpu *c,
++    const struct piano_pm_state *table,
++    int hard_level)
++{
++	if (c == NULL || table == NULL || hard_level <= 0 || c->ring_count == 0u) {
++		return hard_level > 0 ? hard_level : 0;
++	}
++	if (hard_level >= PIANO_CPUIDLE_PRED_LEVELS) {
++		hard_level = PIANO_CPUIDLE_PRED_LEVELS - 1;
++	}
++
++	int cand = hard_level;
++	while (cand > 0) {
++		uint32_t target_res = table[cand].residency_us;
++		uint32_t short_intercepts = 0u;
++		for (uint32_t i = 0u; i < c->ring_count; i++) {
++			if (c->ring[i].was_intercept != 0u && c->ring[i].duration_us < target_res) {
++				short_intercepts++;
++			}
++		}
++		if (short_intercepts * 2u > c->ring_count) {
++			cand--;
++			continue;
++		}
++		bool ring_clean = (c->ring_count == PIANO_CPUIDLE_PRED_RING_SIZE && short_intercepts == 0u);
++		if (!ring_clean) {
++			uint64_t early_intercepts = 0u;
++			uint64_t deep_reached = 0u;
++			for (int b = 0; b < cand; b++) {
++				early_intercepts += c->intercept_bins[b];
++			}
++			for (int b = cand; b < PIANO_CPUIDLE_PRED_LEVELS; b++) {
++				deep_reached += c->hit_bins[b];
++				deep_reached += c->intercept_bins[b];
++			}
++			if (early_intercepts > deep_reached) {
++				cand--;
++				continue;
++			}
++		}
++		break;
++	}
++	return cand;
++}
++
++/* Map SM8635 CPU index (0..7) to diagnostic domain (0=E 0..2, 1=P 3..6, 2=X 7). */
++static inline uint32_t
++piano_cpuidle_pred_domain_for_cpu(uint32_t cpu)
++{
++	if (cpu < 3u) {
++		return 0u;
++	}
++	if (cpu < 7u) {
++		return 1u;
++	}
++	return 2u;
++}
++
++#endif /* PIANO_CPUIDLE_PRED_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 6e98951..c462f97 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -64,6 +64,7 @@ extern char *proc_name_address(void *);
+ #include <string.h>
+ #include <arm64/piano_pm.h>
+ #include <arm64/piano_pm_policy.h>
++#include <arm64/piano_cpuidle_pred.h>
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
+ #include <arm64/piano_pm_blockers.h>
+ #include <console/serial_protos.h>
+@@ -272,6 +273,11 @@ struct piano_idle_cpu {
+ 	volatile uint64_t crumb_in, crumb_out;
+ 	volatile uint32_t crumb_param;
+ 	volatile int32_t  crumb_level, crumb_ret;
++	/* Per-CPU predictive cpuidle governor state (lock-free, DAIF.I=1 per-CPU writer only). */
++	struct piano_cpuidle_pred_cpu pred;
++	uint64_t pred_planned_us;
++	uint64_t pred_until_abs;
++	uint8_t  pred_active;
+ 	bool     ready;
+ } __attribute__((aligned(128)));
+ 
+@@ -280,6 +286,7 @@ static struct piano_idle_cpu piano_idle[MAX_CPUS];
+ bool piano_cpuidle_on;                     /* the idle loop calls piano_cpuidle_enter() */
+ static int piano_cpuidle_max;              /* piano-cpuidle=N: the deepest level allowed */
+ static _Atomic int piano_cpuidle_cur;      /* the level in force (machdep.piano_cpuidle_level) */
++static _Atomic int piano_cpuidle_gov_mode = PIANO_CPUIDLE_GOV_DEFAULT_MODE; /* muyu-cpuidle-gov=0/1 */
+ static bool piano_cpuidle_pd;              /* piano-cpuidle-pd=1 */
+ static uint32_t piano_cpuidle_apc1_railpc; /* piano-cpuidle-apc1-railpc=1: allow APC1 (cpu3..7) rail-pc/deeper in normal cpuidle */
+ static uint32_t piano_cpuidle_period = 60; /* piano-cpuidle-period=S */
+@@ -1287,6 +1294,10 @@ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ 		}
+ 	}
+ 	pc->seen_at = piano_counter();
++	piano_cpuidle_pred_init(&pc->pred);
++	pc->pred_planned_us = 0ULL;
++	pc->pred_until_abs = 0ULL;
++	pc->pred_active = 0u;
+ 	clean_dcache((vm_offset_t)cdp, sizeof(cpu_data_t), FALSE);
+ 	pc->ready = true;
+ }
+@@ -1679,6 +1690,20 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 	if (now_cnt > t0) {
+ 		pc->ticks[level] += now_cnt - t0;
+ 	}
++	if (allow_pd && !s2idle_pd && pc->pred_active) {
++		pc->pred_active = 0u;
++		bool clamped = false;
++		const uint64_t measured_us = piano_cpuidle_pred_ticks_to_us(t0, now_cnt,
++		    __builtin_arm_rsr64("CNTFRQ_EL0"), &clamped);
++		if (clamped) {
++			pc->pred.clamped_zero_delta++;
++		} else {
++			const bool timer_woke = (pc->pred_until_abs != 0ULL &&
++			    mach_absolute_time() >= pc->pred_until_abs);
++			piano_cpuidle_pred_record(&pc->pred, pc->table,
++			    pc->pred_planned_us, measured_us, timer_woke);
++		}
++	}
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	return level;
+ }
+@@ -1699,6 +1724,8 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 	const uint64_t t0 = piano_counter();
+ 	os_atomic_store(&pc->idle_enter_t0, t0, release);
+ 	if (current_processor()->next_idle_short) {
++		pc->pred_active = 0u;
++		pc->pred.selected[0]++;
+ 		pc->short_wfi++;
+ 		(void)piano_idle_do(cdp, pc, 0, 0, t0, true);
+ 		return;
+@@ -1708,9 +1735,35 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 		max_level = piano_cpuidle_max;
+ 	}
+ 	max_level = piano_cpuidle_cpu_max_level(cdp->cpu_number, max_level, piano_cpuidle_apc1_railpc != 0u);
++	const uint64_t now_abs = mach_absolute_time();
++	const uint64_t until_abs = cdp->rtcPop;
++	uint64_t planned_us = 0ULL;
++	if (until_abs > now_abs) {
++		uint64_t planned_ns = 0ULL;
++		absolutetime_to_nanoseconds(until_abs - now_abs, &planned_ns);
++		planned_us = planned_ns / NSEC_PER_USEC;
++	}
++	pc->pred_planned_us = planned_us;
++	pc->pred_until_abs = until_abs;
++	pc->pred_active = 1u;
++	if (os_atomic_load(&piano_cpuidle_gov_mode, relaxed) != 0 && max_level > 0) {
++		const int hard_level = piano_cpuidle_pred_hard_cpu_level(pc->table, pc->residency_abs,
++		    pc->disabled, max_level, now_abs, until_abs, os_atomic_load(&piano_latency_us, relaxed));
++		if (hard_level > 0) {
++			const int pred_level = piano_cpuidle_pred_cap(&pc->pred, pc->table, hard_level);
++			if (pred_level < hard_level) {
++				max_level = pred_level;
++				pc->pred.blocked_by_predicted_short++;
++			}
++		}
++	}
+ 	uint32_t param = 0;
+-	int level = piano_idle_pick(pc, cdp->cpu_number, max_level, mach_absolute_time(),
+-	    cdp->rtcPop, &param);
++	int level = (max_level > 0)
++	    ? piano_idle_pick(pc, cdp->cpu_number, max_level, now_abs, until_abs, &param)
++	    : 0;
++	if (level >= 0 && level < PIANO_IDLE_LEVELS) {
++		pc->pred.selected[level]++;
++	}
+ 	(void)piano_idle_do(cdp, pc, level, param, t0, true);
+ }
+ 
+@@ -1752,6 +1805,20 @@ piano_cpuidle_reset_resume(cpu_data_t *cdp)
+ 	if (now_cnt > pc->pd_t0) {
+ 		pc->ticks[lvl] += now_cnt - pc->pd_t0;
+ 	}
++	if (!from_s2idle && pc->pred_active) {
++		pc->pred_active = 0u;
++		bool clamped = false;
++		const uint64_t measured_us = piano_cpuidle_pred_ticks_to_us(pc->pd_t0, now_cnt,
++		    __builtin_arm_rsr64("CNTFRQ_EL0"), &clamped);
++		if (clamped) {
++			pc->pred.clamped_zero_delta++;
++		} else {
++			const bool timer_woke = (pc->pred_until_abs != 0ULL &&
++			    mach_absolute_time() >= pc->pred_until_abs);
++			piano_cpuidle_pred_record(&pc->pred, pc->table,
++			    pc->pred_planned_us, measured_us, timer_woke);
++		}
++	}
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	if (from_s2idle) {
+ 		os_atomic_inc(&piano_sleep_pd_resumes, relaxed);
+@@ -1795,6 +1862,58 @@ piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8])
+ 	return 1;
+ }
+ 
++int
++piano_cpuidle_gov_get_mode(void)
++{
++	return os_atomic_load(&piano_cpuidle_gov_mode, acquire);
++}
++
++int
++piano_cpuidle_gov_set_mode(int mode)
++{
++	if (mode < 0 || mode > 1) {
++		return EINVAL;
++	}
++	os_atomic_store(&piano_cpuidle_gov_mode, mode, release);
++	printf("piano-cpuidle: predictive governor %s (mode=%d)\n",
++	    mode != 0 ? "enabled" : "disabled", mode);
++	return 0;
++}
++
++int
++piano_cpuidle_gov_snapshot(uint64_t out_domains[3][8], uint32_t *mode_out)
++{
++	if (mode_out != NULL) {
++		*mode_out = (uint32_t)os_atomic_load(&piano_cpuidle_gov_mode, acquire);
++	}
++	if (out_domains == NULL) {
++		return 0;
++	}
++	for (unsigned d = 0; d < 3u; d++) {
++		for (unsigned k = 0; k < 8u; k++) {
++			out_domains[d][k] = 0ULL;
++		}
++	}
++	if (!piano_cpuidle_on) {
++		return 1;
++	}
++	for (unsigned cpu = 0; cpu < 8u && cpu < MAX_CPUS; cpu++) {
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		if (!pc->ready) {
++			continue;
++		}
++		const uint32_t dom = piano_cpuidle_pred_domain_for_cpu(cpu);
++		for (unsigned l = 0; l < 4u; l++) {
++			out_domains[dom][l] += __atomic_load_n(&pc->pred.selected[l], __ATOMIC_RELAXED);
++		}
++		out_domains[dom][4] += __atomic_load_n(&pc->pred.blocked_by_predicted_short, __ATOMIC_RELAXED);
++		out_domains[dom][5] += __atomic_load_n(&pc->pred.intercepts, __ATOMIC_RELAXED);
++		out_domains[dom][6] += __atomic_load_n(&pc->pred.hits, __ATOMIC_RELAXED);
++		out_domains[dom][7] += __atomic_load_n(&pc->pred.clamped_zero_delta, __ATOMIC_RELAXED);
++	}
++	return 1;
++}
++
+ /* ---- latency holds ---- */
+ 
+ int
+@@ -2162,9 +2281,10 @@ size_t
+ piano_cpuidle_format(char *buf, size_t len)
+ {
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode%s, latency limit %u us; psci version %#llx, CPU_SUSPEND "
+-	    "features %lld, apc1_railpc=%u\n", os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_max, piano_osi ? "OS-initiated" :
++	    "features %lld, apc1_railpc=%u, gov=%d\n", os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_max, piano_osi ? "OS-initiated" :
+ 	    "platform-coordinated", piano_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&piano_latency_us, relaxed),
+-	    piano_psci_version, piano_psci_suspend_features, piano_cpuidle_apc1_railpc);
++	    piano_psci_version, piano_psci_suspend_features, piano_cpuidle_apc1_railpc,
++	    os_atomic_load(&piano_cpuidle_gov_mode, relaxed));
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
+ 		n += piano_cpuidle_line(buf + n, len - n, cpu, false);
+@@ -2269,16 +2389,22 @@ piano_cpuidle_init(void)
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
+ 	PE_parse_boot_argn("piano-cpuidle-apc1-railpc", &apc1_railpc, sizeof(apc1_railpc));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
++	uint32_t gov_mode = PIANO_CPUIDLE_GOV_DEFAULT_MODE;
++	if (!PE_parse_boot_argn("muyu-cpuidle-gov", &gov_mode, sizeof(gov_mode))) {
++		(void)PE_parse_boot_argn("piano-cpuidle-gov", &gov_mode, sizeof(gov_mode));
++	}
++	os_atomic_store(&piano_cpuidle_gov_mode, gov_mode != 0u ? 1 : 0, release);
+ 	piano_cpuidle_pd = pd == 1;
+ 	piano_cpuidle_apc1_railpc = apc1_railpc == 1u ? 1u : 0u;
+ 	piano_pm_domains_setup((int)level);
+ 	piano_cpuidle_max = (int)level;
+-	printf("piano-cpuidle: level %u (%s%s%s%s%s) from launchd on, the deepest state that fits before the next timer, else WFI%s%s; summary every %u s\n",
++	printf("piano-cpuidle: level %u (%s%s%s%s%s) from launchd on, the deepest state that fits before the next timer, else WFI%s%s; gov=%d; summary every %u s\n",
+ 	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "",
+ 	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "",
+ 	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "",
+ 	    piano_cpuidle_apc1_railpc ? "; APC1 rail-pc opt-in (piano-cpuidle-apc1-railpc=1)" :
+ 	    "; APC1 (cpu3..7) capped at pc (piano-cpuidle-apc1-railpc=0)",
++	    os_atomic_load(&piano_cpuidle_gov_mode, relaxed),
+ 	    piano_cpuidle_period);
+ 	__builtin_arm_dmb(DMB_ISH);
+ 	piano_cpuidle_on = true;
+@@ -4767,6 +4893,27 @@ piano_cpuidle_snapshot_ticks(uint64_t *now_out __unused, uint64_t idle_out[8] __
+ 	return 0;
+ }
+ 
++int
++piano_cpuidle_gov_get_mode(void)
++{
++	return 0;
++}
++
++int
++piano_cpuidle_gov_set_mode(int mode __unused)
++{
++	return EINVAL;
++}
++
++int
++piano_cpuidle_gov_snapshot(uint64_t out_domains[3][8] __unused, uint32_t *mode_out)
++{
++	if (mode_out != NULL) {
++		*mode_out = 0u;
++	}
++	return 0;
++}
++
+ /* ==== k27 0062 stubs begin ==== */
+ size_t
+ piano_sleep_format(char *buf, size_t len)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 8358ddc..5efbc2d 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -73,6 +73,10 @@ void piano_cpuidle_start(void);
+ int piano_cpuidle_latency_hold(uint32_t max_exit_us);
+ void piano_cpuidle_latency_release(int handle);
+ int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]);
++/* Predictive cpuidle governor control & per-domain diagnostics (muyu-cpuidle-gov=0/1). */
++int piano_cpuidle_gov_get_mode(void);
++int piano_cpuidle_gov_set_mode(int mode);
++int piano_cpuidle_gov_snapshot(uint64_t out_domains[3][8], uint32_t *mode_out);
+ 
+ /* k27 0062: piano-sleep=1. machdep.piano_sleep (string). */
+ size_t piano_sleep_format(char *buf, size_t len);

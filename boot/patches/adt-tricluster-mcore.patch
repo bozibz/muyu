@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 18:45:00 +0800
+Subject: [PATCH] adt: allow unixnu,cluster-type "M" for XNU HAS_MCORE tri-cluster
+
+XNU 12377.121.6 (osfmk/arm64/machine_routines.c) parses cluster-type values
+'E' (Efficiency), 'M' (Performance under HAS_MCORE), and 'P' (Super under
+HAS_MCORE). Extend devicetree.py so tri-cluster SoCs such as SM8635
+(3x A520 'E' + 4x A720 'M' + 1x X4 'P') can emit 'M' nodes cleanly.
+
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -361,10 +361,10 @@
+                       ('compatible', entry.properties['compatible']),
+                       ('timebase-frequency', struct.pack('<I', cpus.scalar('timebase-frequency')))]
+         if 'unixnu,cluster-type' in entry.properties:
+-            # XNU reads the cluster type as an integer character: 'E' or 'P'.
++            # XNU reads the cluster type as an integer character: 'E', 'M', or 'P'.
+             kind = entry.strings('unixnu,cluster-type')
+-            if kind not in (['E'], ['P']):
+-                raise Error(f'{entry.name}: unixnu,cluster-type must be "E" or "P"')
++            if kind not in (['E'], ['M'], ['P']):
++                raise Error(f'{entry.name}: unixnu,cluster-type must be "E", "M", or "P"')
+             properties.append(('cluster-type', struct.pack('<I', ord(kind[0]))))
+         for fdt_key, adt_key in (('unixnu,die-cluster-id', 'die-cluster-id'),
+                                  ('unixnu,cluster-core-id', 'cluster-core-id'),

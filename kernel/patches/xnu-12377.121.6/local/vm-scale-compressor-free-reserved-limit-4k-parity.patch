@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snwct <108687061+snwct@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:10:00 +0800
+Subject: [PATCH] vm: scale COMPRESSOR_FREE_RESERVED_LIMIT to 16 KiB parity on
+ 4 KiB arm64
+
+vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch
+scaled VM_PAGE_FREE_{RESERVED,MIN,TARGET}_LIMIT 4x on 4 KiB arm64 to
+match 16 KiB Apple Silicon byte headroom, but left
+COMPRESSOR_FREE_RESERVED_LIMIT at 128 pages (512 KiB instead of 2 MiB).
+
+With CONFIG_JETSAM disabled, vm_pageout.c and vm_compressor.c use
+COMPRESSOR_FREE_RESERVED_LIMIT for:
+- the compressor pageout wakeup threshold (512 pages = 2 MiB),
+- the swapout margin below vm_page_free_reserved
+  (vm_page_free_reserved - 2 * COMPRESSOR_FREE_RESERVED_LIMIT, 4 MiB),
+- the vm_page_free_reserved ceiling
+  (reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT = (4 * 1700) + 512 =
+  6800 + 512 = 7312 pages = 28.56 MiB, matching 16 KiB Apple Silicon's
+  1700 + 128 = 1828 pages = 28.56 MiB), and
+- each boot-time vm_page_free_reserve() increment.
+
+On 4 KiB pages, 128 pages (512 KiB) is barely one batch of 8 concurrent
+64 KiB swapouts, and keeps boot-time kern.vm_page_free_reserved on
+8-core OPD2413 at the VM_PAGE_FREE_RESERVED(8) + 128 floor of 904 pages
+(3.53 MiB; swapout trigger 648 pages = 2.53 MiB). Scaling
+COMPRESSOR_FREE_RESERVED_LIMIT to 512 pages (2 MiB) on 4 KiB arm64
+restores 16 KiB byte parity for the wakeup threshold, swapout margin,
+and reserve ceiling, raising boot-time kern.vm_page_free_reserved to
+2565 pages (10.02 MiB; swapout trigger 1541 pages = 6.02 MiB, compared
+to 16 KiB Apple Silicon's 904-906 pages = 14.13-14.16 MiB reserve and
+648-650 pages = 10.13-10.16 MiB swapout trigger).
+
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index ff15f45..39828da 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -442,6 +442,9 @@ extern void vm_compressor_kdp_teardown(void);
+ 
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
++#elif defined(__arm64__)
++/* Scale 16 KiB Apple Silicon's 128-page (2 MiB) reserve 4x on 4 KiB arm64. */
++#define COMPRESSOR_FREE_RESERVED_LIMIT          ((PAGE_SHIFT == 12) ? 512 : 128)
+ #else /* !XNU_TARGET_OS_OSX */
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          128
+ #endif /* !XNU_TARGET_OS_OSX */

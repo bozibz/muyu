@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackios / Darwin on redwood contributors (via ry-diffusion/Chlorophyll) <muyu@localhost>
+Date: Sat, 26 Dec 2026 09:00:00 +0800
+Subject: [PATCH] ir3: default unspecified cov rounding mode to ROUND_EVEN
+
+Origin: https://github.com/ry-diffusion/Chlorophyll (1217483, MIT)
+        patches/ir3-round-default.patch (originally hackios-xnu-userland @ 29eef72, MIT)
+Target: src/freedreno/ir3/ir3_compiler_nir.c (MIT)
+
+When no SPIR-V float_controls rounding mode is declared (which is true
+for AIR and GLSL ES shaders), create_cov() leaves the cat1 rounding
+field at hardware default ROUND_ZERO (truncation). Default to ROUND_EVEN
+to match IEEE-754, GLSL, OpenCL, and NIR's own constant folder for i2f,
+u2f, and unspecified f2f16 conversions.
+---
+ src/freedreno/ir3/ir3_compiler_nir.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -409,6 +409,13 @@ create_cov(struct ir3_context *ctx, nir_alu_instr *alu)
+          set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+       else if (rounding_mode == nir_rounding_mode_rtz)
+          set_cat1_round(cov.rpts, nrpt, ROUND_ZERO);
++      else
++         /* Nothing declared a mode, and the field defaults to ROUND_ZERO,
++          * which is truncation. IEEE-754, GLSL and OpenCL all require
++          * round-to-nearest-even here, so ask for it rather than letting the
++          * hardware's own default stand.
++          */
++         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+    }
+ 
+    return cov;

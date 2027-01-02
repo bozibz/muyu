@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddMr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:15:08 +0800
+Subject: [PATCH] arm64: sample the panel reset line at early console and
+ framebuffer capture
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index e01b996..c2426b2 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -535,6 +535,9 @@ static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
+ static uint32_t console_pstore_early_len;
+ static bool console_pstore_wanted = true;
+ static bool console_pstore_busy;
++#if __arm64__
++static volatile const uint32_t *panel_reset_regs;
++#endif
+ 
+ static void
+ console_pstore_append(const char *str, uint32_t len)
+@@ -600,6 +603,21 @@ pstore_reverse(volatile uint8_t *data, uint32_t len)
+ 	}
+ }
+ 
++#if __arm64__
++static void
++console_report_panel_reset(const char *phase)
++{
++	if (panel_reset_regs != NULL) {
++		char line[96];
++		const uint32_t ctl = panel_reset_regs[0];
++		const uint32_t io = panel_reset_regs[1];
++		int len = snprintf(line, sizeof(line),
++		    "\nXNU panel RESET_N GPIO98 %s ctl=%08x io=%08x\n", phase, ctl, io);
++		console_pstore_put(line, len);
++	}
++}
++#endif
++
+ void
+ console_pstore_init(void)
+ {
+@@ -634,6 +652,14 @@ console_pstore_init(void)
+ 	}
+ 	console_pstore = buf;
+ 	console_pstore_append((const char *)console_pstore_early, console_pstore_early_len);
++#if __arm64__
++	uint64_t panel_reg = 0;
++	if (PE_parse_boot_argn("erhai-panel-reset-reg", &panel_reg, sizeof(panel_reg)) && panel_reg != 0) {
++		panel_reset_regs = (volatile const uint32_t *)io_map(panel_reg, 2 * sizeof(uint32_t),
++		    VM_WIMG_IO, VM_PROT_READ, false);
++		console_report_panel_reset("early");
++	}
++#endif
+ }
+ 
+ #if __arm64__
+@@ -686,6 +712,7 @@ console_dump_boot_framebuffer(void)
+ 	if (gray == NULL) {
+ 		return;
+ 	}
++	console_report_panel_reset("before-fbdump");
+ 	const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
+ 	const unsigned long sw = v->v_width, sh = v->v_height, stride = v->v_rowBytes;
+ 	const unsigned w = fbdump_width, h = fbdump_height, pixels = w * h;

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Mon, 28 Dec 2026 17:45:00 +0800
+Subject: [PATCH] tu: skip duplicate CP_WAIT_FOR_IDLE after CP_CCHE_INVALIDATE
+
+On A7XX+ compute-to-compute RAW barriers (SHADER_WRITE -> SHADER_READ),
+tu_barrier() sets TU_CMD_FLAG_CCHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE
+without TU_CMD_FLAG_CACHE_INVALIDATE. tu6_emit_flushes() emits
+tu_cs_emit_wfi() immediately before CP_CCHE_INVALIDATE (an inline ME
+register write that already requires no trailing WFI when WAIT_FOR_IDLE
+is absent), and then emits a second back-to-back tu_cs_emit_wfi() even
+when no RTU workaround, WAIT_MEM_WRITES, or subpass slice fence ran in
+between.
+
+Track whether WFI was already emitted by the CCHE invalidate path and
+skip the duplicate trailing WFI when no intervening flush packet was
+emitted.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -485,6 +485,7 @@
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   bool wfi_emitted = false;
+    if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+        /* Invalidating UCHE seems to also invalidate CCHE */
+        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
+@@ -493,13 +494,19 @@
+        */
+       tu_cs_emit_wfi(cs);
+       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
++      wfi_emitted = true;
+    }
+    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
+-       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround))
++       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround)) {
+       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
+-   if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
++      wfi_emitted = false;
++   }
++   if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES) {
+       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++      wfi_emitted = false;
++   }
+    if (emit_subpass_slice_fence) {
++      wfi_emitted = false;
+       /* Emit the stronger flushes in sysmem mode. We need this from
+        * experimentation.
+        */
+@@ -519,7 +526,7 @@
+          tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_SUBPASS_FENCE);
+       }
+    }
+-   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
++   if ((flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) && !wfi_emitted)
+       tu_cs_emit_wfi(cs);
+    if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
+       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);

@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rponeawa <rponeawa@qq.com>
+Date: Tue, 10 Nov 2026 20:37:09 +0000
+Subject: [PATCH] perf(macos): return the kernel collection's boot segments and
+ smaller lazy answer chunks
+
+Origin: https://github.com/UniXNU/UniXNU/blob/8542980d02b4d2cc5c32ee3542de1760b2562aac/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/memwired-booter-size-accounting.patch
+
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index b65f76c..c226f02 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1274,6 +1274,15 @@ ml_get_booter_memory_size(void)
+ #if CONFIG_SPTM
+ 	size -= memSize;
+ #else
++	/*
++	 * The booter's memory is what DRAM has beyond the kernel's span. A loader that hands the kernel one span
++	 * with ranges it must not use (/chosen/darwinboot-memory-excluded) puts the usable bytes of the span in
++	 * memSizeActual, which is then smaller than memSize: the booter keeps nothing of the span, and the
++	 * difference would wrap and be subtracted from the wired total of mach_memory_info (zprint).
++	 */
++	if (BootArgs->memSizeActual != 0 && size < BootArgs->memSize) {
++		return 0;
++	}
+ 	size -= BootArgs->memSize;
+ #endif /* CONFIG_SPTM */
+ 

@@ -1,0 +1,29 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors",
+  "name": "MuyuSensors",
+  "bundle": "com.unixnu.driver.MuyuSensors",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuSensors/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.MuyuAdspCore": "1.0.0"
+  },
+  "personalities": {
+    "MuyuSensors": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuSensors",
+      "IOClass": "MuyuSensors",
+      "IOProviderClass": "IOResources",
+      "IOProbeScore": 150,
+      "IOMatchCategory": "MuyuSensors",
+      "IOResourceMatch": "IOBSD"
+    }
+  }
+}

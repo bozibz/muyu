@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH 14/21] feat(air): bump cache revision tag for Mesa ir3 opt
+ patches
+
+Append -ir3opt1 to the default nm_air_compiler_revision() tag (after
+-nospill2 from 0013) so stale nmpack / air_cache artifacts compiled
+without the ported Mesa ir3 optimizations (dedup-preamble-slots,
+fuse-subgroup-reduce-clusters, opt-hoist-simplify-imul) are
+automatically invalidated.
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 6e250b0..4b7b783 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -613,7 +613,7 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-nospill2-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v121-nospill2-ir3opt1-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";

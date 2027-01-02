@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:26:57 +0800
+Subject: [PATCH] arm64: keep shared-region TLB global on bare metal and gate
+ idle stats
+
+Two hypervisor-era workarounds remained active unconditionally on
+bare-metal SM8750 (XNU_VM_GUEST=0):
+1. BCM2837.h forced XNU_VM_GUEST_TLB=1 unconditionally, causing
+   pmap_construct_pte() to tag every nested dyld shared-region PTE with
+   ARM_PTE_NG and incur shared-cache TLB misses across every process
+   context switch. On bare metal there is no vCPU migration across
+   physical CPUs, so keep HAS_16BIT_ASID=1 and default XNU_VM_GUEST_TLB
+   to XNU_VM_GUEST.
+2. cpu_idle() incremented four shared global atomic counters and called
+   mach_absolute_time() twice on every WFI/PSCI idle entry/exit even
+   when pc-sample=0, bouncing shared cache lines across all 8 cores.
+   Gate those diagnostic counters on virt_pc_sample_period != 0.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 7e5fb63..3b8551c 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -168,6 +168,7 @@ static uint32_t idle_proximate_io_wfe_masked = 0;
+ #endif
+ uint32_t idle_wfe_poll = IDLE_WFE_POLL_DEFAULT;
+ 
++extern uint32_t virt_pc_sample_period;
+ /* bring-up (pc-sample): the idle loop's WFI and its blocking time, summed over all CPUs */
+ uint64_t virt_idle_entries, virt_wfi_entries, virt_wfi_ticks;
+ /* bring-up (pc-sample): how each cpu_idle() entry leaves - 0 disallowed, 1 WFE-recommendation, 2 proximate timer, 3 WFI */
+@@ -511,14 +512,20 @@ cpu_idle(void)
+ 
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+-		os_atomic_inc(&virt_idle_disallowed[0], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_disallowed[0], relaxed);
++		}
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+ 		idle_disallowed = true;
+-		os_atomic_inc(&virt_idle_disallowed[1], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_disallowed[1], relaxed);
++		}
+ 	}
+ 
+ 	if (__improbable(idle_disallowed)) {
+-		os_atomic_inc(&virt_idle_exit[0], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_exit[0], relaxed);
++		}
+ 		Idle_load_context();
+ 	}
+ 
+@@ -568,7 +575,9 @@ cpu_idle(void)
+ 			 * reevaluate scheduler rebalance.
+ 			 * Back to machine_idle()
+ 			 */
+-			os_atomic_inc(&virt_idle_exit[1], relaxed);
++			if (__improbable(virt_pc_sample_period != 0)) {
++				os_atomic_inc(&virt_idle_exit[1], relaxed);
++			}
+ 			Idle_load_context();
+ 		}
+ 	}
+@@ -585,7 +594,9 @@ cpu_idle(void)
+ 		}
+ 		if (idle_wfe_poll) {
+ 			/* Back to machine_idle() */
+-			os_atomic_inc(&virt_idle_exit[2], relaxed);
++			if (__improbable(virt_pc_sample_period != 0)) {
++				os_atomic_inc(&virt_idle_exit[2], relaxed);
++			}
+ 			Idle_load_context();
+ 		}
+ 		/* else: the timer is the reason to idle, and WFI waits for it (and for any interrupt) blocked */
+@@ -641,13 +652,15 @@ cpu_idle(void)
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
+ 		{
+-			/* bring-up (pc-sample): how long WFI actually blocks and how often the idle loop reaches it. A WFI that returns
+-			 * at once on a vCPU that reports itself idle means the hypervisor does not block the vCPU in it. */
+ 			extern uint64_t virt_idle_entries, virt_wfi_ticks, virt_wfi_entries;
+-			uint64_t before = mach_absolute_time();
+-			os_atomic_inc(&virt_wfi_entries, relaxed);
+-			os_atomic_inc(&virt_idle_entries, relaxed);
+-			os_atomic_inc(&virt_idle_exit[3], relaxed);
++			bool sample = __improbable(virt_pc_sample_period != 0);
++			uint64_t before = 0;
++			if (__improbable(sample)) {
++				before = mach_absolute_time();
++				os_atomic_inc(&virt_wfi_entries, relaxed);
++				os_atomic_inc(&virt_idle_entries, relaxed);
++				os_atomic_inc(&virt_idle_exit[3], relaxed);
++			}
+ #if HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
+@@ -659,7 +672,9 @@ cpu_idle(void)
+ #endif
+ 			__builtin_arm_wfi();
+ #endif
+-			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			if (__improbable(sample)) {
++				os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			}
+ 		}
+ 
+ #if defined(APPLETYPHOON)
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 1b6e765..3edd886 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -434,7 +434,7 @@ STARTUP(THREAD_CALL, STARTUP_RANK_LAST, virt_sample_init);
+  * processes with the most samples (kernel and user) and the hottest kernel pcs (16-byte granules), then starts again: where the
+  * CPU time of a guest that keeps every vCPU busy goes.
+  */
+-static TUNABLE(uint32_t, virt_pc_sample_period, "pc-sample", 0);
++TUNABLE(uint32_t, virt_pc_sample_period, "pc-sample", 0);
+ #define VIRT_PC_SLOTS 4096
+ #define VIRT_PC_TASKS 64
+ static struct virt_pc_bin { uint64_t pc; uint32_t count; } *virt_pc_hist;   /* VIRT_PC_SLOTS, allocated: static data must stay small */
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 6696d58..97f236c 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -16,16 +16,15 @@
+ #endif
+ #define BCM2837_BRINGUP
+ 
+-/* XNU_VM_GUEST_TLB (k27/build-kernel27.sh): a guest of a hypervisor that does not flush a CPU's TLB when another vCPU of the VM
+- * comes to run there (Gunyah on the piano: the vCPUs are host threads the host migrates). No correctness may rest on core-local
+- * TLB invalidation then: 16-bit ASIDs, one per address space and broadcast-flushed before reuse (with 8-bit ones address spaces
+- * share an ASID, told apart by per-CPU bookkeeping and core-local flushes: processes read each other's pages after a migration),
+- * and non-global shared-region mappings (pmap.c), whose global entries were also only flushed core-locally. */
++/* Bare-metal SM8750 uses 16-bit hardware ASIDs without vCPU migration, so nested shared-region
++ * PTEs can remain global; hypervisor guests still force non-global entries via XNU_VM_GUEST_TLB. */
++#define HAS_16BIT_ASID 1
+ #ifndef XNU_VM_GUEST_TLB
+-#define XNU_VM_GUEST_TLB 1   /* the piano's k27 is only ever such a guest; here, so assembly (TCR_EL1.AS) agrees with C */
++#if defined(XNU_VM_GUEST)
++#define XNU_VM_GUEST_TLB XNU_VM_GUEST
++#else
++#define XNU_VM_GUEST_TLB 1
+ #endif
+-#if XNU_VM_GUEST_TLB
+-#define HAS_16BIT_ASID 1
+ #endif
+ #define ARM_ARCH_TIMER
+ 

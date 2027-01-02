@@ -1,0 +1,1585 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Patch inventory classification. Hardware claims remain provisional.
+[counts]
+droidvm = 49
+veil = 3
+sm8750 = 23
+local = 194
+platform = 4
+
+[categories]
+generic_k27 = "通用 k27"
+mixed_page = "4K-16K 混合页"
+sm8635_cliffs = "SM8635 cliffs 专属"
+sm8750_erhai_legacy = "疑似 SM8750 erhai 遗留"
+early_debug_wave = "早期调试 wave"
+s2idle_rpmh_llcc = "s2idle-RPMh-LLCC"
+
+[audit]
+hardware_note = "所有 SM8635 硬件事实缺口：待对照 muyu 实时 FDT/厂商模块核实"
+series_order = "series 是唯一应用顺序；platform/ 补丁由 kernel.py 单独应用"
+
+# droidvm 与 veil 按主要用途归类，目录保留来源。剥离须独立评审。
+# SM8635 专项与电源分类重叠，保留原分类待复审。硬件缺口待对照 muyu 实时 FDT/厂商模块核实。
+[patches."droidvm/0001-their-21-patches.patch"]
+classification = "generic_k27"
+summary = "[PATCH 01/40] their 21 patches"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch"]
+classification = "mixed_page"
+summary = "[PATCH 02/40] merge: our port diff on top of their 21 patches"
+risk = "复核 4K 与 16K 页语义及调用方"
+
+[patches."droidvm/0003-macOS-target-fixes-use-KDK-headers-instead-of-stubs.patch"]
+classification = "generic_k27"
+summary = "[PATCH 03/40] macOS target fixes; use KDK headers instead of stubs"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0004-drop-duplicate-ml_device_is_prod_fused.patch"]
+classification = "generic_k27"
+summary = "[PATCH 04/40] drop duplicate ml_device_is_prod_fused"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0005-dedupe-BCM2837-machine-flags.patch"]
+classification = "generic_k27"
+summary = "[PATCH 05/40] dedupe BCM2837 machine flags"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0006-bring-up-diagnostics-kalloc-empty-view-guard-macOS-t.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 06/40] bring-up diagnostics, kalloc empty-view guard, macOS target fixes"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0007-macOS-target-build-ext_resolver-config-KC-segment-ad.patch"]
+classification = "mixed_page"
+summary = "[PATCH 07/40] macOS target build: ext_resolver config, KC segment addresses, arm64e PAC defines, kext kalloc type views, 4 KiB contiguous-hint and CTRR fallbacks, DriverKit sed"
+risk = "复核 4K 与 16K 页语义及调用方"
+
+[patches."droidvm/0008-owner-chain-scratch-page-before-the-mounts-default-D.patch"]
+classification = "generic_k27"
+summary = "[PATCH 08/40] owner chain: scratch page before the mounts, default Data volume UUID, Data seed lookup through the verified block device, rootauth=0 boot-arg"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0009-user-JOP-keys-default-jop-pid-1-shared-region-pager-.patch"]
+classification = "generic_k27"
+summary = "[PATCH 09/40] user JOP keys: default jop pid 1, shared-region pager signs with the process key, no keys-off for 3P plugins, PAC exception bits masked"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0010-user-VA-width-hardware-T0SZ-17-from-the-first-instru.patch"]
+classification = "generic_k27"
+summary = "[PATCH 10/40] user VA width: hardware T0SZ 17 from the first instruction through a one-entry L0 shim, pmap geometry stays 39-bit"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0011-no-kqworkloop-limits-launchd-sets-3-10-daemons-need-.patch"]
+classification = "generic_k27"
+summary = "[PATCH 11/40] no kqworkloop limits (launchd sets 3/10, daemons need more)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0012-native_pmap_user_mappings-user-mappings-of-a-managed.patch"]
+classification = "generic_k27"
+summary = "[PATCH 12/40] native_pmap_user_mappings: user mappings of a managed page (UniXNU zzx-pmap-user-mappings, for DroidVMGpu's BO release)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0013-shared-region-pager-release-the-source-page-before-g.patch"]
+classification = "mixed_page"
+summary = "[PATCH 13/40] shared region pager: release the source page before gathering the rest of its 16 KiB slide page"
+risk = "复核 4K 与 16K 页语义及调用方"
+
+[patches."droidvm/0014-bring-up-diagnostics-stderr-log-sc-trace-sample-pid-.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 14/40] bring-up diagnostics: stderr-log, sc-trace, sample-pid helpers, crash-log registers, port_crumb/port_exc breadcrumbs"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0015-union-lookup-stop-when-the-covered-path-leads-back-i.patch"]
+classification = "generic_k27"
+summary = "[PATCH 15/40] union lookup: stop when the covered path leads back into the union mount (SystemOS over / with the OS volume's framework links into /System/Cryptexes/OS: a missing name looped forever in the kernel, coreservicesd and every LaunchServices client hung); IOWorkLoop: every event source active unless kPassive when the compiler cannot resolve virtual member function pointers (upstream LLVM: OSMemberFunctionCast yields the virtual thunk, all sources compared passive, no IOInterruptEventSource ever ran)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0016-bring-up-diagnostics-reboot-logs-its-caller-exec-log.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 16/40] bring-up diagnostics: reboot() logs its caller; exec-log=2 also logs the start of every image activation"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0017-native-4K-code-signing-a-4K-page-wholly-past-codeLim.patch"]
+classification = "mixed_page"
+summary = "[PATCH 17/40] native 4K code signing: a 4K page wholly past codeLimit in the last 16K block is validated NX, as on 16K pages (it was tainted: dyld's PrebuiltLoader reads a dylib's code signature through such a page, and every loginwindow after the first died with KERN_CODESIGN_ERROR); crash-log names the regions of far and x0 and reads 39-bit user addresses"
+risk = "复核 4K 与 16K 页语义及调用方"
+
+[patches."droidvm/0018-virt_set_external_method_hook-a-driver-may-rewrite-a.patch"]
+classification = "generic_k27"
+summary = "[PATCH 18/40] virt_set_external_method_hook: a driver may rewrite an external method's inband input in place before the user client's dispatch checks it (DroidVMDisplay converts macOS 27's 1760-byte IOMobileFramebuffer swap record to the 1416 bytes the 26.5 family takes; every swap_end failed kIOReturnBadArgument); mach_absolute_time starts at 0 on the BCM2837 board (Gunyah passes the host's counter through, so HID idle time read as hours); stderr-log logs a whole write line by line; virt_log_user_backtrace(tag) prints the current thread's user frames (verified: WindowServer's swaps reach DroidVMDisplay)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0019-bring-up-profiling-pc-sample-seconds-reports-every-p.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 19/40] bring-up profiling: pc-sample=<seconds> reports, every period, the timer interrupts' idle/user/kernel split, the busiest tasks and kernel pcs (a sample taken where interrupts are unmasked is charged to the code that masked them), decrementer values by log2, deadlines already past by source and the queue's earliest call, the kernel stacks arming waits within 50 us and those spinning in hw_lck_ticket_contended; pc-sample-hz=<n> samples from a per-CPU timer instead (the kernel is tickless) (verified: found NativeVirtioBlock's IODelay(1) timer storm and the crash-relaunch lock contention)"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0020-idle-end-every-idle-path-in-WFI-on-the-virtual-machi.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH 20/40] idle: end every idle path in WFI on the virtual machine boards, and report the idle loop's branches from pc-sample"
+risk = "复核 WFI 和空闲统计路径。待对照 muyu 实时 FDT/厂商模块核实"
+
+[patches."droidvm/0021-AMP-on-the-virtual-board-two-clusters-and-the-sched_.patch"]
+classification = "generic_k27"
+summary = "[PATCH 21/40] AMP on the virtual board: two clusters and the sched_amp scheduler; each CPU's cluster type comes from the device tree's cluster-type ('E' or 'P', from the host's vCPU capacities), not the CPU driver's boot cluster type; one type of core only skips the two-pset checks (verified: all 'P' boots with hw.nperflevels 1, EEEEEEPP with Performance 2 / Efficiency 6)"
+risk = "复核启动参数与平台配置。待对照 muyu 实时 FDT/厂商模块核实"
+
+[patches."droidvm/0022-exec-env-NAME-VAR-VALUE-VAR-VALUE.-appends-each-VAR-.patch"]
+classification = "generic_k27"
+summary = "[PATCH 22/40] exec-env=NAME:VAR=VALUE[,VAR=VALUE...] appends each VAR=VALUE to the environment of every executable whose file name is NAME, at exec (a variable for one system daemon, whose launchd job lives on the read-only system volume: launchctl setenv does not reach WindowServer). Verified: exec-env=WindowServer:MallocZeroOnFree=0,MallocDebugReport=stderr,MallocReportConfig=1 makes WindowServer report Enable Xzone Malloc 0 (zero-on-free bincompat), other processes unchanged"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0023-union-hide-lower-the-mount-over-the-root-volume-s-ro.patch"]
+classification = "generic_k27"
+summary = "[PATCH 23/40] union-hide-lower: the mount over the root volume's root vnode reports MNT_ROOTFS in statfs, getfsstat and the vfs sysctls, as the one root volume it stands in for (its mnt_flag is unchanged). fseventsd makes its global disk logger only on the volume whose f_flags has MNT_ROOTFS; without one it never finished starting, every FSEvents client's registration timed out after 10 s and was retried, and syspolicyd, so authd, so loginwindow's first-session CleanupPlatformSSOTemporaryUserHomeDirectories waited about 100 s. Verified: / reports rootfs, fseventsd takes the fallback log directory of a read-only root, the cleanup takes 54 ms instead of 100 s and SecurityAgent (the login window) starts at 91-109 s instead of about 200 s (kc301 to kc308)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0024-union-mounts-a-name-missing-from-a-read-only-union-l.patch"]
+classification = "generic_k27"
+summary = "[PATCH 24/40] union mounts: a name missing from a read-only union layer is looked up in the covered layer for a create too (the layer's lookup answered EJUSTRETURN: it would let the name be created but cannot). With the owner chain's SystemOS volume over the OS volume at /, mkdir(\"/dev\") failed with EROFS instead of EEXIST, so xpcproxy's mkpath_np of kernelmanagerd's StandardErrorPath directory (/dev/console) failed and kernelmanagerd never ran; iconservicesagent's volume icons ask it for the kext bundle (KextManagerCreateURLForBundleIdentifier) and waited forever, and with them the Dock, which fetches its first icons synchronously on a fresh Data volume and never showed. Verified: kernelmanagerd runs (KextLog: kernelmanagerd is active) and the Dock shows after login"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0025-k27-base-snapshot-of-xnu-m-s-uncommitted-work-2026-1.patch"]
+classification = "generic_k27"
+summary = "[PATCH 25/40] k27 base: snapshot of xnu-m's uncommitted work (2026-10-30)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch"]
+classification = "generic_k27"
+summary = "[PATCH 26/40] k27: KPIs the macOS 27 kexts bind to (k27_compat.c)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0027-k27-IOService-CallPlatformFunction-27-s-iig-method-r.patch"]
+classification = "generic_k27"
+summary = "[PATCH 27/40] k27: IOService::CallPlatformFunction (27's iig method, referenced by AppleARMPlatform)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0028-k27-diagnostics-panic-spin-1-spins-after-a-panic-ins.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 28/40] k27 diagnostics: panic-spin=1 spins after a panic instead of restarting the VM"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0029-k27-diagnostics-stall-dump-SECONDS-prints-blocked-ke.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 29/40] k27 diagnostics: stall-dump=SECONDS prints blocked kernel threads' backtraces while launchd has not started"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0030-k27-diagnostics-stall-panic-SECONDS-panics-from-the-.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 30/40] k27 diagnostics: stall-panic=SECONDS panics from the timer interrupt while launchd has not started (every core's PC in the panic log)"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0031-k27-TrustCacheInterface_t-gains-queryWithLength-macO.patch"]
+classification = "generic_k27"
+summary = "[PATCH 31/40] k27: TrustCacheInterface_t gains queryWithLength (macOS 27 AMFI interface version 5)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0032-k27-the-owner-boot-manifest-replaces-the-all-zero-bo.patch"]
+classification = "generic_k27"
+summary = "[PATCH 32/40] k27: the owner boot manifest replaces the all-zero boot-manifest-hash placeholder (27 Image4 needs one at start)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0033-k27-mpo_vnode_check_lookup_preflight-gains-macOS-27-.patch"]
+classification = "generic_k27"
+summary = "[PATCH 33/40] k27: mpo_vnode_check_lookup_preflight gains macOS 27's int flags argument (PAC type discriminator 0x3ad2); pass 0"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0034-iokit-log-print-each-distinct-external-method-call-c.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 34/40] iokit-log: print each distinct external method call (class, selector, result) of the named processes once"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch"]
+classification = "generic_k27"
+summary = "[PATCH 35/40] k27-deny-exec: exec of the listed paths fails with EPERM (default /usr/libexec/mobileactivationd, which launchd starts despite a disabled.plist and which crash-looped)"
+risk = "复核 seeded 默认参数及 wave18、wave21 的后续修订"
+
+[patches."droidvm/0036-k27-diagnostics-sample-name-takes-a-comma-list-the-f.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH 36/40] k27 diagnostics: sample-name takes a comma list (the first process of each name); a resource wait logs the key, IOResources' state and whether the resource is published (iokit: wait resource), which told IOResources stuck unmatched by a driver started inside its own matching"
+risk = "复核诊断参数、日志消费者与同补丁功能改动"
+
+[patches."droidvm/0037-k27-k27_amfi_page_shift-31-what-macOS-27-s-AMFI-read.patch"]
+classification = "mixed_page"
+summary = "[PATCH 37/40] k27: k27_amfi_page_shift (31), what macOS 27's AMFI reads as PAGE_SHIFT_CONST: k27/kc-build27.py binds its one GOT slot here so CoreEntitlements' CEElementIterate stack-page check (sp within 0x80 of a page start -> fail) cannot trip on fixed call chains; AMFI's bytes stay as shipped"
+risk = "复核 4K 与 16K 页语义及调用方"
+
+[patches."droidvm/0038-k27-real-firmlinks-for-the-root-s-writable-entries-a.patch"]
+classification = "generic_k27"
+summary = "[PATCH 38/40] k27: real firmlinks for the root's writable entries and no MNT_UNION on the root for kexts"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0039-k27-the-Data-volume-at-System-Volumes-Data-with-macO.patch"]
+classification = "generic_k27"
+summary = "[PATCH 39/40] k27: the Data volume at /System/Volumes/Data with macOS's layout and macOS's firmlinks (/private, /Applications, /Library, /Users, ...)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0040-k27-the-26.5-Sandbox-bring-up-workarounds-go-the-27-.patch"]
+classification = "generic_k27"
+summary = "[PATCH 40/40] k27: the 26.5 Sandbox bring-up workarounds go; the 27 Sandbox kext runs with 27's profiles natively"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0041-k27-a-realtime-computation-past-the-maximum-is-held-to-it.patch"]
+classification = "generic_k27"
+summary = "[PATCH 41/41] k27: a realtime computation past the maximum is held to it rather than refused"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0042-k27-a-24-MHz-timebase-for-userspace-over-the-host-s-.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: a 24 MHz timebase for userspace over the host's 19.2 MHz counter (droidvm-timebase-hz)"
+risk = "复核启动参数与平台配置。待对照 muyu 实时 FDT/厂商模块核实"
+
+[patches."droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch"]
+classification = "generic_k27"
+summary = "[PATCH 43/44] k27: macOS 27.2's Sandbox ends a rename swap: mpo_vnode_notify_end_rename_swap"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0044-k27-the-OS-and-SystemOS-volume-UUIDs-come-from-the-b.patch"]
+classification = "generic_k27"
+summary = "[PATCH 44/44] k27: the OS and SystemOS volume UUIDs come from the boot, not the source"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0045-k27-arm64-not-arm64e-processes-run-with-the-A-keys-o.patch"]
+classification = "generic_k27"
+summary = "[PATCH 45/49] k27: arm64 (not arm64e) processes run with the A keys off (SCTLR_EL1.EnIA/EnDA per thread), as on Apple's CPUs"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0046-k27-the-GPU-carveout-ends-at-256-GiB-room-for-Chromi.patch"]
+classification = "generic_k27"
+summary = "[PATCH 46/49] k27: the GPU carveout ends at 256 GiB, room for Chromium's 16 GiB pools in the 512 GiB user VA"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0048-k27-mmu_kvtop_wpreflight-synchronizes-PAR_EL1-with-a.patch"]
+classification = "generic_k27"
+summary = "[PATCH 48/49] k27: mmu_kvtop_wpreflight synchronizes PAR_EL1 with an ISB (a stale fault sent bcopy_phys to a copy window, a DMG read panicked)"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."droidvm/0049-k27-macOS-s-syscalls-the-iOS-based-config-left-out-s.patch"]
+classification = "generic_k27"
+summary = "[PATCH 49/49] k27: macOS's syscalls the iOS-based config left out: sendfile, System V IPC, searchfs, file leases"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."veil/0050-vm-guest-tlb.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: VM-guest TLB safety: 16-bit ASIDs and non-global shared-region mappings (XNU_VM_GUEST_TLB)"
+risk = "复核 ASID 与后续裸机共享区 TLB 修订"
+
+[patches."veil/0051-vm-guest-poweroff-unmount-bootstrap-tables.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: VM guest: PSCI power-off at halt, dead union parents at the final unmount, bootstrap tables for >6 GiB"
+risk = "复核 0053 对 union 的依赖、启动页表及 PSCI。待对照 muyu 实时 FDT/厂商模块核实"
+
+[patches."veil/0052-vm-guest-zone-va-12g.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: VM guest: 12 GiB of zone VA instead of 24 (guest RAM past 8 GiB)"
+risk = "复核 0053 对 zone VA 的条件扩展"
+
+[patches."droidvm/pr2-nojop-all-pac-keys-off.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: arm64 (not arm64e) processes run with all four PAC keys off"
+risk = "复核 k27 接口及后续补丁依赖"
+
+[patches."sm8750/k27/0053-k27-one-kernel-for-the-VM-and-the-HLOS-the-PSCI-conduit-from.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] k27: one kernel for the VM and the HLOS: the PSCI conduit"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0054-k27-SM8750-MPIDRs-Affinity2-in-the-reset-handler-s-and-ml_ge.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: SM8750 MPIDRs: Affinity2 in the reset handler's and"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0055-k27-pstore-console-phys-the-console-mirrored-into-a-RAM-mail.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: pstore-console=<phys>: the console mirrored into a RAM"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0056-k27-piano-reset-after-s-PSCI-reset-after-N-seconds-Gunyah-wa.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] k27: piano-reset-after=<s>: PSCI reset after N seconds,"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0057-k27-piano-reset-to-bootloader-the-PMIC-SDAM-restart-reason-s.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: piano-reset-to=bootloader: the PMIC SDAM restart reason"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0058-k27-pstore-console-header-stored-11-times-too-DBGR.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: pstore-console header stored 11 times too (\"DBGR\")"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0059-k27-on-BSD-list-the-busy-IOServices-who-holds-the-IO.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: on !BSD, list the busy IOServices (who holds the IOBSD"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: piano-rtc=1: the calendar from the PMIC RTC (count +"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH 61/62] k27: piano-cpuidle=N: the idle loop's WFI becomes a"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH 62/62] k27: piano-sleep=1: macOS's system sleep as"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0063-k27-piano-boot-guard-SECS-the-installed-system-s-boo.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: piano-boot-guard=SECS: the installed system's boot"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] k27: piano-llcc-island-live=1 (the LLCC island read at each"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0065-k27-a-failed-contiguous-kmem-allocation-gives-its-pages-back-ungobbled.patch"]
+classification = "mixed_page"
+summary = "[PATCH] k27: a failed contiguous kmem allocation gives its pages back"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0066-k27-piano-boot-args-the-ADT-s-tail-appended-to-the-boot-args.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: piano-boot-args: /chosen/piano-boot-args appended to the"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0067-k27-cs-native4k-threads-N-and-cs-native4k-skip-1-the-native-4K-code-signing-pre-hash.patch"]
+classification = "mixed_page"
+summary = "[PATCH] k27: cs-native4k-threads=N and cs-native4k-skip=1: the"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0068-k27-piano-halt-trace-1-markers-on-the-halt-restart-path.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: piano-halt-trace=1: markers on the halt/restart path"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] k27: piano-psci-halt: restart and power-off through PSCI; the"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0070-k27-cs-native4k-skip-accepts-only-the-blobs-it-published-review-M4.patch"]
+classification = "mixed_page"
+summary = "[PATCH] k27: cs-native4k-skip accepts only the blobs it published (review M4)"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k273/0001-darwin26-syscalls.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] darwin26: provide vectored AIO syscall fallbacks"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k273/0002-k273-pipe2-retval-abi.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k273: return pipe2 descriptors via retval[0..1]"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k273/0003-k273-pipe2-clofork.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k273: report FD_CLOFORK in fcntl(F_GETFD)"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/Append-early-kernel-console-output-to-the-ramoops-console-zo.patch"]
+classification = "generic_k27"
+summary = "[PATCH] Append early kernel console output to the ramoops console"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-capture-a-boot-framebuffer-thumbnail-before-timed-rese.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: capture a boot framebuffer thumbnail before timed"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm-skip-panic-region-writes-on-console-only-boots.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm: skip panic-region writes on console-only boots"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-prepare-the-boot-framebuffer-for-one-shot-panic-captur.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: prepare the boot framebuffer for one-shot panic"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-sample-the-panel-reset-line-at-early-console-and-frame.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: sample the panel reset line at early console and"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-size-native-kernel-resources-for-the-macOS-desktop.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: size native kernel resources for the macOS desktop"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/Trace-native-boot-trust-cache-queries-for-the-GPU-module.patch"]
+classification = "generic_k27"
+summary = "[PATCH] Trace native boot trust cache queries for the GPU module"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/Use-the-XNU-array-count-and-reserve-trace-entries-for-the-GP.patch"]
+classification = "generic_k27"
+summary = "[PATCH] Use the XNU array count and reserve trace entries for the GPU"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-retain-framebuffer-snapshots-with-complement-pairs-and.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: retain framebuffer snapshots with complement pairs and"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-preserve-color-in-retained-framebuffer-snapshots.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: preserve color in retained framebuffer snapshots"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-report-bounded-frame-records-on-invalid-kernel-stacks.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: report bounded frame records on invalid kernel stacks"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-let-the-boot-guard-return-through-a-one-time-OS-select.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: let the boot guard return through a one-time OS"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/feat-macos-memory-window-kernel-policy-and-GPU-stack-work-fo.patch"]
+classification = "generic_k27"
+summary = "[PATCH] feat(macos): memory window, kernel policy and GPU stack work"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/perf-macos-return-the-kernel-collection-s-boot-segments-and-.patch"]
+classification = "generic_k27"
+summary = "[PATCH] perf(macos): return the kernel collection's boot segments and"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/feat-macos-DRAM-outside-the-kernel-s-window-becomes-VM-memor.patch"]
+classification = "generic_k27"
+summary = "[PATCH] feat(macos): DRAM outside the kernel's window becomes VM"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/fix-retain-split-outside-memory-ranges-from-the-loader.patch"]
+classification = "generic_k27"
+summary = "[PATCH] fix: retain split outside-memory ranges from the loader"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vm-probe-every-page-in-loader-listed-outside-memory.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: probe every page in loader-listed outside memory"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-distinguish-DDR-banks-reserved-holes-and-allocated-out.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: distinguish DDR banks, reserved holes and allocated"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-make-PMIC-RTC-SDAM-offset-and-s2idle-wake-GPIOs-config.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: make PMIC RTC SDAM offset and s2idle wake GPIOs"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch"]
+classification = "generic_k27"
+summary = "[PATCH] libkern: resolve virtual thunks in OSMetaClassBase::_ptmf2ptf"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-cap-s2idle-duration-when-piano-reset-after-is-active.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: cap s2idle duration when piano-reset-after is active"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0075-k27-user-va-47-bit.patch"]
+classification = "mixed_page"
+summary = "[PATCH] k27 0075: user VA 47-bit: every user pmap takes a 4 KiB"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."sm8750/k27/0076-k27-export-merged-piano-boot-args.patch"]
+classification = "sm8750_erhai_legacy"
+summary = "[PATCH] k27: kern.piano_bootargs: the merged boot-args readable from"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vm-bound-opt-in-shared-region-unnest-backtraces.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: bound opt-in shared-region unnest backtraces"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vm-share-authenticated-cache-mappings-with-fixed-native-PAC-.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: share authenticated cache mappings with fixed native PAC"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/config-allow-the-build-recipe-to-set-the-kernel-builder.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: allow the build recipe to set the kernel builder"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/exec-mount-the-boot-bundle-s-project-image-over-its-own-dire.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: mount the boot bundle's project image over its own"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/exec-let-plugin-hosts-run-keys-off-with-native-PAC.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: let plugin hosts run keys-off with native PAC"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-keep-a-time-set-in-the-PMIC-RTC-s-offset-cell.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: keep a time set in the PMIC RTC's offset cell"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-end-a-restart-or-power-off-that-hangs-after-reboot-2.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: end a restart or power-off that hangs after reboot(2)"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/config-take-the-code-signing-and-security-options-of-MacOSX.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: take the code-signing and security options of MacOSX"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/priv-let-the-MAC-policies-decide-the-work-interval-privilege.patch"]
+classification = "generic_k27"
+summary = "[PATCH] priv: let the MAC policies decide the work-interval privilege"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/work_interval-match-macOS-CREATE2-privilege-selection.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: match macOS CREATE2 privilege selection"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/work_interval-release-the-interval-s-thread-group-at-disposa.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: release the interval's thread group at"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vm-align-64-bit-user-VA-placements-and-image-slides-to-16-Ki.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: align 64-bit user VA placements and image slides to 16"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/kqueue-support-discover-only-workloop-owner-probes-NOTE_WL-b.patch"]
+classification = "generic_k27"
+summary = "[PATCH] kqueue: support discover-only workloop owner probes (NOTE_WL"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/k27-answer-kern.hv_vmm_present-1-for-Sandbox-s-rebound-_sysc.patch"]
+classification = "generic_k27"
+summary = "[PATCH] k27: answer kern.hv_vmm_present=1 for Sandbox's rebound"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/necp-evaluate-SIGNING_IDENTIFIER-independently-of-APP_ID.patch"]
+classification = "generic_k27"
+summary = "[PATCH] necp: evaluate SIGNING_IDENTIFIER independently of APP_ID"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/config-enable-nullfs-in-FILESYS_BASE-for-macOS-App-Transloca.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: enable nullfs in FILESYS_BASE for macOS App"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-export-serialized-PMIC-SDAM-read-write-helpers.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: export serialized PMIC SDAM read/write helpers"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: observe s2idle sleep blockers and reserve LLCC ISLAND1"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: align LLCC ISLAND1 views with llcc-qcom"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add unified SM8750 RPMh transport, sleep cache, and"
+risk = "sm8750 assumptions require audit"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add unified PDC wakeup for Hall GPIO, PMK8550 RTC, and"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: record s2idle elapsed time and poll count in PMIC"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: wait for fresh IRQ and order cleanup in RPMh active"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: withdraw non-keepalive BCMs on sleep and dump RPMh"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-pack-wake-IRQ-and-collapse-flags-into-SDAM2-0x68.0x6f.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: pack wake IRQ and collapse flags into SDAM2 0x68..0x6f"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: dump DISP RSC status and TCSes on sleep entry"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: drain IPCC doorbell in s2idle without waking and count"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: preserve mmcx.lvl across sleep and log DDR_STATS deltas"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: harden s2idle PON/keyboard wake and lid reopen cancel"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: complete darwin26 clofork and at syscall semantics"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: validate PMIC RTC count across carry retries"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: restore normal restart reason on orderly reboot"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vfs-enable-CONFIG_VOLFS-and-traverse-union-mounts-in-volfs.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vfs: enable CONFIG_VOLFS and traverse union mounts in volfs"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/libkern-support-signed-macos-block-descriptors.patch"]
+classification = "generic_k27"
+summary = "[PATCH] fix(libkern): support signed macOS Block descriptors"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: record how the last session ended in a PMIC SDAM byte"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-add-a-boot-argument-armed-panic-test-sysctl.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: add a boot-argument-armed panic test sysctl"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: keep the panic string and the console before it across"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vfs: keep the SystemOS and Data mounts until shutdown has"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-sm8635-rpmh-drv2-pa.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: use SM8635 apps_rsc drv-2 base (0x17a20000) for muyu"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-sm8635-cpuidle-psci-powerdown.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: support SM8635 PSCI power-down cpuidle and safe LLCC defaults"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave18-cpuidle-and-deny-exec.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64/bsd: diagnose 0%-idle CPUs, rail-pc fallback on DENIED, and basename k27-deny-exec"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave19-cpuidle-pc-sample.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: sample interrupted PC, LR, tid, and thread name on 0%-idle CPUs"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave20-cpuidle-short-and-ipi-stats.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: force WFI on next_idle_short, export idle ticks, and count wakeups/SIGP"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave21-amp-ipi-and-deny-exec2.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH] sched_amp/bsd/piano_pm: tunable AMP IPI/rebalance cooldown, k27-deny-exec2 prefix matching, and clean self-sample"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave22-sfi-and-ipi-tuning.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH] sfi/sched/piano_pm: Wave 22 SFI background throttling,"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-arm64-reset-poc-cache-clean.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: clean warm-reset and CPU-start globals to PoC"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-wave23-sfi-and-preempt-ipi.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH] sfi/sched/piano_pm: Wave 23 SFI utility/app-nap throttling"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/makedefs-pass-assembler-with-cpp-in-SFLAGS_GEN.patch"]
+classification = "generic_k27"
+summary = "[PATCH] makedefs: pass -x assembler-with-cpp in SFLAGS_GEN"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: strip DEVELOPMENT sanitizer and debug-tracking"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: scale 4 KiB macOS free-page reserve limits to 16 KiB"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-keep-shared-region-TLB-global-on-bare-metal-and-gate-i.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: keep shared-region TLB global on bare metal and gate"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-ccidx-cache-info.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: decode FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-hotpath-cache-idle.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: trim cpuidle TLB, non-cacheable DMA flush, and I-cache invalidation overhead"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-pmap-remove-batch.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: enable 128-leaf pmap_remove_options batching"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/host-vm-stats-newer-revision.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: take macOS 27.3's HOST_VM_INFO64 count as a newer revision"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-user-ssbs-default.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: start EL0 threads with PSTATE.SSBS=1 when FEAT_SSBS is"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-commpage-crypto-from-isar0.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: report AES, PMULL, SHA1 and SHA256 from"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-inner-shareable-normal-memory.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: map normal memory and walk translation tables Inner"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/work_interval-serve-instance-start-update-finish.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: serve the instance start, update and finish"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH] sched: keep the compositor's thread groups critical and fix"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-sm8635-pm-audit-fixes.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: align muyu idle and sleep contracts with SM8635"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/muyu-deep-audit-fixes.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] local: harden syscall, console, PMIC and diagnostics paths"
+risk = "review source context before enabling"
+duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-bcm2837-16k-option.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: add optional default-off 16 KiB page translation"
+risk = "默认关闭（XNU_ARM64_16K_PAGES 未定义时零影响）；开启 16K 编译与启动待 colima XNU 源码构建及实机验证"
+duplicate_check = "适配自上游 UniXNU patches/xnu-12377/arm64-bcm2837-16k-option.patch，未发现与本索引中其他条目重复"
+
+[patches."local/config-adopt-macos-vm-options-and-encrypted-swap.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: adopt macOS VM options and encrypted swap in MASTER.arm64.bcm2837"
+risk = "必须与 vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch 成对启用；关闭 CONFIG_JETSAM/CONFIG_FREEZE 并开启 ENCRYPTED_SWAP（corecrypto AES-XTS），待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@129356f，未发现与本索引中其他条目重复"
+
+[patches."local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: restore macOS swap file budget and KVA-bounded compressor sizing"
+risk = "强依赖 config-adopt-macos-vm-options-and-encrypted-swap.patch；vm_compressor_fit_kva() 按 VM_MAP_PAGE_SIZE(kernel_map)/PAGE_SIZE 动态 50/50 裁剪 KVA，兼容 4K 与 16K；待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@25bd370 + 39b76e8，未发现与本索引中其他条目重复"
+
+[patches."local/vm-scale-compressor-free-reserved-limit-4k-parity.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: scale COMPRESSOR_FREE_RESERVED_LIMIT to 16 KiB parity on 4 KiB arm64"
+risk = "((PAGE_SHIFT == 12) ? 512 : 128)，16K 自动保持 128 页；仅运行期表达式（无静态初始化或 #if 依赖）；待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@62ecd36，未发现与本索引中其他条目重复"
+
+[patches."local/persona-serve-pidinfo-by-audit-token.patch"]
+classification = "generic_k27"
+summary = "[PATCH] persona: serve persona info by audit token"
+risk = "复用 proc_find_audit_token() 实现 PERSONA_OP_PIDINFO_AUDIT_TOKEN (10)，无页大小假设，兼容 26C5035r 与 26C62；待 colima 构建与实机验证"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@7e14606，未发现与本索引中其他条目重复"
+
+[patches."local/macos-swapin-io-priority.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: boost demand swap-in I/O tier until next user boundary"
+risk = "本仓默认传 native-ufs-root=1 故默认开启（vm_compressor=2 下不触发；vm_compressor=4 下可用 vm-swapin-io=0 关闭）；sysctl 位于 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1 且在 #if DEVELOPMENT || DEBUG 之外；sleh.c 入口清零覆盖下次 user abort/SVC；待 colima 构建与实机 A/B 验证"
+duplicate_check = "导入自 UniXNU@ffab0a3（保留原 diff 并补全 SPDX/来源头），未发现与本索引中其他条目重复"
+
+[patches."local/arm64-el0-timebase-fasttrap.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: add EL0 fast-trap for mach_absolute_time and mach_continuous_time"
+risk = "保持 USER_TIMEBASE_NONE（零代码签名页改写，4K/16K 通用）；在 EL0_64_VECTOR 前直接以 isb sy + CNTVCT_EL0 和精确 5/4 移位加法响应 SVC #0x80 (-3/-4)，无 PAC 指令；检测 kdc_emit/kdbg_typefilter 以兼容 tailspind 并保留 CSC 0x0103 ktrace；待 colima 编译与 CP1 实机测量"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@397ba248a5d08c67629e6df9cad98dafbc975bf2，未发现与本索引中其他条目重复"
+
+[patches."local/kperf-timebase-scale-no-division.patch"]
+classification = "generic_k27"
+summary = "[PATCH] timebase: scale counter and decrementer without runtime divisions"
+risk = "针对 droidvm/0042 预计算 ml_timebase_scale_den_shift 与 ceil(2^64 / num)，消除内核 timebase_from_counter() 与 ml_set_decrementer() 运行期除法，位级等价；待 colima 编译与 CP1 实机验证"
+duplicate_check = "从 UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454 重锚至 droidvm/0042，未发现与本索引中其他条目重复"
+
+[patches."local/xnuconfig-timebase-trap-count.patch"]
+classification = "generic_k27"
+summary = "[PATCH] timebase: count slow-path user timebase traps via machdep.timebase_traps"
+risk = "仅在 sleh.c 慢路径按 CPU 128 字节对齐累加（locore.s 快路径零额外开销）；未启用 fast-trap 前统计全部用户态陷阱，启用后仅统计回退陷阱，用于 CP1 验证快路径命中率；待 colima 编译与 CP1 实机验证"
+duplicate_check = "从 UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454 重锚至本仓 sysctl.c/sleh.c，未发现与本索引中其他条目重复"
+
+[patches."local/muyu-cpuidle-raw-residency-sysctl.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: export raw per-core per-state cpuidle residency ns counters"
+risk = "只读 sysctl machdep.piano_cpuidle_raw，读取已有 piano_idle[cpu] 计数器并按 CNTFRQ_EL0 防溢出换算 ns；零轮询、零热路径开销，待内核构建与实机 CP1 验证"
+duplicate_check = "未发现与本索引中其他条目重复"
+
+[patches."local/gpucache-system-shader-cache-view.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: mount runtime system shader cache view read-only at /Library/GPUBundles"
+risk = "适配自 UniXNU gpucache-system-shader-cache-view.patch；创建 /private/var/tmp/NativeAdrenoMetal.cache（VNODE_LOOKUP_NOFOLLOW 校验 VDIR，每启动重置 uid 88 / gid 0 / 0755）并以 bindfs MNT_RDONLY|MNT_NOEXEC|MNT_NOSUID|MNT_NODEV 挂载至 /Library/GPUBundles/NativeAdrenoMetal.cache（零 Sandbox MAC 钩子，不恢复 7bd1199 撤回的 exec mmap 放行）；Plan B 只读 /Library/GPUBundles 下若无空挂载点则记录 0x300+EROFS 不 panic；可用 gpu-prime-system=0 关闭；待内核构建与实机验证"
+duplicate_check = "改编自 UniXNU profiles/os/macos-27.3-26C5035r/patches/xnu-12377/gpucache-system-shader-cache-view.patch，未发现与本索引中其他条目重复"
+
+
+[patches."local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: build the footprint_suspend sysctls only in DEBUG kernels"
+risk = "仅在 DEBUG 内核注册 vm.footprint_suspend(_allowed)，消除 DEVELOPMENT 内核语音合成 AU 日志刷屏；源自 erhai d2bca96"
+duplicate_check = "从 onepluspad-2pro-macos@d2bca96fff687ab6875790f2ed3b8900afb0db9e 直接移植，无重复"
+
+[patches."local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch"]
+classification = "generic_k27"
+summary = "[PATCH] codesign: pass exec and the caller in launch constraint data"
+risk = "导出 launch_constraint_data_get_is_exec / _get_caller_is_platform_binary / _get_caller_is_xpc_launcher 供 26C62+ AMFI 链接；struct 末尾追加字段，源自 erhai 1fc9d07a"
+duplicate_check = "从 onepluspad-2pro-macos@1fc9d07a 直接移植，无重复"
+
+[patches."local/native-ktrace-bg-policy.patch"]
+classification = "generic_k27"
+summary = "[PATCH] ktrace: disable background tailspind tracing unless ktrace-bg=1"
+risk = "DEVELOPMENT 内核默认禁用后台 tailspind ktrace（保留前台 ktrace/Instruments/spindump），减少 CPU 与 100 MiB kdebug 内存开销；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 直接移植，无重复"
+
+[patches."local/xnuconfig-work-interval-counters.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: count calls and missed deadlines by interval type"
+risk = "只读 sysctl kern.work_interval_stats 统计 work interval 创建/通知/超时及 ops 6/7/8 次数，零行为变更；源自 UniXNU 8b3aae6"
+duplicate_check = "从 UniXNU@8b3aae6 重锚至本仓 sys_work_interval.c，无重复"
+
+[patches."local/arm64-connectivity-tg-isolation.patch"]
+classification = "generic_k27"
+summary = "[PATCH] sched: isolate connectivity/audio daemons into strict-timer thread groups"
+risk = "将 airportd/wifid/bluetoothd/sharingd/wifip2pd/mDNSResponder/configd/coreaudiod 隔离至独立 STRICT_TIMERS TG，零 struct task/image_params ABI 变更；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 直接移植，无重复"
+
+[patches."local/macos-locationd-state-deadlock.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: inject OS_ACTIVITY_MODE=off for locationd to avoid os_state deadlock"
+risk = "为 /usr/libexec/locationd 默认注入 OS_ACTIVITY_MODE=off（locationd-state-fix=0 可禁用），避免 macOS 27.3 os_state AB-BA 死锁；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 重锚至本仓 kern_exec.c，无重复"
+
+[patches."local/cshash-native4k-stats.patch"]
+classification = "mixed_page"
+summary = "[PATCH] cs: add vm.cs_native4k_stats telemetry for 16 KiB-on-4 KiB code signatures"
+risk = "只读 sysctl vm.cs_native4k_stats 与每 blob touched 位图，统计单线程/并行预哈希耗时与块命中率，零行为变更；源自 UniXNU cshash-native4k-stats.patch"
+duplicate_check = "重锚至本仓 k27 0067/0070 之后，跳过 cs-native4k-skip=1 误计 refused，无重复"
+
+[patches."local/cshash-native4k-lazy.patch"]
+classification = "mixed_page"
+summary = "[PATCH] cs: add default-OFF lazy 16 KiB block auth (cs-lazy=1) with 1-page chunks"
+risk = "高收益高风险（默认关闭 cs-lazy=0，零行为变更）；开启 cs-lazy=1 后按需验证 16 KiB 块并使用 31 块单页 chunk；源自 UniXNU cshash-native4k-lazy.patch + memwired-cs-lazy-page-chunks.patch"
+duplicate_check = "重锚至 k27 0067/0070 与 cshash-native4k-stats 之后，保留 cs-native4k-skip=1 优先权，无重复"
+
+[patches."local/memwired-kc-segment-release.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: add default-OFF KC segment release (kc-segment-release=1)"
+risk = "中收益中风险（默认关闭 kc-segment-release=0，零行为变更）；含 vm_pages_radix_startup()，开启 kc-segment-release=1 可回收约 40 MiB wired KC 启动段；源自 UniXNU memwired-kc-segment-release.patch + payload-radix-root-at-startup.patch"
+duplicate_check = "本仓 local/perf-macos-return-the-kernel-collection-s-boot-segments-and-.patch 实际仅含 ml_get_booter_memory_size()，未含 KC 段回收逻辑，无重复"
+
+[patches."local/xnuconfig-macos-idle-compressor.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: add default-OFF bounded idle compressor thread (vm-idle-compress=1)"
+risk = "中收益中风险（默认关闭 vm-idle-compress=0，不启动线程）；本仓已启用 ENCRYPTED_SWAP=1，开启前需在 CP3 A/B 验证；源自 UniXNU xnuconfig-macos-idle-compressor.patch 第 2 部分"
+duplicate_check = "第 1 部分（4x free-page 阈值缩放）已由 series #146 提供，仅移植第 2 部分并默认关闭，无重复"
+
+[patches."local/muyu-kfeat-registry.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: add muyu-kfeat early-parsed feature registry and gate post-winW patches"
+risk = "新增 early-parsed muyu-kfeat=<hex> 位掩码注册表及只读 sysctl machdep.muyu_kfeat(_mask)；默认 0x01ff（保持 winZ2 现有行为不变），设 0x0 可一次性关闭 winW 之后新增的 9 项默认开启 XNU 行为/统计以供 config.plist 二分定位"
+duplicate_check = "muyu 本仓原创实现，无重复"
+
+[patches."local/muyu-sm8635-s2idle-pd.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in SM8635 s2idle PSCI power-down (piano-sleep-pd=1)"
+risk = "默认关闭（piano-sleep-pd=0，保持 level=0 WFI 钳位）；开启 piano-sleep-pd=1 时使用 AAPCS64 上下文保存/恢复经 piano_cpuidle_reset_resume() 放开 pc/rail-pc/l3-off（l3-off 仍需 LLCC ISLAND1 预留），自动将未设定的 piano-sleep-max 限制为 15 s 并在 PSCI_E_DENIED/错误时降级至 WFI；待 XNU 增量编译与实机验证"
+duplicate_check = "muyu 本仓原创实现，无重复"
+
+[patches."local/muyu-sm8635-s2idle-pd-fix.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: harden SM8635 s2idle PD warm-reset context and add pd-probe"
+risk = "修复 piano-sleep-pd=1 暖复位返回非空闲内核线程时的上下文与缓存一致性缺陷（保存/恢复 TPIDR_EL1/TPIDR_EL0/TPIDRRO_EL0/CONTEXTIDR_EL1/TTBR0_EL1，SMC 前 dc cvac 清理 cpu_data_t 与钳位活动内核栈 [sp-256, sp+4096)，先恢复 CNTV_* 再开 ICC_IGRPEN1_EL1，原子读写 pd_pending/s2idle_pd_resume）；并新增默认关闭的 piano-sleep-pd-probe=1 单步探针（强制 wdt=1 与 max<=15 s，隔离 PDC/RPMh/SDAM2）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/muyu-sm8635-s2idle-addrs.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: fix SM8635 s2idle addresses and add isolation gates"
+risk = "修正对照 muyu-stock-abl.dtb 核实的 SM8750 残留物理地址/偏移（PDC spi_cfg 0x16440000→0x17400000、qcom,pdc-ranges 与 SPMI INTID 778→513、DISP_RSC tcs-offset 0x520→0x1c00 与 size 0x1000→0x10000、sram@c3f0000 0x400 静态边界断言）；无条件拒绝 GPIO 97（WAKEUP_PRESENT=0）PDC 唤醒写入；新增默认关闭（0）的 piano-sleep-pdc=0/1、piano-sleep-disp-rsc=0/1、piano-sleep-rpmh-flush=0/1 隔离门控并在 machdep.piano_sleep 报告状态"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/muyu-sm8635-s2idle-bcm-all.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in SM8635 boot-chain BCM withdrawal and xo.lvl wake vote"
+risk = "洁净室移植 erhai-full 77e8098 与 bfbe2088 机制（零 GPL 代码复制），严格门控于默认关闭的 piano-sleep-bcm-all=1（默认 0 零行为变更）；初始化时对照 SM8635 cmd-db（0x81c60000）过滤全部候选 BCM/ARC（缺失项跳过并打印），只读捕获启动链 ACTIVE TCS 命令字，开启时将存在的未使用 HLOS BCM 设为 sleep_val=0、保留 mmcx.lvl 不动并维持 lcx.lvl/lmx.lvl ADSP handover 语义、若 xo.lvl 存在则设为 wake_val=3/sleep_val=0，并在 machdep.piano_sleep 输出 bcm_all=0/1 与 withdrawn 计数"
+duplicate_check = "muyu 洁净室移植，严格 opt-in（默认 0），无重复"
+
+[patches."local/muyu-sm8635-rpmh-stats-v4.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: scan SM8635 rpmh-stats-v4 SRAM dynamically for aosd/cxsd/ddr"
+risk = "洁净室新增 osfmk/arm64/piano_rpmh_stats.h（APSL-2.0），在 sram@c3f0000（0x400）边界内按 4 字节对齐动态扫描 \"aosd\"/\"cxsd\"/\"ddr \"/\"ddr\\0\" 并原子缓存偏移，消除 SM8750 硬编码 PIANO_RPMH_RECORDS=0x48 假设；拒绝未上电 0xffffffff 与伪造标签，在 machdep.piano_sleep 末尾追加 [@0xXX/0xYY/0xZZ]（保留原字段可解析），并将 ml_io_map 长度收敛为 0x400"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-bcm2837-enable-range-tlbi.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: enable __ARM_RANGE_TLBI__ on BCM2837 (SM8635)"
+risk = "对齐 VMAPPLE.h 启用 ARMv8.4 TLBI RVAE1IS/RVALE1IS 范围刷新并恢复 pmap_clear_refmod_range_options()，消除 arm64-pmap-remove-batch.patch 128 页批处理在 4K 页上绕过 ASIDE1IS 造成的 512x-2048x TLB shootdown 放大；同时兼容 4K 与 16K 页（RTLBI_TG 按 pmap_page_shift 编码）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/vfs-restore-firmlink-lockfree-fastpath.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vfs: restore lock-free v_fmlink fast path in firmlink lookup"
+risk = "修复 muyu-deep-audit-fixes.patch 导致的全局 NAME_CACHE_LOCK_SHARED() 与双倍 vnode_lock_spin 争用；写入端在 NAME_CACHE_LOCK() 下以 release 语义发布 v_fmlink，读端快路径以 relaxed 原子加载判断 NULL 后再进入慢路径加锁复检"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-commpage-pauth-ecv-mte-fixes.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: fix commpage PAuth APA/APA3 detection and mask ECV/MTE"
+risk = "补充检测 ID_AA64ISAR1_EL1.APA 与 ID_AA64ISAR2_EL1.APA3（bits [15:12]）以正确上报 SM8635 FEAT_PAuth/PAuth2/FPAC/FPACCOMBINE；在 BCM2837/Gunyah 上屏蔽 FEAT_ECV（避免 EL0 CNTVCTSS_EL0 触发 SIGILL）；并将全部 FEAT_MTE* 门控于 HAS_MTE"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: fix mixed16k ml_io_unmap/io_map rounding and idle-compress subbatch"
+risk = "修复 16K 页下 ml_io_unmap(addr, 0x1000)（如 piano_pm.c）panic、早期 io_map() 虚拟空间步长未包含 start_offset、以及 VM_IDLE_COMPRESS_SUBBATCH_PAGES 硬编码 4096 页（改为 16 MiB / PAGE_SIZE）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-baremetal-guards-and-hotpath-offload.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: tighten veil/0051 guard, cache diag boot-args, and offload telemetry"
+risk = "将 veil/0051 vnode_rele_dead_past_zero 收紧为按值判断 XNU_VM_GUEST || XNU_OWNER_UNION_SYSTEMOS；缓存 exec-log/mount-log/union-hide-lower 避免热路径线性扫描 boot-args；将 droidvm/0019 timer_resync_deadlines() 诊断门控于 virt_pc_sample_period != 0；并将 MUYU_KFEAT_DEFAULT 设为 0x003Fu（默认关闭纯遥测位 6/7/8，仍可通过 muyu-kfeat 开启）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-mixed16k-outside-va-round-twig.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: round outside-memory VA span to twig size for mixed16k"
+risk = "修复 16K 页（ARM_TT_L1_SIZE=64 GiB）下 arm_vm_init() 对外部 DRAM 跨度使用 ROUND_L1(length) 导致 arm_vm_outside_va 落至 0xffffffdf00000000（低于 0xffffffe100000000）并在 console_pstore_init() 前确定性 panic 的缺陷；改为 ROUND_TWIG(length)（4K 为 2 MiB、16K 为 32 MiB），与 arm_vm_outside_init() 对齐语义一致且 pmap_adopt_outside_page() 已通过 pmap_expand() 动态扩展缺失的 L1/L2/L3 表"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/muyu-sm8635-s2idle-rtc-wdt-feed.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: feed s2idle Gunyah watchdog from PMK8550 RTC alarm"
+risk = "洁净室移植 PMK8550 RTC Alarm 喂狗机制（零 GPL 代码复制），依据 muyu-live-fdt.dtb 核实 rtc@6100（PPID 0x061/0x062）、spmi0_bus PDC pin 1 -> INTID 513 与 sdam@7100 布局；门控于 piano-sleep-pdc=1，增加 wrap-safe 32 位模块化闹钟计算与 _Static_assert SDAM2 零冲突断言，并在重装失败时回退唤醒 PIANO_WAKE_TIMER"
+duplicate_check = "muyu 洁净室适配，无重复"
+
+[patches."local/muyu-sm8635-xo-lvl-wake-guard.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: guard xo.lvl wake=3 / sleep=0 vote against cache overwrites"
+risk = "加固 #184（muyu-sm8635-s2idle-bcm-all.patch）：在 piano_rpmh_cache_update() 内保持 xo.lvl 在 piano-sleep-bcm-all=1 且 cmd-db 已解析时恒为 wake_val=3、sleep_val=0，防止运行期缓存写入覆盖唤醒投票"
+duplicate_check = "muyu 本仓原创加固，依赖 #184，无重复"
+
+[patches."local/muyu-sm8635-honour-sleep-cancel.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: honour driver sleep cancel without a boot argument"
+risk = "洁净室移除 piano-sleep-cancel 启动参数门控；只要 piano-sleep=1 管理休眠，即始终响应驱动经 piano_s2idle_cancel() 或 IOPMrootDomain \"piano-sleep-cancel\" 发起的休眠取消请求（窗口外与冻结后仍拒绝）"
+duplicate_check = "muyu 洁净室适配，更新 #63 行为，无重复"
+
+[patches."local/muyu-sm8635-cpu-stuck-diag.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add lock-free CPU stuck-IRQ diagnostic and guard console save"
+risk = "洁净室新增 osfmk/arm64/piano_stuck_policy.h（APSL-2.0），在 sleh_irq/idle/park 记录无锁时间面包屑并在 s2idle park 异常与 boot-guard CPU 卡死时打印 piano-stuck 诊断（SIGPnop 20 ms 等待对齐 SM8635 llcc-off 4400 us 退出延迟）；并在三次 boot-guard 复位前保留 pstore 控制台供 machdep.piano_last_console 读取"
+duplicate_check = "muyu 洁净室适配，无重复"
+
+[patches."local/native-wifi-association-event.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: allow MCLBYTES cluster allocation for KEV_IEEE80211_CLASS events"
+risk = "移植自 UniXNU 6071e03b（BSD-2-Clause-Patent / APSL-2.0）；放宽 KEV_VENDOR_APPLE && KEV_IEEE80211_CLASS 事件至 MCLBYTES 防止 macOS 27 540B Wi-Fi 关联事件被截断"
+duplicate_check = "无重复"
+
+[patches."local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bindfs: assign deterministic f_fsid and persistent ATTR_VOL_UUID on boot mounts"
+risk = "移植自 UniXNU 4a8355fa（APSL-2.0）；对 native_bindfs_boot_mount / BINDM_FORCE_ROOT 挂载按 f_mntonname 计算稳定 FNV-1a f_fsid（vfs_getvfs 探测 1024 槽位避碰）与 RFC-4122 v5 ATTR_VOL_UUID，使 LaunchServices/IconServices 缓存跨重启有效；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
+duplicate_check = "无重复（droidvm/0002 仅新增 native_bindfs_boot_mount 与 BINDM_FORCE_ROOT）"
+
+[patches."local/shutdown-initproc-fault-and-proc-rele-guard.patch"]
+classification = "generic_k27"
+summary = "[PATCH] shutdown: prevent initproc teardown during shutdown and guard proc_rele(NULL)"
+risk = "移植自 UniXNU 6c8423f（APSL-2.0）；在 get_system_inshutdown() 置位期间阻止 PID 1 触发退出 panic，并为 proc_shutdown() 中的 proc_rele(p) 增加 NULL 守卫；kern_shutdown.c hunk 偏移已按 #103 后重锚为 616；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
+duplicate_check = "无重复（与 local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch 互补）"
+
+[patches."local/xnu-dev-no-assertions.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config/iokit/ipc: disable MACH_ASSERT and IOASSERT in DEVELOPMENT kernel"
+risk = "洁净室实现（参考 AFK-surf/xnulinux#203 思路，APSL-2.0）；从 KERNEL_DEV 移除 mach_assert，将 iokit/conf/Makefile.template 的 CFLAGS_DEVELOPMENT 改为 -DIOASSERT=0，并将 osfmk/ipc/ipc_port.h 的 160/144 静态断言改为按 MACH_ASSERT 门控；保留 development、config_xnupost、config_proc_resource_limits、config_ext_paniclog 及全部 SYSCTL_*(_debug, ...)（仅 EXPERIMENT_FACTOR_UINT(jitguard) 随 MACH_ASSERT 关闭）；待 colima XNU 编译与实机验证"
+duplicate_check = "无重复（proc_ref_debug 已在 #145 移除）"
+
+[patches."local/arm64e-workloop-active-eventsource.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: keep IOInterruptEventSource and AppleUSBRequestCompleter active on arm64e IOWorkLoop"
+risk = "移植并重锚自 UniXNU patches/xnu-12377/arm64e-workloop-active-eventsource.patch（APSL-2.0）；作为 #92（OSMetaClassBase::_ptmf2ptf 14 指令 vfpthunk 解析）的纵深防御，确保任何未匹配 thunk 模式的 IOInterruptEventSource 或 AppleUSBRequestCompleter 在非 kPassive 时不会被误判为 passive"
+duplicate_check = "与 #93 互补（#93 仅覆盖特定 14 指令 vfpthunk 序列）"
+
+[patches."local/sched-amp-keep-critical-tg-off-ecores.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_amp: keep THREAD_GROUP_FLAGS_CRITICAL threads off the E cluster"
+risk = "洁净室修复（APSL-2.0）；因 CONFIG_SCHED_EDGE_OPT_OUT=1，当前实际启用 sched_amp（非 Edge/Clutch），#156 中的 sched_clutch_ui_critical_interactivity_floor() 未编入；补齐 recommended_pset_type()、should_spill_to_ecores() 与 sched_amp_steal_thread() 对 THREAD_GROUP_FLAGS_CRITICAL 的无锁检查，避免 WindowServer 合成线程被溢出/窃取至 CPU0-2 E 核；CPU3-6 P 与 CPU7 X4 仍共享 pcore_set（需 3-pset Edge 才能拆分）"
+duplicate_check = "与 #157 互补（#157 仅覆盖 thread_group/work_interval 标记与未启用的 sched_clutch 路径）"
+
+[patches."local/muyu-sm8635-cpuidle-park-hardening.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: harden cpuidle PoC clean, level clamp, park handshake, and stuck dump"
+risk = "洁净室加固（APSL-2.0）；针对 winZ36 B1 Boot 2 的 cpu3..cpu7（0xf8）睡前卡死：将越界 piano-cpuidle (>=6) 安全钳位到 3（l3-off）而非 5（llcc-off），在无 live/boot LLCC ISLAND1 时将 >=3 钳位到 2（rail-pc）；在常规 cpuidle 掉电 SMC 前按 release 序写 crumb 并同时对 piano_idle[cpu] 与 cpu_data_t 执行 PoC clean；为 piano_park_* 状态机补齐 acquire/release 同步、200 ms 补发 IPI 与退出清理；增强 piano_stuck_dump() 输出 pd/s2idle_pd/pd_lvl/flags/idle_age/reset_resumes/last_err/dis；未改动 s2idle-pd=0 默认钳位与 cx-ret/llcc-off 显式启用语义；待 XNU 编译与实机复测"
+duplicate_check = "与 #137/#158/#182/#183/#195 互补（修复跨补丁交互中的 PoC 清理、原子序与越界钳位）"
+
+[patches."local/muyu-sm8635-s2idle-pon-rtc-hardening.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: harden SM8635 s2idle PON edge/priority, RTC feed, and SDAM2 boot readback"
+risk = "洁净室加固（APSL-2.0）；对照 muyu-stock-dtb.dtb 与 muyu-live-fdt.dtb 核实 SM8635 PMK8550 pwrkey（0x0 0x13 0x7 0x3 = EDGE_BOTH）与 rtc（0x0 0x62 0x1 0x1 = EDGE_RISING）：修复 pon_hit 优先于 rtc_hit 并在并发时清零 RTC 与重查 PON；检查 qpnpint unmask/EN_SET 回读（失败时调用 piano_qpnpint_mask_clear 防止硬件残留武装）并仅在成功时置 piano_pdc_pon_armed；对 RTC 闹钟重装补充 3 次进位校验、RW/CTRL/EN 回读与 now_after < target_s 校验（失败回退 PIANO_WAKE_TIMER）；PIANO_S2IDLE_RTC_MAX_DELTA_S 钳位至 INT32_MAX-1（0x7ffffffeu）确保 0->1 回绕后有符号差仍为正；启动期读取并打印 SDAM2 8 字节遗留取证，在 machdep.piano_sleep 追加 rtc_feeds/rtc_fail 与 prev 字段（保持 standby-power-bench.sh 现有字段不变）"
+duplicate_check = "与 #122/#123/#130/#183/#192 互补（修复 PON 触发边沿、并发优先级、回读校验与启动期 SDAM2 读取缺口）"
+
+[patches."local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: cap normal cpuidle on APC1 (cpu3..7) to pc by default"
+risk = "洁净室修复（APSL-2.0）；针对 winZ36 B1 Boot 2 与 winZ38b-16k 上 APC1（cpu3..7，掩码 0xf8）在常规 cpuidle 进入 rail-pc（0x40000004）后全部卡死（pd=1、s2idle_pd=0、left=-1us、psci=0、affinity=0），新增 piano_cpuidle_cpu_max_level() 与默认 0 的 piano-cpuidle-apc1-railpc 启动参数（=1 恢复原行为用于 A/B 复测），仅在 piano_cpuidle_enter() 将 APC1 常规 cpuidle 钳位至 pc（level 1，0x40000003）；保持 APC0（cpu0..2）与 s2idle（piano_park_here/piano_s2idle_loop 含 piano-sleep-state=5 llcc-off/rail-pc）完全不变；在 machdep.piano_cpuidle 头部追加 apc1_railpc=%u（兼容现有解析正则）；待 colima XNU 编译与实机复测"
+duplicate_check = "与 #137/#158/#202 互补（#202 加固 PoC clean 与钳位，本补丁隔离 APC1 常规 cpuidle rail-pc）"
+
+[patches."local/muyu-sm8635-rpmh-fastpath-bcm-all.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: inspect SM8635 FAST_PATH TCS 7 and expand bcm-all cmd-db discovery"
+risk = "洁净室扩展（APSL-2.0）；对照 muyu-stock-dtb.dtb 核实 apps_rsc@17a00000 drv-2 qcom,tcs-config = <ACTIVE 3, SLEEP 2, WAKE 2, CTRL 0, FAST_PATH 1> 与 dcvs_fp（MC4/SH5）：将 PIANO_RPMH_TOTAL_TCS 由 7u 增至 8u，只读捕获 FAST_PATH TCS 7（piano_boot_active 与 fast-path-tcs 快照），禁止在 piano_rpmh_apply_boot_active_words() 应用 TCS 7 字、禁止将其误作 WAKE 种子或在 flush 中清零；通过 piano_rpmh_is_fastpath_reserved_bcm_name() 保护 MC4/SH5 永不被撤回至 sleep_val=0（不放入会写 SLEEP=0/WAKE=1 的 keepalives[]，也移除出 candidate_hlos_bcms()）；candidate_hlos_bcms() 保留 IP0（18 项），移除 SM8750 遗留 QUP2/UBW0（同步移除 keepalives 中的 QUP2）与 gmxc.lvl/nsp2.lvl（11 项 ARC）；在 bcm-all 报告全量枚举 SM8635 cmd-db 的 SLV_BCM/SLV_ARC 并显式检查 qphy.lvl；待实机复测"
+duplicate_check = "与 #184/#194 互补（修正 TCS=8 与 SM8635 BCM/ARC 候选表并补充全量枚举；Z39b 修复 MC4/SH5 撤回与 TCS 7 误应用风险）"
+
+[patches."local/muyu-sm8635-sys-pm-vx-ro.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add default-off read-only sys-pm-vx@c320000 status dump"
+risk = "洁净室新增（APSL-2.0）；对照 muyu-stock-dtb.dtb 核实 sys-pm-vx@c320000（compatible=\"qcom,sys-pm-violators\",\"qcom,sys-pm-cliffs\"，reg=<0xc320000 0x400>）：默认 piano-sleep-vx=0（未映射、零 MMIO 读写、machdep.piano_sleep 输出 vx=off）；仅在 piano-sleep-vx=1 时通过 io_map(..., VM_WIMG_IO, VM_PROT_READ, true) 严格只读映射并采集状态摘要（零写回调、窗口校验与全 0xffffffff fail-closed）；Z39b 新增 piano_sys_pm_vx_emit_log() 分片输出（每行 <=220 B 含前缀与换行，严格 <256 B SERIAL_CONS_BUF_SIZE），16 个全宽 0xdeadbeef 项绝不截断或丢失 ')'；待实机复测"
+duplicate_check = "无重复（#121 因 SM8750 dtsi 缺失跳过 sys-pm-vx，本补丁在核实 SM8635 DTB 后按默认关闭只读引入）"
+
+[patches."local/muyu-sm8635-rtc-sdam-collision-guard.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: guard piano-rtc-sdam-offset against reserved SDAM2 cell collisions"
+risk = "洁净室加固（APSL-2.0）；在 osfmk/arm64/piano_rtc.h 新增 piano_rtc_sdam_offset_valid()，校验 0060 路径的 piano-rtc-sdam-offset 位于 PMK8550 sdam@7100 用户区间 [0x40, 0x80) 且不与 restart@48、Stage 0 0x4a..0x4b、s2idle 0x50..0x57、wr_thermal-flag@58、USB trace 0x62..0x65、Stage 0 0x70..0x71 或 alarm-log@76..0x7b 碰撞（保留默认 0x72..0x75）；非法偏移打印告警并回退默认值；注：3 次进位校验读循环已在 #129 piano_rtc_read_count() 实现（对齐 W38-A piano_rtc_read_raw()）"
+duplicate_check = "与 #59/#91/#127/#203 互补（补齐 0060 路径 SDAM2 保留槽位碰撞守卫）"
+
+[patches."local/muyu-sm8635-sched-amp-prime-bias.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_amp: opt-in idle Prime-core bias for RT and critical thread groups"
+risk = "洁净室新增（APSL-2.0）；保持 MAX_CPU_CLUSTERS=2 与 sched_amp 不变，新增默认关闭启动参数/sysctl muyu-amp-prime-bias（machdep.muyu_amp_prime_bias=0）与 muyu-amp-prime-mask（machdep.muyu_amp_prime_mask=0 时由 topology_info.cpus[i].die_cluster_id 最大值自动检测，SM8635 上选中 cpu7 Prime X4）；仅在 bias!=0 时于 sched_prim.c idle-hint/idle fallback 与 sched_rt.c RT picker 三处 pset_lock 持锁点为 RT 和 THREAD_GROUP_FLAGS_CRITICAL 线程优先选择空闲 prime 核（无新锁，bias==0 时仅单次预测未命中分支）；待 colima XNU 树 --fuzz=0 编译验证与实机 A/B 复测"
+duplicate_check = "与 #156/#201 互补（#201 将关键线程组隔离出 E 核，本补丁在 pcore_set 内按需将其偏好调度到空闲 Prime X4）"
+
+[patches."local/muyu-sm8635-s2idle-wdt-suspend.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in Gunyah WDT suspend during llcc-off s2idle"
+risk = "洁净室新增（APSL-2.0，参考 MIT BootReset.c:171-190）；默认 piano-sleep-wdt-suspend=0；仅在 level 5 llcc-off 且具备 PDC 唤醒源时禁用 Gunyah WDT（0x86000005），醒后立即 re-enable + ping"
+duplicate_check = "与 #192/#203/#206 互补（独立新增，未修改 #192）"
+
+[patches."local/macos-materialize-library-apple.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: materialize /Library/Apple inside native_owner_data_prepare"
+risk = "APSL-2.0 适配；修复 PackageKit/CLT 安装 PKInstallErrorDomain 100，失败非致命"
+duplicate_check = "与 #169 互补（锚点位于 native_owner_gpu_shader_cache_prepare 之后）"
+
+[patches."local/native-text-fixup.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm/cs: atomic native text fixup with dual-container App Store defaults"
+risk = "APSL-2.0 适配；仅内置 appstoreagent 与 dyld_shared_cache_arm64e.11（不含 QuartzCore .03 vmm 补丁）；opt-out appstore-fixups=0"
+duplicate_check = "与 #177 互补（作为 #212 的原子前置）"
+
+[patches."local/timebase-user-scaled-read.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: opt-in timebase-user scaled read support"
+risk = "APSL-2.0 适配；默认 timebase-user=0，仅 opt-in 启用"
+duplicate_check = "与 #165-#167 互补（保留默认 fasttrap 路径）"
+
+[patches."local/darwin27-posix-spawnattr-layout.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: align _posix_spawnattr to Darwin 27 8-byte ABI and preserve BCM2837 kqworkloop no-op"
+risk = "洁净室 APSL-2.0；修正 Darwin 27 _posix_spawnattr 8 字节偏移（psa_task_security_policy@0xac、psa_use_sanitizers@0xb0、psa_ports@0xc8），copyin 后清零 psa_sec_flags，并保留 droidvm/0011 在 proc_set_kqworkloop_limits() 的 #ifdef BCM2837 无操作旁路以匹配 stock macOS 26C5035r（CONFIG_PROC_RESOURCE_LIMITS=0）"
+duplicate_check = "与 #11 互补（不修改已导入 droidvm/0011 文件；保留其 #ifdef BCM2837 无操作旁路并更新注释说明 CONFIG_PROC_RESOURCE_LIMITS 配置差异）"
+
+[patches."local/pmap-batch-wimg-flush.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm/pmap: flush PoC dcache on cacheable->non-cacheable batch attribute transitions with coalesced batched DSB SY"
+risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）并按 Wave Z53 B11 加固；修复 WTHRU 布尔重言式与 COPYBACK->INNERWBACK 过度刷写，合并连续物理页并以单次前导 dmb sy + 尾随 dsb sy 批量执行 dc civac；具体 SM8635 每页刷写吞吐待对照 muyu 实时 FDT/厂商模块核实"
+duplicate_check = "无重复（补充多页 pmap_batch_set_cache_attributes_internal 与单页 pmap_sync_wimg 的一致性）"
+
+[patches."local/ntstat-tcp-v26-abi.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/net: match Darwin 26/27 360-byte nstat_tcp_descriptor ABI"
+risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）；插入 16 B reserved_v26_uuid 使 nstat_tcp_descriptor 为 360 B（persona_id 偏移 340）匹配 macOS 27.3"
+duplicate_check = "无重复"
+
+[patches."local/rootvnode-union-refcount.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/vfs: balance rootvnode vnode_ref before union-mounting SystemOS over /"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；在 union mount(\"/\") 前为 original_os_root 补齐一次 vnode_ref，修复关机卸载 vnode_rele_ext 负引用计数 panic"
+duplicate_check = "与 #135/#198 互补"
+
+[patches."local/native-modload-lock-order.patch"]
+classification = "generic_k27"
+summary = "[PATCH] libkern: enforce sKextLock -> sStalledClassesLock order in OSMetaClass::preModLoad"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；统一运行期类注册与 kext 加载锁序（sKextLock -> sStalledClassesLock），消除并发加载 AB-BA 死锁"
+duplicate_check = "无重复"
+
+[patches."local/owner-compat-inject.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/mac: allowlisted owner compatibility dylib injection for SEP-less boards"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；仅在对应兼容 dylib 为常规文件存在时按白名单注入 DYLD_INSERT_LIBRARIES 并对匹配平台签名授予 AMFI call 90 位 0xbf（music-bridge/ids-compat/airdrop-compat=0 可关闭）"
+duplicate_check = "与 #175 互补（锚点位于 locationd-state-fix 之后）"
+
+[patches."local/kperf-static-if-builtin-args.patch"]
+classification = "generic_k27"
+summary = "[PATCH] kern/static_if: read board PE_builtin_boot_args before command-line boot-args"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；在 static_if_boot_arg_uint64() 先读弱定义 PE_builtin_boot_args[] 再以命令行启动参数覆盖"
+duplicate_check = "无重复"
+
+[patches."local/droidvm-io-throttle-overflow.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/specfs: avoid 32-bit signed overflow in I/O throttle timer delay past 24.9 days"
+risk = "APSL-2.0 移植自 Droid-VM-UniXNU/UniXNU-droidvm@53e6563（BSD-2-Clause-Patent）；对负 elapsed.tv_sec 钳位 0，防止 24.9 天后 32 位 int 溢出导致节流队列冻结"
+duplicate_check = "无重复"
+
+[patches."local/uke-idle-timer-rearm.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64/cpu: bound proximate-timer WFE wait and rearm timer pop if vGIC delivery missed"
+risk = "APSL-2.0 适配自 TongHuaQWQ/macOS-ForUke@3cbf985（BSD-2-Clause-Patent）；保留 idle_wfe_poll 门控，给近端定时器 WFE 增加 rtcPop + 50 us 期限并在无挂起中断时调用 ClearIdlePop(FALSE)"
+duplicate_check = "与 #20 互补（保留 idle_wfe_poll 守卫）"
+
+[patches."local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: keep a cpuidle level through pending wakeups, drop it only on INVALID_PARAMETERS"
+risk = "APSL-2.0 适配自 yzddmr6/onepluspad-2pro-macos@c5dee36（APSL-2.0）；仅在 PSCI INVALID_PARAMETERS (-2) 时通过 piano_pm_level_off() 禁用 cpuidle 等级（移除 64 次快速返回禁用），保留 PSCI_E_INVALID 供 piano_s2idle_pd_suspend() 使用，并对齐 PIANO_INTID_SPI_IPI=1004/+16 匹配 ArmCpu@3c8744f"
+duplicate_check = "与 #61/#137/#202/#204 互补"
+
+[patches."local/iokit-rootdomain-lowpowermode-setting.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: register LowPowerMode PM setting and feature in IOPMrootDomain::start"
+risk = "洁净室 APSL-2.0；在 IOPMrootDomain::start() 将 LowPowerMode 加入 settingsArr（允许 setProperties/setPMSetting/copyPMSetting）并调用 publishFeature(\"LowPowerMode\")"
+duplicate_check = "无重复"
+
+[patches."local/vfs-cache-virt-union-top.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/vfs: add lock-free O(1) cache to virt_union_top() and avoid repeated calls per stat/getattrlist"
+risk = "洁净室 APSL-2.0；在 virt_union_top() 新增 16 槽无锁 seqlock 映射缓存并随 mount_list_add/mount_list_remove/dounmount 失效，且在 attr_pack_common() 与 vn_stat_noauth() 复用局部变量，消除每次 stat()/getattrlist() 1-4 次 APFS VFS_ROOT()+vnode_put() 开销"
+duplicate_check = "与 droidvm/0002、local/arm64-baremetal-guards-and-hotpath-offload.patch 互补"
+
+[patches."local/vm-preserve-transient-shared-cache-page-faults.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: preserve transient shared-cache page faults"
+risk = "APSL-2.0 移植自 GuangYiDing/UniXNU@67d81121（经 erhai）；修复 4K 内核下 16K 共享缓存滑移邻页缺页的窗口聚簇边界并保留 VM_FAULT_BUSY/VM_FAULT_INTERRUPTED 瞬态返回，避免并发启动误报 KERN_MEMORY_ERROR/SIGBUS"
+duplicate_check = "与 droidvm/0013 互补"
+
+[patches."local/iokit-disable-alloc-match-debug.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: disable IOALLOCDEBUG and IOMATCHDEBUG in Makefile.template"
+risk = "洁净室 APSL-2.0；将 iokit/conf/Makefile.template 的 -DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1 改为 0（保留宏定义以兼容 #ifdef 头文件守卫），消除全部 29 个 C++ kext 及 IOKit 的 8 核全局 debug_iomalloc_size 原子缓存行争用"
+duplicate_check = "与 local/xnu-dev-no-assertions.patch 互补"
+
+[patches."local/muyu-sm8635-s2idle-spi-park-and-swallow.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: park ArmCpu SPIs to boot CPU across s2idle and harden frozen secondary IRQ swallow"
+risk = "洁净室 APSL-2.0；在 piano_s2idle_enter() 停泊从核及关中断前调用 armcpu_spi_park_to_boot(1) 将全部已注册 SPI（含 PMK8550 SPMI INTID 513 与 IPCC INTID 261）切至 CPU 0，并于所有正常唤醒及中止退出路径在恢复中断与抢占后 1:1 配对调用 armcpu_spi_park_to_boot(0)；收紧 piano_swallow_pending() 仅吞并 IPI 并通过 GICD_ICENABLER 屏蔽杂散非 IPI SPI 消除 ~98k/s llcc-off 自旋风暴；在 machdep.piano_sleep 新增 pon_arm/rtc_arm/park/park_err/stray_spi 诊断字段（实机休眠唤醒与 CXSD/AOSD/DDR 收益待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-sm8635-s2idle-pon-rtc-hardening.patch 互补"
+
+[patches."local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: take the rest of the options a Mac's kernel has"
+risk = "APSL-2.0 适配自 erhai@bb625f3c；在 config/MASTER.arm64.bcm2837 补齐 7 项 MacOSX 配置（config_appledouble 修 exFAT/FAT xattr -1426、config_arm_pfz 补齐 commpage OSAtomicFifo PFZ、config_sched_auto_join、config_proc_udata_storage、config_delay_idle_sleep、config_user_notification、config_voucher_deprecated），4K 与 mixed16k 通用"
+duplicate_check = "与 local/config-take-the-code-signing-and-security-options-of-MacOSX.patch、local/config-adopt-macos-vm-options-and-encrypted-swap.patch 互补"
+
+[patches."local/arm64-suspend-CPUs-only-from-launchd-on.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: suspend CPUs only from launchd on"
+risk = "APSL-2.0 适配自 erhai@c0db519e+afa79040；将 PSCI_SET_SUSPEND_MODE(OS-initiated) 与 piano_cpuidle_cur 放行延后至 bsdinit_task() 启动 launchd 前（早期启动维持 WFI），避免 SMP 上电窗口丢核；保留 SM8635 deepest<3 门限、piano-cpuidle-apc1-railpc 限幅及 #227 s2idle SPI 停泊/吞中断不变量（SM8635 Gunyah PSCI 早期唤醒行为待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 sm8750/k27/0061、local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch、local/muyu-sm8635-s2idle-spi-park-and-swallow.patch 互补"
+
+[patches."local/muyu-sm8635-s2idle-pon-diag-and-latch.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add SM8635 s2idle PON QPNPINT/PIC diagnostics and RTC-feed latch wake"
+risk = "APSL-2.0；在 machdep.piano_sleep 暴露 pon(...) 实时 QPNPINT/PIC 寄存器快照，并在 RTC feed/wake 时检查 PON RT_STS/LATCHED_STS bit 7 作为兜底唤醒（待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-sm8635-s2idle-pon-rtc-hardening.patch、local/muyu-sm8635-s2idle-spi-park-and-swallow.patch 互补"
+
+[patches."local/muyu-sm8635-rpmh-proxy-slots.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: aggregate multi-voter RPMh ARC proxy votes alongside HLOS"
+risk = "洁净室 APSL-2.0 适配自 erhai 8a3f9a21；新增 8 槽 (voter, addr, level) 代理表与 piano_rpmh_proxy_arc()，ACTIVE 写入取 HLOS 与活跃代理最大值并保留未抬高 HLOS 缓存（SM8635 DRV-2 多投票者并发与轨字聚合待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch、local/muyu-sm8635-s2idle-bcm-all.patch 互补"
+
+[patches."local/muyu-sm8635-share-spmi-lock.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: export unified sm8750_spmi_words lock shared with native kexts"
+risk = "洁净室 APSL-2.0 适配自 erhai ac71efbb；以 XNU 导出的 56B sm8750_spmi_words 原子锁替代私有 piano_spmi_lock，消除内核与 kext 并发访问 SPMI 触发 status 0x9 丢包（SM8635 PMIC arbiter v7 并发通道行为待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-deep-audit-fixes.patch 互补"
+
+[patches."local/muyu-sm8635-s2idle-autowake.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: forward kIOPMSettingAutoWakeCalendarKey to s2idle RTC alarm"
+risk = "洁净室 APSL-2.0 适配自 erhai 6472a90d；新增 piano_sleep_alarm(uint32_t utc) 与 piano_pm_timer()，复用 PMK8550 RTC 闹钟（PPID 0x062，WDT feed 交错及回读校验）支持 pmset schedule wake，过去/等于/清零闹钟均安全忽略或撤防（SM8635 RTC 闹钟唤醒细节待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-sm8635-s2idle-rtc-wdt-feed.patch、local/muyu-sm8635-s2idle-pon-rtc-hardening.patch 互补"
+
+[patches."local/arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: wake when a cover that closed during sleep opens"
+risk = "洁净室 APSL-2.0 适配自 erhai；在 Hall 唤醒门控放行时以 PIANO_PDC_EDGE_DUAL 双沿布防并在去抖后按电平闭->开判定唤醒，保留 SM8635 piano_pdc_gpio_wakeup_allowed() 拒绝 GPIO 97 的护栏（精确 Hall 引脚与极性待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch、local/muyu-sm8635-s2idle-addrs.patch 互补"
+
+[patches."local/arm64-let-a-driver-hold-a-wake-interrupt-line-while-awake.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: let a driver hold a wake interrupt line while awake"
+risk = "洁净室 APSL-2.0 适配自 erhai；piano_pdc_line_take() 接受 kIOReturnExclusiveAccess，允许按键驱动唤醒态占用 SPMI/Hall SPI 线而不阻断 s2idle 唤醒接管，保留 SM8635 Hall 拒绝护栏（待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch、local/muyu-sm8635-s2idle-spi-park-and-swallow.patch 互补"
+
+[patches."local/arm64-wake-the-reader-of-the-ramoops-console-ring.patch"]
+classification = "early_debug_wave"
+summary = "[PATCH] arm64: wake the reader of the ramoops console ring"
+risk = "洁净室 APSL-2.0 适配自 erhai；导出 console_pstore_follow() 并在 oslog_is_safe() 上下文写入后唤醒读取线程，减少 USB 控制台轮询"
+duplicate_check = "与 local/Append-early-kernel-console-output-to-the-ramoops-console-zo.patch、local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch 互补"
+
+[patches."local/muyu-reboot-watchdog-intent.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: preserve shutdown vs reboot intent when shutdown watchdog fires"
+risk = "洁净室 APSL-2.0 适配自 sqlsec 0046；原子有序记录 RB_HALT 意图，在宽限超时与关机期 CPU 卡死分支均严格保留 PSCI SYSTEM_OFF 意图（默认不改写为 SYSTEM_RESET，除非显式 piano-halt-timeout-reboot=1），宽限覆盖值限幅 [5, 180] 秒"
+duplicate_check = "与 local/arm64-end-a-restart-or-power-off-that-hangs-after-reboot-2.patch、local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch 互补"
+
+[patches."local/jetsam-thread-wake-guard.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/memorystatus: guard memorystatus_thread_wake against NULL jetsam_threads"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@478f084e（BSD-2-Clause-Patent）；在 memorystatus_thread_wake() 为 jetsam_threads 与 jetsam_thread->thread 增加 NULL 守卫，覆盖 CONFIG_JETSAM=0/1 早期唤醒与未初始化槽位，4K 与 mixed16k 通用"
+duplicate_check = "无重复"
+
+[patches."local/csops-entitlements-teamid.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/proc: fallback XML entitlements and teamid for ad-hoc re-signed user apps"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@e1a0c0b1（PR #450，BSD-2-Clause-Patent）；为 CS_OPS_ENTITLEMENTS_BLOB 增加 amfi 空指针检查与已校验 csblob_get_entitlements() 回退，并为非平台 ad-hoc 重签应用在 CS_OPS_TEAMID 回退提取 XML teamid（CS_PLATFORM_BINARY 不受影响）"
+duplicate_check = "无重复"
+
+[patches."local/vm-apple-protect-decrypt-err.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm/apple_protect: honor KERN_MEMORY_ERROR on decryption failure"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@e1a0c0b1（PR #450，BSD-2-Clause-Patent）；解密返回 KERN_MEMORY_ERROR 时直接传递致命 SIGBUS 而非回退 KERN_ABORTED 造成缺页无限重试活锁，4K 与 mixed16k 通用"
+duplicate_check = "无重复"
+
+[patches."local/muyu-sm8635-tricluster-mcore-edge.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_edge: enable native HAS_MCORE tri-cluster (1 Super + 4 Performance + 3 Efficiency) on SM8635"
+risk = "洁净室 APSL-2.0；在 ARM64_BOARD_CONFIG_BCM2837 开启 MAX_CPU_CLUSTERS=3、HAS_MCORE=1 并移除 CONFIG_SCHED_EDGE_OPT_OUT，切换至原生 sched_clutch + sched_edge 三丛集调度器（hw.perflevel0=Super 1核 X4、perflevel1=Performance 4核 A720、perflevel2=Efficiency 3核 A520）；同步修复 machine_routines.c 三值 phys_cluster_id、piano_pm.c M 核空闲表、sched_rt.c 单 M 簇 RT 溢出，并补齐无 CLPC 时的默认 TG QoS 偏好、按桶边权矩阵与 bucket_load <= 2*ncpus 交互性恢复上限（需配合 boot-arg armcpu-edge=1 调用 ml_cpu_init_completed）"
+duplicate_check = "取代 sched_amp 路径（通过 #if !CONFIG_SCHED_EDGE 安全隔离旧 prime-bias 助手），无重复"
+
+[patches."local/muyu-sm8635-rpmh-lock-irq-retry.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: re-enable IRQs between RPMh DRV-2 lock retries"
+risk = "洁净室 APSL-2.0（参照 S8E 0083）；修复 piano_rpmh_lock_acquire() 持 DAIF.I=1 自旋长达 2.0 s 的中断阻塞问题，开中断调用方在 10 us 重试间隙恢复中断，关中断调用方上限收敛至 20 ms（2000 步）"
+duplicate_check = "在 local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch 之后增量修正，无重复"
+
+[patches."local/iokit-sandbox-grant-comma-process-list.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit/sandbox: support comma-separated process list in native_sandbox_grant"
+risk = "APSL-2.0 洁净扩展（参考 Snapdragon8Elite-Hackintosh v0.7.6.1 467ef50 k27/patches/k273/0023，MIT）；扩展 native_sandbox_grant() 支持逗号分隔进程名列表（精确 token 匹配、裁剪首尾空白且保留内部空格、限制最多 64 项与 2048 字节扫描），完整保留单进程名行为且不引入通配符"
+duplicate_check = "在 droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch 之后以 local 增量补丁叠加，上游补丁保持原样"
+
+[patches."local/iokit-pm-instant-sleep-cancel-and-darkwake-wake-time.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] iokit/pm: instant sleep-cancel and darkwake wake-time tracking"
+risk = "APSL-2.0 移植自 Snapdragon8Elite-Hackintosh v0.7.6.1 (467ef50, MIT) k27/patches/k273/0032；更新 systemDidNotSleep() 的 gIOLastWakeAbsTime，经 gPianoToldKernelWillSleep 保护已收到 WillSleep 的内核优先客户端，经 gIOPMWorkLoop->runActionBlock() 中止 pre-sleep/darkwake 休眠取消（case 2），并在 IOService::handleCancelIdlePowerDown() 无条件 stop_ack_timer()/cleanClientResponses(false)"
+duplicate_check = "在 sm8750/k27/0064 与 local/muyu-sm8635-honour-sleep-cancel.patch 之后增量扩展，无重复"
+
+[patches."local/iokit-pm-register-device-hierarchy.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit/pm: walk provider chain in IOPlatformExpert::PMRegisterDevice"
+risk = "APSL-2.0 移植自 Snapdragon8Elite-Hackintosh v0.7.6.1 (467ef50, MIT) k27/patches/k273/0010；在 IOPlatformExpert::PMRegisterDevice() 沿 theNub->getProvider() 查找最近已挂入 gIOPowerPlane 的祖先节点（规避自环并回退 root），修复 AppleUSB20XHCIPort 0 子节点提前 U3 挂起与 5 s USB 枚举超时"
+duplicate_check = "无重复"
+
+[patches."local/muyu-sm8635-cpuidle-predictive-gov.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64/piano_pm: wire clean-room predictive cpuidle governor (muyu-cpuidle-gov)"
+risk = "洁净室 APSL-2.0；在 piano_pm.c 接入每核无锁零分配的预测性 cpuidle 状态上限（piano_cpuidle_pred.h），仅向下限制常规空闲深度，不触碰 s2idle/rtcPop/APC1-railpc/LLCC 护栏；默认开启（muyu-cpuidle-gov=1），支持 boot-arg muyu-cpuidle-gov=0 与运行期 sysctl machdep.piano_cpuidle_gov=0 瞬时回退"
+duplicate_check = "在 local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch 之后增量接入，无重复"
+
+[patches."local/muyu-sm8635-sched-edge-dynamic.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_edge: add lightweight dynamic CLPC-like profile feedback (armcpu-edge-dynamic)"
+risk = "洁净室 APSL-2.0；为 SM8635 三丛集 HAS_MCORE + sched_edge 增加按 MuyuThermal 功耗档位动态切换边权矩阵的内核接口（Balanced/Low/Performance），所有权重经 sched_edge_config_verify() 校验；boot-arg armcpu-edge-dynamic=0 或 sysctl machdep.armcpu_edge_dynamic=0 立即恢复 v-z68d 静态默认权重"
+duplicate_check = "在 local/muyu-sm8635-tricluster-mcore-edge.patch 之后增量扩展，无重复"
+
+[patches."local/muyu-sm8635-s2idle-power-recovery.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: recheck owned PON latches and resume without waiting for key-up"
+risk = "SM8635 睡眠时复核 PON 状态，交给 PianoInput 处理松键。PON 已布防时将看门狗 RTC 检查和虚拟定时器间隔限制在两秒，可能增加待机功耗。"
+duplicate_check = "在 s2idle-pon-diag-and-latch 之后扩展到虚拟定时器和共享 SPMI 中断。"
+
+[patches."local/muyu-sm8635-sleep-wake-policy.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: classify system wakes and coalesce standby checks"
+risk = "区分用户和后台恢复，调整 PON 维护间隔及可选 USB 电源变化检测。需要验证 PDC 送达和长待机。"
+duplicate_check = "基于 power-recovery 的采样逻辑，保留共享 IRQ 复查与 RTC 截止时间。"
+
+[patches."local/muyu-sm8635-mmcx-suspend-status.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: record MMCX gate inputs and sleep slot readback per suspend"
+risk = "沿用睡眠前已有的 TCS 回读并保存 MMCX 门控输入，不更改投票或新增硬件访问。"
+duplicate_check = "现有 mmcx_rel 仅显示当前驱动状态，本项增加与挂起编号配对的历史记录。"
+
+[patches."local/muyu-sm8635-suspend-vote-readback.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: preserve last RPMh and DDR diagnostic report for read-only sysctl"
+risk = "仅在 piano-sleep-vx=1 时于唤醒后保存上一轮的 DRV2、DDR 与 VX 诊断。必须用挂起编号和结束标记核对完整性。"
+duplicate_check = "复用现有采样与格式化函数，增加普通 SSH 用户可读的只读 sysctl，不改动投票。"
+
+[patches."local/muyu-sm8635-suspend-state-diagnostics.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: report DRV2 controls and subsystem sleep boundaries"
+risk = "仅在 piano-sleep-vx=1 时增加 DRV2 睡眠及唤醒槽的只读采样，复用 SMEM 入口与恢复观测。不写入控制寄存器。"
+duplicate_check = "扩展第 251 项的只读报告，区分命令等待位和响应位，保留 CPU park 前后子系统数据及维护统计。"
+
+[patches."local/muyu-sm8635-suspend-edge-samples.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: capture stable sleep counters and command edges at CPU park"
+risk = "仅在 piano-sleep-vx=1 时，停驻后和解除停驻前双读固定统计窗口，并对照 TCS 3–6 的命令状态，增加有限的只读开销。"
+duplicate_check = "第 252 项保存配置和线程上下文统计，本项捕获同一命令两端状态并排除跨窗口旧完成位。"
+
+[patches."local/muyu-sm8635-ack-adsp-handover.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: let ADSP confirm and invalidate the sleep vote handover"
+risk = "按驱动通知更新 ADSP 交接状态并返回取锁结果，保留旧驱动入口。不决定或代发 LCX、LMX 活动票。"
+duplicate_check = "复用既有交接门控，增加失效和错误返回，区分挂起时的内核状态与恢复后的读数。"
+
+[patches."local/muyu-sm8635-vx-boundaries.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: preserve both stable cliffs VX windows at CPU park"
+risk = "需同时启用 piano-sleep-vx 和 muyu-vx-mon。每个边界最多从已映射的 1 KiB 诊断区读取两遍。只读，可能略延长停驻准备和恢复。"
+duplicate_check = "原有摘要仅保留唤醒后的前 16 个非零字，无法区分历史记录和当次变化。本项保留完整前后窗口，供主机按原厂驱动名表核对。"
+
+[patches."local/muyu-sm8635-video-active-order.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: submit ordered multimedia votes through the shared active TCS path"
+risk = "视频活动票在同一 TCS 中保留 WAIT 依赖并逐项核对回读，使用内核共享锁、代理下限和新 IRQ。超时隔离槽，锁内轮询有中断延迟风险。"
+duplicate_check = "原有 ACTIVE 路径未按命令写入 WAIT 掩码。本项为需要依赖顺序的客户提供独立入口，普通 ACTIVE、SLEEP 和 WAKE 保持原有编程方式。"
+
+[patches."local/muyu-sm8635-rpmh-channel-evidence.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: sample DRV2 channel events and TCS command status across CPU returns"
+risk = "仅在 piano-sleep-vx=1 与 muyu-rpmh-trace=1 时增加读取，最多采集 128 次 CPU 返回。核对 DRV 版本和槽布局，不切换通道或清除硬件状态。"
+duplicate_check = "已有首尾快照覆盖 TCS 消息和数据。新增原厂通道完成位、序列器状态和循环内命令状态变化，用于区分本次变化与旧值。"
+
+[patches."local/muyu-sm8635-aop-power-events.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: correlate selected AOP power events with CPU park on muyu"
+risk = "仅启用 muyu-aop-events=1 的诊断镜像读取原厂 MSGRAM7 固定电源日志。对不匹配的布局、全一、时间回绕和覆盖单独标记，不写寄存器或请求更改 AOP 配置。"
+duplicate_check = "通道状态反映 APPS DRV2。此项读取 AOP 自身带时间戳的电源事件，只保留选定事件，避免混淆两类证据。"
+
+[patches."local/muyu-sm8635-mc0-sleep-diagnostic.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: opt-in single-cycle MC0 sleep bandwidth diagnostic on muyu"
+risk = "默认关闭。仅限匹配的 60 秒 LLCC-off 诊断配置，第二次挂起时临时提高 MC0 的睡眠峰值带宽请求，可能增加功耗。唤醒时复核槽位并恢复原值。"
+duplicate_check = "普通读回无法证明单条命令生效。对照通过 DRV2 发送原厂 GPU 最低峰值请求，比较三轮频率驻留，不直接写时钟、频率或电压。"
+
+[patches."local/muyu-sm8635-adsp-sleep-resources.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: sample DSPPM clients and SysMon bandwidth on muyu sleep"
+risk = "默认关闭。只读已映射的 SMEM，按所有者、长度、特征头和双读结果拒绝缺失或变化的数据，不创建新唤醒。"
+duplicate_check = "原有 ADSP 休眠统计只反映进出次数和驻留。新增 624 客户端与 634 事件带宽，对照时另行核对事件时间戳。"
+
+[patches."local/muyu-sm8635-dcvs-fp-observation.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: observe Cliffs dcvs-fp resources before and after CPU park"
+risk = "默认关闭，要求 DRV2 识别与本机相符。只读 TCS 7 和 cmddb 资源映射，不触发快速调频事务。"
+duplicate_check = "普通报告仅列出已使能的命令。本项还检查启动时留下的命令地址和当前 TCS 7 归属。"
+
+[patches."local/muyu-sm8635-sched-edge-x4-isolate.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_edge: prefer A720 for fixed and realtime work on request"
+risk = "日用配置开启，需实测音频实时延迟与显示帧节奏。muyu-x4-isolate=0 恢复原策略。"
+duplicate_check = "使用三集群线程组首选集，不加载旧双集群 sched_amp 实验补丁。"
+
+[patches."local/muyu-sm8635-dcvs-power-sets.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: test the stock MC4 and SH5 sleep and wake sets on Cliffs"
+risk = "仅供 60 秒 LLCC-off 对照，默认关闭。需匹配原厂命令映射、空闲快速通道、ADSP 和 MMCX 交接以及已验证的普通槽布局。"
+duplicate_check = "第 261 项只读。此项在第 3 次起将两组单独的请求附加到普通睡眠与唤醒计划，保留快速调频通道和活动命令。"
+
+[patches."local/muyu-sm8635-sleep-direct-returns.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: separate direct PSCI returns from s2idle reset resumes"
+risk = "仅在 s2idle 断电调用原地成功返回时增加对应级别计数，保留所有休眠、拒绝和复位恢复路径。"
+duplicate_check = "状态进入计数包含原地返回，旧 pd_resumes 仅统计经复位恢复。新计数独立记录两者差异。"
+
+[patches."local/muyu-sm8635-aop-ddr-history.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: distinguish prior AOP DDR records from new park events"
+risk = "仅在原有第 7 页诊断开启时记录已双读的六类 DDR 日志。无新增映射、地址、定时器、固件命令或内存分配。"
+duplicate_check = "第 258 项仅统计已识别旧槽数量。新字段保留槽号和原始时间戳，不参加当轮新增事件计数。"
+
+[patches."local/muyu-sm8635-rpmh-initial-commands.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: report initial DRV2 commands alongside suspend readback"
+risk = "只缓存 DRV2 初始化时已经读到的命令与使能位。唤醒后解码，不增加寄存器读取、投票或等待。"
+duplicate_check = "已有缓存会合并、过滤并更新命令。该诊断将启动时原始槽位与实际挂起读回分开，禁用槽的历史值不表示实时投票。"
+
+[patches."local/muyu-sm8635-a1noc-sleep-trial.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: gate an A1NOC SN2 sleep pair on UFS and DWC3 quiescence"
+risk = "仅限 opt-in 短测，涉及根盘和 USB 共用总线。核验初始化遗留命令、同次停稳、cmd-db、运行时请求和普通命令槽，退出前重装原计划。未改变 ACTIVE 或电源轨。"
+duplicate_check = "既有撤票逻辑按槽遍历会保留最后的零。此项保留原缓存不变，使用单独副本比较两组命令，历史值不表示当前持有。"
+
+[patches."local/muyu-sm8635-a1noc-suspend.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: use the matched SN2 pair on every qualified suspend"
+risk = "仅在显式启用、板级交接匹配且 UFS、USB、显示和视频均停稳时使用。硬件计划读回或重装失败时记录错误并停用到下一次启动。"
+duplicate_check = "复用 267 的计划校验和恢复。常规模式独立于调试采样、序号和定时保护，旧对照模式仍按原序号运行。"
+
+[patches."local/muyu-sm8635-panic-sleep-note.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: retain a bounded panic site in the existing sleep record on volatile trials"
+risk = "仅显式选用的易失诊断镜像在确认同次 panic 后复用 0x50 至 0x57 的旧睡眠记录。不改变高四位，不另占 PMIC 字节，不向分区写入。"
+duplicate_check = "普通 DDR 崩溃记录跨固件重启会丢失。复用原有 8 字节和非阻塞写入路径，记录类别与本镜像的两处指令编号。截断或损坏记录不作为有效唤醒或故障位置报告。"

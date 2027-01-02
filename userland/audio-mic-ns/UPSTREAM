@@ -1,0 +1,21 @@
+Provenance for `userland/audio-mic-ns` ("Mic (noise reduced)"):
+
+1. `PianoMicNS.c` — `BSD-2-Clause-Patent`:
+   AudioServerPlugIn skeleton derived from `UniXNU-sheng`
+   (`unixnu-research/UniXNU-sheng`, `main` `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af`,
+   `hal/ShengAudioPlugIn.c`). Configured as a single mono 48 kHz Float32 virtual input
+   device backed by `drivers/board/muyu/audio/output/AudioTap.h` (`piano-mic-tap`).
+
+2. `third_party/rnnoise/` — `BSD-3-Clause`:
+   Upstream: `https://github.com/xiph/rnnoise` v0.1.1 (`6cbfd53eb348a8d394e0757b4025c6ded34eb2b6`).
+   See `third_party/rnnoise/COPYING`, `third_party/rnnoise/UPSTREAM`, and
+   `third_party/rnnoise/ORIGIN.toml` for exact file list, SHA-256 checksums, and local
+   OOM-propagation / allocation-free `rnnoise_reset()` patches.
+
+3. `MicNsCore.{h,c}`, `tests/{tap_host,micns_host,plugin_host,plugin_io_host}.c`,
+   `build.sh`, `Info.plist`, and the paired kernel files
+   `drivers/board/muyu/audio/output/{AudioTap.h,PianoAudioTap.cpp}` — `BSD-2-Clause-Patent`:
+   Clean-room implementations matching the public `PTAP` v3 read-only ring ABI and
+   dual-mic coherence Wiener + RNNoise processing contract.
+
+No Apple source or proprietary binary is read or included beyond public macOS SDK headers.

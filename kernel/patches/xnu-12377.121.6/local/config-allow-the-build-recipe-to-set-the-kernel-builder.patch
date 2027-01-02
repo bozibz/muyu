@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 10:16:29 +0800
+Subject: [PATCH] config: allow the build recipe to set the kernel builder
+
+SPDX-License-Identifier: APSL-2.0
+
+Keep the default for other builds and allow a reproducible project identity.
+
+diff --git a/config/newvers.pl b/config/newvers.pl
+index 443e76d..79fd89e 100755
+--- a/config/newvers.pl
++++ b/config/newvers.pl
+@@ -59,7 +59,7 @@ my $BUILD_DATE = `date`;
+ $BUILD_DATE =~ s/[\n\t]//g;
+ my $BUILD_CONFIG = "unknown";
+ $BUILD_CONFIG = $ENV{'CURRENT_KERNEL_CONFIG_LC'} if defined($ENV{'CURRENT_KERNEL_CONFIG_LC'});
+-my $BUILDER=`whoami`;
++my $BUILDER=$ENV{'KERNEL_BUILDER'} || `whoami`;
+ $BUILDER =~ s/[\n\t]//g;
+ my $RC_STRING = $ENV{'RC_ProjectNameAndSourceVersion'} . "~" . $ENV{'RC_ProjectBuildVersion'} if defined($ENV{'RC_XBS'});
+ 

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:45:01 +0800
+Subject: [PATCH] ir3: Do not track the last use of special registers
+
+track_last() indexed a mask of general registers with the numbers of the
+address and predicate registers, which lie past its end, and wrote over the
+stack.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_legalize.c | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index abe8f6b..5cddec9 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -2204,20 +2204,16 @@ track_last(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
+          foreach_instr_rev (instr, &block->instr_list) {
+             for (unsigned i = 0; i < instr->dsts_count; i++) {
+                struct ir3_register *dst = instr->dsts[i];
+-               if (dst->flags & (IR3_REG_IMMED | IR3_REG_CONST |
+-                                 IR3_REG_SHARED | IR3_REG_RT)) {
++               if (!is_reg_gpr(dst) || (dst->flags & IR3_REG_SHARED))
+                   continue;
+-               }
+ 
+                regmask_clear(&will_read, dst);
+             }
+ 
+             for (unsigned i = 0; i < instr->srcs_count; i++) {
+                struct ir3_register *src = instr->srcs[i];
+-               if (src->flags &
+-                   (IR3_REG_IMMED | IR3_REG_CONST | IR3_REG_SHARED)) {
++               if (!is_reg_gpr(src) || (src->flags & IR3_REG_SHARED))
+                   continue;
+-               }
+ 
+                if (!regmask_get(&will_read, src)) {
+                   if (!(src->flags & IR3_REG_LAST_USE)) {

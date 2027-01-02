@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 22 Dec 2026 18:41:41 +0800
+Subject: [PATCH] feat(objc): add FramePacing C hook fallback for
+ MTL_HUD_ENABLED
+
+Port the FPCommandBuffer{Created,Committed,Scheduled,Completed} C hook
+lifecycle and mach_absolute_time tick conversion helper from
+yzddmr6/onepluspad-2pro-macos (5310534, MIT) as a zero-link-flag dlsym
+fallback when FPMTLMetricsServiceInternal is unavailable, with a
+single-completion guard (_fpCompleted) firing (0, 0) on dealloc for
+uncommitted or refused command buffers. Never double-counts when the
+ObjC FPMTLMetricsServiceInternal path is active.
+---
+ .../NativeAdrenoMetalV2.mm                    | 162 +++++++++++++++---
+ .../tests/nmv2_objc_runtime_test.mm           |  54 ++++++
+ 2 files changed, 188 insertions(+), 28 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 7fee6d4..dba4e86 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18,6 +18,7 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <dlfcn.h>
++#include <mach/mach_time.h>
+ #include <mach/mach.h>
+ #if __has_include(<IOKit/IOKitLib.h>)
+ #include <IOKit/IOKitLib.h>
+@@ -130,6 +131,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
+ #include <pthread/qos.h>
+ #include <pwd.h>
+ #include <algorithm>
++#include <cmath>
+ #include <array>
+ #include <atomic>
+ #include <condition_variable>
+@@ -1365,7 +1367,7 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
+     }
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+ }
+-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
++[[maybe_unused]] static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+     return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
+ }
+ 
+@@ -10962,7 +10964,24 @@ static inline double nm_v2_uptime_sec(void) {
+ // Report command-buffer lifecycle timings to macOS FramePacing (FPMTLMetricsServiceInternal),
+ // mirroring Apple's _MTLCommandBuffer so Metal Performance HUD (`MTL_HUD_ENABLED=1`) and
+ // MetalMetrics receive real GPU active time & CB counts instead of 0.00ms.
++// Convert CLOCK_UPTIME_RAW seconds to mach_absolute_time ticks for FramePacing C hooks
++// (ported from yzddmr6/onepluspad-2pro-macos 5310534, MIT). Non-positive or NaN times stay 0.
++static inline uint64_t nm_v2_fp_mach_ticks(double seconds, uint32_t numer, uint32_t denom) {
++    if (!std::isfinite(seconds) || !(seconds > 0.0) || numer == 0u || denom == 0u) return 0ULL;
++    return (uint64_t)(seconds * 1e9 * (double)denom / (double)numer);
++}
++
++static inline uint64_t nm_v2_fp_sec_to_mach_ticks(double seconds) {
++    static const mach_timebase_info_data_t sInfo = []() {
++        mach_timebase_info_data_t v{};
++        (void)mach_timebase_info(&v);
++        return v;
++    }();
++    return nm_v2_fp_mach_ticks(seconds, sInfo.numer, sInfo.denom);
++}
++
+ struct NMV2FramePacingAPI {
++    BOOL useCHooks;
+     id svc;
+     uint32_t (*enabledFacets)(id, SEL);
+     void (*cbCreated)(id, SEL, void *, double);
+@@ -10974,30 +10993,51 @@ static inline double nm_v2_uptime_sec(void) {
+     SEL selCommitted;
+     SEL selScheduled;
+     SEL selCompleted;
++    void (*cCreated)(void *, uint64_t);
++    void (*cCommitted)(void *);
++    void (*cScheduled)(void *, uint64_t, uint64_t);
++    void (*cCompleted)(void *, uint64_t, uint64_t);
+ };
+ 
+ static const NMV2FramePacingAPI *nm_v2_fp_api(void) {
+     static NMV2FramePacingAPI sApi{};
+-    static std::atomic<int> sInitState{0}; // 0=uninit, 1=initing, 2=ready, -1=unavailable
++    // Single-owner atomic init state prevents splitting a CB lifecycle across ObjC and C hooks:
++    // 0=uninit, 1=initing, 2=objc-ready, 4=c-hooks-ready, -1=unavailable.
++    static std::atomic<int> sInitState{0};
+     const int st = sInitState.load(std::memory_order_acquire);
+-    if (st == 2) return &sApi;
+-    if (st < 0) return nullptr;
+-    Class cls = objc_getClass("FPMTLMetricsServiceInternal");
+-    if (!cls) return nullptr;
++    if (st == 2 || st == 4) return &sApi;
++    if (st != 0) return nullptr;
++
+     int expected = 0;
+     if (!sInitState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+-        return (sInitState.load(std::memory_order_acquire) == 2) ? &sApi : nullptr;
+-    }
++        const int cur = sInitState.load(std::memory_order_acquire);
++        return (cur == 2 || cur == 4) ? &sApi : nullptr;
++    }
++
++    auto finishWithCHooks = [&](int missState) -> const NMV2FramePacingAPI * {
++        auto fnCr = (void (*)(void *, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCreated");
++        auto fnCm = (void (*)(void *))dlsym(RTLD_DEFAULT, "FPCommandBufferCommitted");
++        auto fnSc = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferScheduled");
++        auto fnCp = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCompleted");
++        if (!fnCr || !fnCm || !fnSc || !fnCp) {
++            sInitState.store(missState, std::memory_order_release);
++            return nullptr;
++        }
++        sApi.useCHooks = YES;
++        sApi.cCreated = fnCr;
++        sApi.cCommitted = fnCm;
++        sApi.cScheduled = fnSc;
++        sApi.cCompleted = fnCp;
++        sInitState.store(4, std::memory_order_release);
++        return &sApi;
++    };
++
++    Class cls = objc_getClass("FPMTLMetricsServiceInternal");
++    if (!cls) return finishWithCHooks(0);
+     SEL sInst = sel_registerName("instance");
+-    if (![cls respondsToSelector:sInst]) {
+-        sInitState.store(-1, std::memory_order_release);
+-        return nullptr;
+-    }
++    if (![cls respondsToSelector:sInst]) return finishWithCHooks(-1);
+     id svc = ((id (*)(id, SEL))objc_msgSend)(cls, sInst);
+-    if (!svc) {
+-        sInitState.store(-1, std::memory_order_release);
+-        return nullptr;
+-    }
++    if (!svc) return finishWithCHooks(-1);
+     SEL sFacets = sel_registerName("enabledFacets");
+     SEL sCr = sel_registerName("metalCommandBufferCreated:creationTimeInSec:");
+     SEL sCm = sel_registerName("metalCommandBufferCommited:commitTimeInSec:");
+@@ -11008,10 +11048,8 @@ static inline double nm_v2_uptime_sec(void) {
+     Method mCm = class_getInstanceMethod(cls, sCm);
+     Method mSc = class_getInstanceMethod(cls, sSc);
+     Method mCp = class_getInstanceMethod(cls, sCp);
+-    if (!mFacets || !mCr || !mCm || !mSc || !mCp) {
+-        sInitState.store(-1, std::memory_order_release);
+-        return nullptr;
+-    }
++    if (!mFacets || !mCr || !mCm || !mSc || !mCp) return finishWithCHooks(-1);
++    sApi.useCHooks = NO;
+     sApi.svc = svc;
+     sApi.selEnabledFacets = sFacets;
+     sApi.selCreated = sCr;
+@@ -11027,11 +11065,47 @@ static inline double nm_v2_uptime_sec(void) {
+     return &sApi;
+ }
+ 
++static inline void nm_v2_fp_emit_created(const NMV2FramePacingAPI *api, void *token, double nowSec) {
++    if (!api) return;
++    if (api->useCHooks) {
++        api->cCreated(token, mach_absolute_time());
++    } else {
++        api->cbCreated(api->svc, api->selCreated, token, nowSec);
++    }
++}
++
++static inline void nm_v2_fp_emit_committed(const NMV2FramePacingAPI *api, void *token, double nowSec) {
++    if (!api) return;
++    if (api->useCHooks) {
++        api->cCommitted(token);
++    } else {
++        api->cbCommitted(api->svc, api->selCommitted, token, nowSec);
++    }
++}
++
++static inline void nm_v2_fp_emit_scheduled(const NMV2FramePacingAPI *api, void *token, double kStart, double kEnd) {
++    if (!api) return;
++    if (api->useCHooks) {
++        api->cScheduled(token, 0ULL, 0ULL);
++    } else {
++        api->cbScheduled(api->svc, api->selScheduled, token, kStart, kEnd);
++    }
++}
++
++static inline void nm_v2_fp_emit_completed(const NMV2FramePacingAPI *api, void *token, double gpuStart, double gpuEnd) {
++    if (!api) return;
++    if (api->useCHooks) {
++        api->cCompleted(token, nm_v2_fp_sec_to_mach_ticks(gpuStart), nm_v2_fp_sec_to_mach_ticks(gpuEnd));
++    } else {
++        api->cbCompleted(api->svc, api->selCompleted, token, gpuStart, gpuEnd);
++    }
++}
++
+ static inline BOOL nm_v2_fp_tracking_active(const NMV2FramePacingAPI **outApi) {
+     if (nm_v2_is_window_server_proc()) return NO;
+     const NMV2FramePacingAPI *api = nm_v2_fp_api();
+     if (!api) return NO;
+-    if (api->enabledFacets(api->svc, api->selEnabledFacets) <= 1u) return NO;
++    if (!api->useCHooks && api->enabledFacets(api->svc, api->selEnabledFacets) <= 1u) return NO;
+     if (outApi) *outApi = api;
+     return YES;
+ }
+@@ -13372,6 +13446,7 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     CFTimeInterval _gpuStartTime;
+     CFTimeInterval _gpuEndTime;
+     BOOL _fpTracked;
++    BOOL _fpCompleted;
+     std::atomic<uint8_t> _directWaitState; // 0=idle, 1=armed, 2=claimed
+     uint64_t _directWaitFence;
+     int32_t _directWaitCommitRc;
+@@ -25122,7 +25197,7 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline ws
+ 
+     if (newlyCommitted && cb->_fpTracked) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+-            fpApi->cbCommitted(fpApi->svc, fpApi->selCommitted, (__bridge void *)cb, nm_v2_uptime_sec());
++            nm_v2_fp_emit_committed(fpApi, (__bridge void *)cb, nm_v2_uptime_sec());
+         }
+     }
+ 
+@@ -25378,7 +25453,7 @@ - (void)_drainSubmitWorker {
+     const NMV2FramePacingAPI *fpApi = nullptr;
+     if (nm_v2_fp_tracking_active(&fpApi)) {
+         cb->_fpTracked = YES;
+-        fpApi->cbCreated(fpApi->svc, fpApi->selCreated, (__bridge void *)cb, nm_v2_uptime_sec());
++        nm_v2_fp_emit_created(fpApi, (__bridge void *)cb, nm_v2_uptime_sec());
+     }
+     return cb;
+ }
+@@ -27254,7 +27329,8 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
+         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
+         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
+-        if (_fpTracked) {
++        if (_fpTracked && !_fpCompleted) {
++            _fpCompleted = YES;
+             fpNotifyComplete = YES;
+             fpGpuStart = _gpuStartTime;
+             fpGpuEnd = (_gpuEndTime >= fpGpuStart) ? _gpuEndTime : fpGpuStart;
+@@ -27281,7 +27357,7 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+     }
+     if (fpNotifyComplete) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+-            fpApi->cbCompleted(fpApi->svc, fpApi->selCompleted, (__bridge void *)self, fpGpuStart, fpGpuEnd);
++            nm_v2_fp_emit_completed(fpApi, (__bridge void *)self, fpGpuStart, fpGpuEnd);
+         }
+     }
+     // Release multi-plane IOSurface use-count lease strictly OUTSIDE NMV2_LOCK(self).
+@@ -28108,7 +28184,7 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+             if (f->_fpTracked) {
+                 if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+                     const double fpKEnd = (leaderKEnd >= leaderKStart) ? leaderKEnd : leaderKStart;
+-                    fpApi->cbScheduled(fpApi->svc, fpApi->selScheduled, (__bridge void *)f, leaderKStart, fpKEnd);
++                    nm_v2_fp_emit_scheduled(fpApi, (__bridge void *)f, leaderKStart, fpKEnd);
+                 }
+             }
+         }
+@@ -28120,7 +28196,7 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+                 fpKStart = _kernelStartTime;
+                 fpKEnd = (_kernelEndTime >= fpKStart) ? _kernelEndTime : fpKStart;
+             }
+-            fpApi->cbScheduled(fpApi->svc, fpApi->selScheduled, (__bridge void *)self, fpKStart, fpKEnd);
++            nm_v2_fp_emit_scheduled(fpApi, (__bridge void *)self, fpKStart, fpKEnd);
+         }
+     }
+ 
+@@ -29189,7 +29265,7 @@ - (void)commit {
+     if (shouldRun) {
+         if (_fpTracked) {
+             if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+-                fpApi->cbCommitted(fpApi->svc, fpApi->selCommitted, (__bridge void *)self, nm_v2_uptime_sec());
++                nm_v2_fp_emit_committed(fpApi, (__bridge void *)self, nm_v2_uptime_sec());
+             }
+         }
+         [self _executeCommitOnSubmitQueue];
+@@ -31228,6 +31304,12 @@ - (void)dealloc {
+         nm_v2_batch_destroy(_batch);
+         _batch = nullptr;
+     }
++    if (_fpTracked && !_fpCompleted) {
++        _fpCompleted = YES;
++        if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
++            nm_v2_fp_emit_completed(fpApi, (__bridge void *)self, 0.0, 0.0);
++        }
++    }
+     if (_hasCpuBlitInFlight) {
+         _hasCpuBlitInFlight = NO;
+         if (_queue) _queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
+@@ -49484,6 +49566,30 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+ #endif
+ }
+ 
++extern "C" uint64_t nm_v2_host_test_fp_mach_ticks(double seconds, uint32_t numer, uint32_t denom) {
++    return nm_v2_fp_mach_ticks(seconds, numer, denom);
++}
++
++extern "C" int nm_v2_host_test_fp_chook_lifecycle(void (*cr)(void *, uint64_t),
++                                                   void (*cm)(void *),
++                                                   void (*sc)(void *, uint64_t, uint64_t),
++                                                   void (*cp)(void *, uint64_t, uint64_t),
++                                                   void *tok,
++                                                   double gpuStart,
++                                                   double gpuEnd) {
++    NMV2FramePacingAPI api{};
++    api.useCHooks = YES;
++    api.cCreated = cr;
++    api.cCommitted = cm;
++    api.cScheduled = sc;
++    api.cCompleted = cp;
++    nm_v2_fp_emit_created(&api, tok, 0.0);
++    nm_v2_fp_emit_committed(&api, tok, 0.0);
++    nm_v2_fp_emit_scheduled(&api, tok, 1.0, 2.0);
++    nm_v2_fp_emit_completed(&api, tok, gpuStart, gpuEnd);
++    return 0;
++}
++
+ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device) {
+     NMV2DeviceState *st = nm_v2_state(device);
+     if (!st) return 0ULL;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index f5f020f..20b22d2 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -72,6 +72,14 @@
+ extern "C" uint32_t nm_v2_host_test_air_compiler_active_count(id<MTLDevice> device);
+ extern "C" BOOL nm_v2_host_test_with_air_compiler_lease(id<MTLDevice> device, void (^body)(void));
+ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
++extern "C" uint64_t nm_v2_host_test_fp_mach_ticks(double seconds, uint32_t numer, uint32_t denom);
++extern "C" int nm_v2_host_test_fp_chook_lifecycle(void (*cr)(void *, uint64_t),
++                                                   void (*cm)(void *),
++                                                   void (*sc)(void *, uint64_t, uint64_t),
++                                                   void (*cp)(void *, uint64_t, uint64_t),
++                                                   void *tok,
++                                                   double gpuStart,
++                                                   double gpuEnd);
+ #include <CommonCrypto/CommonDigest.h>
+ extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+                                                             NSString *name, MTLFunctionType fnType);
+@@ -6091,6 +6099,51 @@ static bool ws_wait_for_flag(const std::shared_ptr<std::atomic<bool>> &flag, int
+     return false;
+ }
+ 
++
++static void test_frame_pacing_mach_ticks_and_chooks(void) {
++    // Non-positive, NaN, and degenerate timebase return 0.
++    assert(nm_v2_host_test_fp_mach_ticks(0.0, 125u, 3u) == 0ULL);
++    assert(nm_v2_host_test_fp_mach_ticks(-1.0, 125u, 3u) == 0ULL);
++    assert(nm_v2_host_test_fp_mach_ticks(0.0 / 0.0, 125u, 3u) == 0ULL);
++    assert(nm_v2_host_test_fp_mach_ticks(1.0 / 0.0, 125u, 3u) == 0ULL);
++    assert(nm_v2_host_test_fp_mach_ticks(1.0, 0u, 3u) == 0ULL);
++    assert(nm_v2_host_test_fp_mach_ticks(1.0, 125u, 0u) == 0ULL);
++    // 24 MHz Apple Silicon timebase: 125/3 ns per tick -> 1.0 s == 24,000,000 ticks.
++    assert(nm_v2_host_test_fp_mach_ticks(1.0, 125u, 3u) == 24000000ULL);
++    // 1:1 timebase (1 ns per tick): 0.008 s == 8,000,000 ticks.
++    assert(nm_v2_host_test_fp_mach_ticks(0.008, 1u, 1u) == 8000000ULL);
++
++    struct FpLog {
++        int created = 0;
++        int committed = 0;
++        int scheduled = 0;
++        int completed = 0;
++        uint64_t lastStart = 0;
++        uint64_t lastEnd = 0;
++        void *lastTok = nullptr;
++    };
++    static FpLog gLog;
++    gLog = {};
++    void *tok = (void *)0x1234;
++    int rc = nm_v2_host_test_fp_chook_lifecycle(
++        [](void *t, uint64_t) { gLog.created++; gLog.lastTok = t; },
++        [](void *t) { gLog.committed++; assert(t == gLog.lastTok); },
++        [](void *t, uint64_t s, uint64_t e) {
++            gLog.scheduled++;
++            assert(t == gLog.lastTok && s == 0ULL && e == 0ULL);
++        },
++        [](void *t, uint64_t s, uint64_t e) {
++            gLog.completed++;
++            assert(t == gLog.lastTok);
++            gLog.lastStart = s;
++            gLog.lastEnd = e;
++        },
++        tok, 0.0, 0.0);
++    assert(rc == 0);
++    assert(gLog.created == 1 && gLog.committed == 1 && gLog.scheduled == 1 && gLog.completed == 1);
++    assert(gLog.lastStart == 0ULL && gLog.lastEnd == 0ULL);
++}
++
+ static void test_ws_drain_submitseq_watermark(id<MTLDevice> dev) {
+     constexpr uint64_t kT0 = 10000000ULL;
+ 
+@@ -6431,6 +6484,7 @@ int main() {
+         NMV2_RUN_TEST(test_cross_process_gpu_reclaim_notify);
+         NMV2_RUN_TEST(test_sandbox_metal_cache_and_legacy_fallback);
+         NMV2_RUN_TEST(test_ws_drain_submitseq_watermark, dev);
++        NMV2_RUN_TEST(test_frame_pacing_mach_ticks_and_chooks);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:46:03 +0800
+Subject: [PATCH] arm64: wait for fresh IRQ and order cleanup in RPMh active
+ TCS
+
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 16d27f0..6675808 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -213,6 +213,8 @@ static struct piano_rpmh_cache piano_rpmh_cache;
+ static uint32_t piano_rpmh_init_state; /* 0: uninit, 1: initing, 2: ready */
+ static bool piano_rpmh_tcs_stuck[PIANO_RPMH_ACTIVE_TCS_CNT];
+ static uint32_t piano_rpmh_tx_count;
++static uint32_t piano_rpmh_tx_err;
++static uint32_t piano_rpmh_max_waited_us;
+ static uint32_t piano_rpmh_flush_count;
+ static uint32_t piano_rpmh_flush_busy;
+ static uint32_t piano_rpmh_flush_err;
+@@ -225,6 +227,8 @@ static uint32_t piano_rpmh_first_addr;
+ static uint32_t piano_rpmh_first_data;
+ static uint32_t piano_rpmh_first_rb_addr;
+ static uint32_t piano_rpmh_first_rb_data;
++static uint32_t piano_rpmh_first_waited_us;
++static uint32_t piano_rpmh_first_cmd_status;
+ 
+ static inline uint32_t
+ piano_rsc_rd32(uint32_t off)
+@@ -349,85 +353,35 @@ piano_rpmh_lock_release(boolean_t istate)
+ 	ml_set_interrupts_enabled(istate);
+ }
+ 
++static uint32_t
++piano_rpmh_io_rd32(void *ctx __unused, uint32_t off)
++{
++	return piano_rsc_rd32(off);
++}
++
++static void
++piano_rpmh_io_wr32(void *ctx __unused, uint32_t off, uint32_t val)
++{
++	piano_rsc_wr32(off, val);
++}
++
++static void
++piano_rpmh_io_delay_us(void *ctx __unused, uint32_t us)
++{
++	delay(us);
++}
++
+ static kern_return_t
+ piano_rpmh_amc_send_chunk_locked(const struct piano_rpmh_cmd *cmds, uint32_t chunk,
+-    bool record_first, uint32_t *out_tcs, uint32_t *out_rb_addr, uint32_t *out_rb_data)
++    struct piano_rpmh_tx_diag *diag)
+ {
+-	int chosen = -1;
+-	for (uint32_t t = 0; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+-		if (piano_rpmh_tcs_stuck[t]) {
+-			continue;
+-		}
+-		uint32_t st = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_STATUS));
+-		uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
+-		uint32_t ctrl = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL));
+-		if ((st & 1u) != 0u && en == 0u && ctrl == 0u) {
+-			chosen = (int)t;
+-			break;
+-		}
+-	}
+-	if (chosen < 0) {
+-		return KERN_RESOURCE_SHORTAGE;
+-	}
+-	const uint32_t tcs = (uint32_t)chosen;
+-	const uint32_t bit = 1u << tcs;
+-	const uint32_t irq_en_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE;
+-	const uint32_t irq_st_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS;
+-	const uint32_t irq_clr_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_CLEAR;
+-	const uint32_t mask = (chunk == 32u) ? 0xFFFFFFFFu : ((1u << chunk) - 1u);
+-
+-	uint32_t saved_irq_en = piano_rsc_rd32(irq_en_off);
+-	if ((piano_rsc_rd32(irq_st_off) & bit) != 0u) {
+-		piano_rsc_wr32(irq_clr_off, bit);
+-	}
+-	/* Linux rpmh-rsc.c __tcs_buffer_write: write MSGID/ADDR/DATA/CMD_ENABLE without CMD_WAIT_FOR_CMPL. */
+-	for (uint32_t c = 0; c < chunk; c++) {
+-		uint32_t msgid = PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE | PIANO_RSC_CMD_MSGID_RESP;
+-		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_MSGID), msgid);
+-		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_ADDR), cmds[c].addr);
+-		piano_rsc_wr32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_DATA), cmds[c].data);
+-	}
+-	piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), mask);
+-	piano_rsc_wr32(irq_en_off, saved_irq_en | bit);
+-
+-	uint32_t ctrl = piano_rsc_rd32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL));
+-	ctrl &= ~PIANO_RSC_TCS_AMC_TRIGGER;
+-	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
+-	ctrl &= ~PIANO_RSC_TCS_AMC_ENABLE;
+-	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
+-	piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), PIANO_RSC_TCS_AMC_ENABLE);
+-	piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), PIANO_RSC_TCS_AMC_ENABLE | PIANO_RSC_TCS_AMC_TRIGGER);
+-
+-	bool done = false;
+-	/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS (100 ms in 10 us steps). */
+-	for (uint32_t waited_us = 0; waited_us <= PIANO_RPMH_TIMEOUT_MS * 1000u; waited_us += 10u) {
+-		uint32_t all = PIANO_RSC_CMD_STATUS_COMPL;
+-		for (uint32_t c = 0; c < chunk; c++) {
+-			all &= piano_rsc_rd32(piano_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_STATUS));
+-		}
+-		if ((piano_rsc_rd32(irq_st_off) & bit) != 0u || all == PIANO_RSC_CMD_STATUS_COMPL) {
+-			done = true;
+-			break;
+-		}
+-		/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS (100 ms in 10 us steps) */
+-		delay(10);
+-	}
+-	if (record_first) {
+-		*out_tcs = tcs;
+-		*out_rb_addr = piano_rsc_rd32(piano_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_ADDR));
+-		*out_rb_data = piano_rsc_rd32(piano_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_DATA));
+-	}
+-	if (done) {
+-		piano_rsc_wr32(piano_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), 0u);
+-		piano_rsc_wr32(irq_clr_off, bit);
+-		uint32_t cval = piano_rsc_rd32(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL)) & ~PIANO_RSC_TCS_AMC_TRIGGER;
+-		piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), cval);
+-		piano_tcs_wr32_sync(piano_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), 0u);
+-	} else {
+-		piano_rpmh_tcs_stuck[tcs] = true;
+-	}
+-	piano_rsc_wr32(irq_en_off, saved_irq_en);
+-	return done ? KERN_SUCCESS : KERN_OPERATION_TIMED_OUT;
++	const struct piano_rpmh_io io = {
++		.rd32 = piano_rpmh_io_rd32,
++		.wr32 = piano_rpmh_io_wr32,
++		.delay_us = piano_rpmh_io_delay_us,
++		.ctx = NULL,
++	};
++	return piano_rpmh_amc_send_chunk(&io, piano_rpmh_tcs_stuck, cmds, chunk, diag);
+ }
+ 
+ kern_return_t
+@@ -448,7 +402,7 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 
+ 	kern_return_t kr = KERN_SUCCESS;
+ 	bool log_first = false;
+-	uint32_t first_tcs = 0u, first_rb_a = 0u, first_rb_d = 0u;
++	struct piano_rpmh_tx_diag first_diag = { 0 };
+ 	uint32_t first_a = cmds[0].addr, first_d = cmds[0].data;
+ 
+ 	if (state == PIANO_RPMH_STATE_ACTIVE) {
+@@ -459,11 +413,15 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 				chunk = piano_rpmh_ncpt;
+ 			}
+ 			bool rec = (off == 0u && !piano_rpmh_first_logged);
+-			kr = piano_rpmh_amc_send_chunk_locked(&cmds[off], chunk, rec,
+-			    &first_tcs, &first_rb_a, &first_rb_d);
++			struct piano_rpmh_tx_diag diag = { 0 };
++			kr = piano_rpmh_amc_send_chunk_locked(&cmds[off], chunk, &diag);
+ 			if (kr != KERN_SUCCESS) {
++				piano_rpmh_tx_err++;
+ 				break;
+ 			}
++			if (diag.waited_us > piano_rpmh_max_waited_us) {
++				piano_rpmh_max_waited_us = diag.waited_us;
++			}
+ 			for (uint32_t c = 0; c < chunk; c++) {
+ 				(void)piano_rpmh_cache_update(&piano_rpmh_cache, PIANO_RPMH_STATE_ACTIVE,
+ 				    cmds[off + c].addr, cmds[off + c].data);
+@@ -471,12 +429,15 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 			piano_rpmh_tx_count += chunk;
+ 			if (rec) {
+ 				piano_rpmh_first_logged = true;
+-				piano_rpmh_first_tcs = first_tcs;
++				piano_rpmh_first_tcs = diag.tcs;
+ 				piano_rpmh_first_addr = first_a;
+ 				piano_rpmh_first_data = first_d;
+-				piano_rpmh_first_rb_addr = first_rb_a;
+-				piano_rpmh_first_rb_data = first_rb_d;
+-				piano_rpmh_first_ok = (first_rb_a == first_a && first_rb_d == first_d);
++				piano_rpmh_first_rb_addr = diag.rb_addr;
++				piano_rpmh_first_rb_data = diag.rb_data;
++				piano_rpmh_first_waited_us = diag.waited_us;
++				piano_rpmh_first_cmd_status = diag.cmd0_status;
++				piano_rpmh_first_ok = (diag.rb_addr == first_a && diag.rb_data == first_d);
++				first_diag = diag;
+ 				log_first = true;
+ 			}
+ 			off += chunk;
+@@ -489,9 +450,9 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 
+ 	piano_rpmh_lock_release(istate);
+ 	if (log_first) {
+-		printf("piano-rpmh: first write tcs%u addr %#x data %#x readback %#x/%#x (%s)\n",
+-		    first_tcs, first_a, first_d, first_rb_a, first_rb_d,
+-		    piano_rpmh_first_ok ? "ok" : "mismatch");
++		printf("piano-rpmh: first write tcs%u addr %#x data %#x readback %#x/%#x (%s) wait %u us cmd0 %#x\n",
++		    first_diag.tcs, first_a, first_d, first_diag.rb_addr, first_diag.rb_data,
++		    piano_rpmh_first_ok ? "ok" : "mismatch", first_diag.waited_us, first_diag.cmd0_status);
+ 	}
+ 	return kr;
+ }
+@@ -2777,10 +2738,12 @@ piano_sleep_format(char *buf, size_t len)
+ 	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-		    "; rpmh-tx %u (first tcs%u %#x=%#x rb %#x=%#x %s), flush %u (s:%u w:%u busy:%u err:%u), adsp %d",
+-		    piano_rpmh_tx_count, piano_rpmh_first_tcs, piano_rpmh_first_addr, piano_rpmh_first_data,
++		    "; rpmh-tx %u (err:%u max-us:%u first tcs%u %#x=%#x rb %#x=%#x %s %uus cmd0:%#x), flush %u (s:%u w:%u busy:%u err:%u), adsp %d",
++		    piano_rpmh_tx_count, piano_rpmh_tx_err, piano_rpmh_max_waited_us,
++		    piano_rpmh_first_tcs, piano_rpmh_first_addr, piano_rpmh_first_data,
+ 		    piano_rpmh_first_rb_addr, piano_rpmh_first_rb_data,
+ 		    !piano_rpmh_first_logged ? "none" : piano_rpmh_first_ok ? "ok" : "mismatch",
++		    piano_rpmh_first_waited_us, piano_rpmh_first_cmd_status,
+ 		    piano_rpmh_flush_count, piano_rpmh_last_sleep_cmds, piano_rpmh_last_wake_cmds,
+ 		    piano_rpmh_flush_busy, piano_rpmh_flush_err, piano_rpmh_cache.adsp_handover_done ? 1 : 0));
+ 	}
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index 7a3e388..2c5c30a 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -40,6 +40,22 @@ struct piano_rpmh_cmd {
+ 	uint32_t wait;
+ };
+ 
++struct piano_rpmh_io {
++	uint32_t (*rd32)(void *ctx, uint32_t off);
++	void     (*wr32)(void *ctx, uint32_t off, uint32_t val);
++	void     (*delay_us)(void *ctx, uint32_t us);
++	void      *ctx;
++};
++
++struct piano_rpmh_tx_diag {
++	uint32_t tcs;
++	uint32_t rb_addr;
++	uint32_t rb_data;
++	uint32_t cmd0_status;
++	uint32_t irq_status;
++	uint32_t waited_us;
++};
++
+ #ifdef KERNEL
+ extern uint32_t sm8750_rpmh_drv2_owner;
+ kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+@@ -637,4 +653,143 @@ piano_rpmh_plan_flush(const struct piano_rpmh_cache *c, uint32_t ncpt, struct pi
+ 	return KERN_SUCCESS;
+ }
+ 
++static inline uint32_t
++piano_rpmh_tcs_off(uint32_t tcs_id, uint32_t reg)
++{
++	return PIANO_RPMH_TCS_OFFSET + PIANO_RSC_TCS_STRIDE * tcs_id + reg;
++}
++
++static inline uint32_t
++piano_rpmh_tcs_cmd_off(uint32_t tcs_id, uint32_t cmd_id, uint32_t reg)
++{
++	return piano_rpmh_tcs_off(tcs_id, reg) + PIANO_RSC_CMD_STRIDE * cmd_id;
++}
++
++static inline void
++piano_rpmh_tcs_wr32_sync(const struct piano_rpmh_io *io, uint32_t off, uint32_t val)
++{
++	io->wr32(io->ctx, off, val);
++	for (uint32_t i = 0u; i < 1000u; i++) {
++		if (io->rd32(io->ctx, off) == val) {
++			return;
++		}
++		/* Linux drivers/soc/qcom/rpmh-rsc.c write_tcs_reg_sync */
++		io->delay_us(io->ctx, 1u);
++	}
++}
++
++/*
++ * Send one active-only AMC chunk and wait strictly for the fresh completion IRQ
++ * (Linux drivers/soc/qcom/rpmh-rsc.c __tcs_buffer_write, __tcs_set_trigger, tcs_tx_done).
++ * Do not inspect CMD_STATUS for completion because RSC retains prior bits across triggers,
++ * and clear AMC_TRIGGER / AMC_ENABLE before clearing CMD_ENABLE / IRQ_CLEAR.
++ */
++static inline kern_return_t
++piano_rpmh_amc_send_chunk(const struct piano_rpmh_io *io, bool stuck[PIANO_RPMH_ACTIVE_TCS_CNT],
++    const struct piano_rpmh_cmd *cmds, uint32_t chunk, struct piano_rpmh_tx_diag *diag)
++{
++	if (io == NULL || io->rd32 == NULL || io->wr32 == NULL || io->delay_us == NULL ||
++	    stuck == NULL || cmds == NULL || chunk == 0u || chunk > PIANO_RPMH_MAX_NCPT) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	const uint32_t irq_en_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE;
++	const uint32_t irq_st_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS;
++	const uint32_t irq_clr_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_CLEAR;
++
++	int chosen = -1;
++	uint32_t saved_irq_en = 0u;
++	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
++		if (stuck[t]) {
++			continue;
++		}
++		const uint32_t bit = 1u << t;
++		uint32_t st = io->rd32(io->ctx, piano_rpmh_tcs_off(t, PIANO_RSC_TCS_STATUS));
++		uint32_t en = io->rd32(io->ctx, piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++		uint32_t ctrl = io->rd32(io->ctx, piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CONTROL));
++		uint32_t irq_st = io->rd32(io->ctx, irq_st_off);
++		if ((st & 1u) == 0u || en != 0u || ctrl != 0u || (irq_st & bit) != 0u) {
++			continue;
++		}
++		saved_irq_en = io->rd32(io->ctx, irq_en_off);
++		piano_rpmh_tcs_wr32_sync(io, irq_en_off, saved_irq_en | bit);
++		if ((io->rd32(io->ctx, irq_st_off) & bit) != 0u) {
++			uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
++			if ((cur_en & bit) != (saved_irq_en & bit)) {
++				piano_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++			}
++			continue;
++		}
++		chosen = (int)t;
++		break;
++	}
++	if (chosen < 0) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	const uint32_t tcs = (uint32_t)chosen;
++	const uint32_t bit = 1u << tcs;
++	const uint32_t mask = (chunk == 32u) ? 0xFFFFFFFFu : ((1u << chunk) - 1u);
++
++	/* Linux rpmh-rsc.c __tcs_buffer_write: write MSGID/ADDR/DATA/CMD_ENABLE without CMD_WAIT_FOR_CMPL. */
++	for (uint32_t c = 0u; c < chunk; c++) {
++		uint32_t msgid = PIANO_RSC_CMD_MSGID_LEN | PIANO_RSC_CMD_MSGID_WRITE | PIANO_RSC_CMD_MSGID_RESP;
++		io->wr32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_MSGID), msgid);
++		io->wr32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_ADDR), cmds[c].addr);
++		io->wr32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, c, PIANO_RSC_TCS_CMD_DATA), cmds[c].data);
++	}
++	piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), mask);
++
++	uint32_t ctrl = io->rd32(io->ctx, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL));
++	ctrl &= ~PIANO_RSC_TCS_AMC_TRIGGER;
++	piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
++	ctrl &= ~PIANO_RSC_TCS_AMC_ENABLE;
++	piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), ctrl);
++	piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), PIANO_RSC_TCS_AMC_ENABLE);
++	io->wr32(io->ctx, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL),
++	    PIANO_RSC_TCS_AMC_ENABLE | PIANO_RSC_TCS_AMC_TRIGGER);
++
++	bool done = false;
++	uint32_t waited_us = 0u;
++	uint32_t last_irq_st = 0u;
++	/* Linux drivers/soc/qcom/rpmh.c RPMH_TIMEOUT_MS (100 ms in 10 us steps). */
++	for (waited_us = 0u; waited_us <= PIANO_RPMH_TIMEOUT_MS * 1000u; waited_us += 10u) {
++		last_irq_st = io->rd32(io->ctx, irq_st_off);
++		if (last_irq_st != UINT32_MAX && (last_irq_st & bit) != 0u) {
++			done = true;
++			break;
++		}
++		if (waited_us == PIANO_RPMH_TIMEOUT_MS * 1000u) {
++			break;
++		}
++		io->delay_us(io->ctx, 10u);
++	}
++
++	if (diag != NULL) {
++		diag->tcs = tcs;
++		diag->rb_addr = io->rd32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_ADDR));
++		diag->rb_data = io->rd32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_DATA));
++		diag->cmd0_status = io->rd32(io->ctx, piano_rpmh_tcs_cmd_off(tcs, 0u, PIANO_RSC_TCS_CMD_STATUS));
++		diag->irq_status = last_irq_st;
++		diag->waited_us = waited_us;
++	}
++
++	if (done) {
++		uint32_t cval = io->rd32(io->ctx, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL)) &
++		    ~PIANO_RSC_TCS_AMC_TRIGGER;
++		piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), cval);
++		cval &= ~PIANO_RSC_TCS_AMC_ENABLE;
++		piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CONTROL), cval);
++		piano_rpmh_tcs_wr32_sync(io, piano_rpmh_tcs_off(tcs, PIANO_RSC_TCS_CMD_ENABLE), 0u);
++		io->wr32(io->ctx, irq_clr_off, bit);
++	} else {
++		stuck[tcs] = true;
++	}
++	uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
++	if ((cur_en & bit) != (saved_irq_en & bit)) {
++		piano_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++	}
++	return done ? KERN_SUCCESS : KERN_OPERATION_TIMED_OUT;
++}
++
+ #endif /* _ARM64_PIANO_RPMH_H_ */

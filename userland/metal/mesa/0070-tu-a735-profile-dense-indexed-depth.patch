@@ -1,0 +1,193 @@
+Subject: [PATCH] tu/darwin: measure binning versus direct rendering for dense indexed depth passes
+
+The A735 bandwidth heuristic does not account for replaying transformed
+geometry. Separate these passes from quads, sample the two existing paths
+with Turnip GPU timestamps and avoid per-tile Z-pass measurement when the
+winner is stable. Do not change commands inside draws, shader semantics,
+barriers, attachment layouts or explicit render-mode requests.
+
+SPDX-License-Identifier: MIT
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -20,6 +20,9 @@
+ #include "tu_pass.h"
+ #include "tu_pipeline.h"
+ #include "tu_tile_config.h"
++#ifdef TU_HAS_DARWIN
++#include "darwin/backend/a735_geometry.h"
++#endif
+ 
+ enum tu_draw_state_group_id
+ {
+@@ -375,6 +378,9 @@
+    bool gmem_needs_tile_end_wfi;
+ 
+    uint32_t drawcall_count;
++#ifdef TU_HAS_DARWIN
++   tu_a735::Work indexed_depth;
++#endif
+ 
+    /* A calculated "draw cost" value for renderpass, which tries to
+     * estimate the bandwidth-per-sample of all the draws according
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6736,6 +6736,9 @@
+       dst->force_render_mode_reason = src->force_render_mode_reason;
+    }
+ 
++#ifdef TU_HAS_DARWIN
++   dst->indexed_depth.merge(src->indexed_depth);
++#endif
+    dst->drawcall_count += src->drawcall_count;
+ }
+ 
+@@ -9986,6 +9989,20 @@
+    tu6_emit_vs_params(cmd, NULL, 0, vertexOffset, firstInstance);
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
++#ifdef TU_HAS_DARWIN
++   // Only direct, depth-tested triangle lists. The comparison with the total
++   // draw count excludes mixed, indirect, multi-draw and command-memory work.
++   const auto &dyn = cmd->vk.dynamic_graphics_state;
++   if (CHIP == A7XX && dyn.ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
++       dyn.ds.depth.test_enable && dyn.ds.depth.write_enable && !dyn.ds.stencil.test_enable &&
++       !dyn.ia.primitive_restart_enable && !cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant) {
++      uint32_t vs, fs;
++      const auto &stages = cmd->state.program->stage_blake3;
++      memcpy(&vs, stages[MESA_SHADER_VERTEX], sizeof(vs));
++      memcpy(&fs, stages[MESA_SHADER_FRAGMENT], sizeof(fs));
++      cmd->state.rp.indexed_depth.record(indexCount, instanceCount, cmd->state.index_size, vs * 31u + fs);
++   }
++#endif
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -23,6 +23,15 @@
+ #include "tu_image.h"
+ #include "tu_knl.h"
+ #include "tu_pass.h"
++
++#ifdef TU_HAS_DARWIN
++static tu_a735::Mode
++geometry_mode()
++{
++   static const auto mode = tu_a735::parse(os_get_option("TURNIP_METAL_GEOMETRY"));
++   return mode;
++}
++#endif
+ 
+ /** Compile-time debug options **/
+ 
+@@ -522,6 +531,9 @@
+ 
+  public:
+    rp_history_handle history;
++#ifdef TU_HAS_DARWIN
++   bool geometry_sample = false;
++#endif
+    config_t config; /* Configuration at the time of entry creation. */
+    bool sysmem;
+    uint32_t tile_count;
+@@ -1074,6 +1086,10 @@
+    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
+    {
+    }
++
++#ifdef TU_HAS_DARWIN
++   tu_a735::History geometry;
++#endif
+ 
+    /** Bandwidth Estimation Algorithm **/
+    struct bandwidth_algo {
+@@ -1414,6 +1430,19 @@
+    void process(rp_entry &entry, tu_autotune &at)
+    {
+       /* We use entry config to know what metrics it has, autotune config to know what algorithms are enabled. */
++#ifdef TU_HAS_DARWIN
++      // Entries reach here only after the completion fence, under the submit
++      // mutex. Never feed geometry timestamps into the Z-pass estimator.
++      if (entry.geometry_sample) {
++         const auto &gpu = entry.get_gpu_data();
++         const auto ticks = tu_a735::elapsed(gpu.ts_start, gpu.ts_end, gpu.ts_binning_start, gpu.ts_binning_end);
++         const auto winner = geometry.complete(entry.sysmem, ticks);
++         if (geometry_mode() == tu_a735::Mode::Trace)
++            mesa_logi("A735 geometry id=%016" PRIx64 " sysmem=%u ticks=%u choice=%u",
++                      hash, unsigned(entry.sysmem), ticks, unsigned(winner));
++         return;
++      }
++#endif
+       config_t entry_config = entry.config;
+       config_t at_config = at.active_config.load();
+ 
+@@ -2101,6 +2130,31 @@
+       return forced("Autotuner is disabled", default_mode);
+    if (simultaneous_use)
+       return forced("VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT", default_mode);
++#ifdef TU_HAS_DARWIN
++   const auto &work = rp_state->indexed_depth;
++   const auto area = cmd_state->render_areas[0].extent;
++   const tu_a735::Pass geom_pass{
++      device->physical_device->dev_id.chip_id, framebuffer->layers, pass->num_views,
++      pass->subpass_count, color_att_count, has_clear, has_depth, has_load, has_msaa,
++      has_transient, rp_state->has_fb_fetch,
++      rp_state->has_prim_generated_query_in_rp || rp_state->has_vtx_stats_query_in_rp ||
++         rp_state->has_zpass_done_sample_count_write_in_rp || cmd_state->prim_generated_query_running_before_rp,
++      rp_state->xfb_used,
++      cmd_state->per_layer_render_area || cmd_state->pass_blocks.count || rp_state->has_tess ||
++         rp_state->disable_gmem || rp_state->input_attachment_read_barrier || pass->has_fdm || pass->has_msrtss};
++   const bool measure_geometry =
++      work.dense(rp_state->drawcall_count, uint64_t(area.width) * area.height, tiles) &&
++      geom_pass.eligible() && cmd_state->tiling && cmd_state->tiling->possible &&
++      config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
++      !config.test(mod_flag::BIG_GMEM) && !key_opt && geometry_mode() != tu_a735::Mode::Bandwidth;
++   if (measure_geometry) {
++      if (geometry_mode() == tu_a735::Mode::Sysmem)
++         return forced("A735 direct indexed geometry trial", render_mode::SYSMEM);
++      if (geometry_mode() == tu_a735::Mode::Gmem)
++         return forced("A735 tiled indexed geometry trial", render_mode::GMEM);
++      ignore_small_rp = false;
++   }
++#endif
+    if (ignore_small_rp)
+       return forced("Too few draws to tune", default_mode);
+ 
+@@ -2141,8 +2195,36 @@
+    else
+       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
+ 
++#ifdef TU_HAS_DARWIN
++   if (measure_geometry) {
++      // Segregate heavy passes from compositor history. Bucket index counts
++      // by magnitude so meshes whose tessellation varies slightly can learn.
++      const uint32_t shape[] = {0x07350001u, area.width, area.height, tiles,
++                                work.draws, work.indexTypes, work.programs, util_last_bit(work.indices)};
++      key.hash = XXH3_64bits_withSeed(shape, sizeof(shape), key.hash);
++   }
++#endif
+    rp_history_handle history_handle = find_or_create_rp_history(key);
+    rp_history &history = *history_handle;
++#ifdef TU_HAS_DARWIN
++   if (measure_geometry) {
++      const auto d = history.geometry.next();
++      if (d.sample) {
++         // Use the existing per-RP GPU timestamps (including the binning
++         // interval) in place of per-tile samples. No additional GPU wait.
++         *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle),
++                                          config_t(algorithm::PROFILED, 0), rp_state->drawcall_count);
++         (*rp_ctx)->geometry_sample = true;
++      }
++      if (d.sample || !d.baseline) {
++         if (geometry_mode() == tu_a735::Mode::Trace)
++            mesa_logi("A735 geometry id=%016" PRIx64 " draws=%u indices=%u tiles=%u probe=%u sysmem=%u",
++                      key.hash, work.draws, work.indices, tiles, unsigned(d.sample), unsigned(d.sysmem));
++         return d.sysmem ? render_mode::SYSMEM : render_mode::GMEM;
++      }
++      // A tie or missing timing data retains the ordinary bandwidth model.
++   }
++#endif
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
+       if (!latency_info && !key_opt)
+          latency_info = get_rp_latency_info(key.hash, true);

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:09:47 +0800
+Subject: [PATCH] ir3: Allocate registers for loops of one block
+
+A block that branches to itself is its own successor and predecessor.  The
+register allocators and the spiller marked a block as visited only after its
+live-outs, so these did not see that the loop's header was allocated already:
+values that had moved within the loop were not moved back for the next round,
+which then read other registers than those they were in.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_ra.c        | 5 +++--
+ src/freedreno/ir3/ir3_shared_ra.c | 5 +++--
+ src/freedreno/ir3/ir3_spill.c     | 8 +++++---
+ 3 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index 13c6cf6..ebf481f 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2528,6 +2528,9 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+          ra_ctx_dump(ctx);
+    }
+ 
++   /* Before the live-outs, as a loop of one block is its own successor. */
++   ctx->blocks[block->index].visited = true;
++
+    insert_live_out_moves(ctx);
+ 
+    BITSET_FOREACH_SET (name, ctx->live->live_out[block->index],
+@@ -2535,8 +2538,6 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+       struct ir3_register *reg = ctx->live->definitions[name];
+       handle_live_out(ctx, reg);
+    }
+-
+-   ctx->blocks[block->index].visited = true;
+ }
+ 
+ static unsigned
+diff --git a/src/freedreno/ir3/ir3_shared_ra.c b/src/freedreno/ir3/ir3_shared_ra.c
+index a5902a7..44bb363 100644
+--- a/src/freedreno/ir3/ir3_shared_ra.c
++++ b/src/freedreno/ir3/ir3_shared_ra.c
+@@ -1345,6 +1345,9 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+          ra_ctx_dump(ctx);
+    }
+ 
++   /* Before the live-outs, as a loop of one block is its own successor. */
++   ctx->blocks[block->index].visited = true;
++
+    if (block->successors[0]) {
+       struct ra_block_state *state = &ctx->blocks[block->successors[0]->index];
+ 
+@@ -1354,8 +1357,6 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+          reload_live_outs(ctx, block);
+       }
+    }
+-
+-   ctx->blocks[block->index].visited = true;
+ }
+ 
+ static void
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index 503f49c..b52e4ad 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -1917,6 +1917,10 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+          handle_instr(ctx, instr);
+    }
+ 
++   /* Before the live-outs, as a loop of one block is its own successor. */
++   if (ctx->spilling)
++      ctx->blocks[block->index].visited = true;
++
+    if (ctx->spilling && block->successors[0]) {
+       struct ra_spill_block_state *state =
+          &ctx->blocks[block->successors[0]->index];
+@@ -1929,10 +1933,8 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+       }
+    }
+ 
+-   if (ctx->spilling) {
++   if (ctx->spilling)
+       record_live_outs(ctx, block);
+-      ctx->blocks[block->index].visited = true;
+-   }
+ }
+ 
+ static bool

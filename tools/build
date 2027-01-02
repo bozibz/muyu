@@ -1,0 +1,1658 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build Xiaomi Pad 7 Pro (muyu) native macOS 27.3 Phase 1A artifacts into an external directory."""
+import argparse
+import fcntl
+import functools
+import hashlib
+import json
+import os
+import re
+import runpy
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.request
+
+REPO = Path(__file__).resolve().parents[1]
+PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+
+
+def product_cache_tools():
+    return runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+
+
+def compile_cache_args(inputs):
+    inputs = Path(os.environ.get('MUYU_COMPILE_CACHE_ROOT', inputs))
+    return runpy.run_path(str(REPO / 'tools/build-support/compile_cache.py'))['docker_args'](inputs)
+
+
+def run(*args, **kwargs):
+    subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def stage_file(pin, inputs, destination):
+    if destination.is_file() and digest(destination) == pin['sha256']:
+        return
+    source = inputs / pin['filename']
+    if source.is_file():
+        shutil.copyfile(source, destination)
+    else:
+        try:
+            with urllib.request.urlopen(pin['url'], timeout=60) as stream, destination.open('wb') as output:
+                shutil.copyfileobj(stream, output)
+        except OSError as error:
+            sys.exit(f'{error}\nSupply the pinned input at {source}')
+    if digest(destination) != pin['sha256']:
+        sys.exit(f'Wrong {pin["filename"]} digest. Supply the pinned input at {source}')
+    if not source.is_file() and inputs.is_dir():
+        shutil.copyfile(destination, source)
+
+
+def checkout(name, pin, inputs, destination, *, objects_only=False):
+    source = inputs / 'git' / name
+    git = ['git', '-C', destination]
+    if (destination / '.git').exists():
+        if objects_only:
+            if subprocess.run(git + ['cat-file', '-e', pin['commit'] + '^{commit}'],
+                              stderr=subprocess.DEVNULL).returncode:
+                run(*git, 'fetch', '-q', '--depth=1', source if source.is_dir() else pin['url'], pin['commit'])
+            return
+        head = subprocess.check_output(['git', '-C', destination, 'rev-parse', 'HEAD'], text=True).strip()
+        if head != pin['commit']:
+            sys.exit(f'{destination}: expected {pin["commit"]}, found {head}')
+        return
+    partial = destination.with_name(destination.name + '.partial')
+    shutil.rmtree(partial, ignore_errors=True)
+    git = ['git', '-C', partial]
+    run('git', 'init', '-q', partial)
+    run(*git, 'remote', 'add', 'origin', pin['url'])
+    if not source.is_dir() or subprocess.run(git + ['fetch', '-q', '--depth=1', source, pin['commit']],
+                                             stderr=subprocess.DEVNULL).returncode:
+        run(*git, 'fetch', '-q', '--depth=1', 'origin', pin['commit'])
+    run(*git, 'checkout', '-q', '--detach', pin['commit'])
+    partial.rename(destination)
+
+
+@functools.cache
+def docker_ncpu():
+    return int(subprocess.check_output(['docker', 'info', '--format', '{{.NCPU}}'], text=True))
+
+
+def build_jobs(requested=None):
+    if requested is None:
+        requested = max(1, int(os.environ.get('MUYU_BUILD_JOBS') or os.cpu_count() or 8))
+    return str(min(requested, docker_ncpu()) if sys.platform == 'darwin' else requested)
+
+
+def container_image():
+    tag = PIN['container']['image']
+    if subprocess.run(['docker', 'image', 'inspect', tag], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode:
+        with (REPO / 'tools/build-support/Dockerfile').open('rb') as stream:
+            run('docker', 'build', '--platform', 'linux/amd64', '-t', tag, '-', stdin=stream)
+    return tag
+
+
+def in_container(output, inputs, image, script, *args, keyboard_bridge=None):
+    jobs = build_jobs()
+    extra = []
+    if keyboard_bridge is not None:
+        if script != 'drivers.py':
+            raise ValueError('the O81 bridge may only be mounted for driver compilation')
+        extra = ['-v', f'{keyboard_bridge.resolve()}:/muyu-keyboard-bridge.bin:ro']
+        args = (*args, '--keyboard-bridge')
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
+        '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '16g', '--cpus', jobs,
+        '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra, *compile_cache_args(inputs), '-w', '/build/builder',
+        '-e', 'HOME=/build', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
+        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image, 'python3', str(Path('/project/tools/build-support') / script), *args)
+
+
+def ensure_mac_sdk(output, inputs):
+    pin = PIN['mac_sdk']
+    target = output / 'driver-inputs' / pin['directory']
+    settings = target / 'SDKSettings.json'
+    if settings.is_file() and digest(settings) == pin['settings_sha256']:
+        return target
+    source = inputs / pin['directory']
+    if not (source / 'SDKSettings.json').is_file() or digest(source / 'SDKSettings.json') != pin['settings_sha256']:
+        sys.exit(f'Copy {pin["directory"]} from Xcode to {source}')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.sdk-') as tmp:
+        staged = Path(tmp) / target.name
+        shutil.copytree(source, staged, symlinks=True)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        staged.rename(target)
+    return target
+
+
+def display_abi_version():
+    apple = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
+    members = []
+    for key in ('display_reference', 'desktop_collection'):
+        pin = PIN[key]
+        member = next(m for m in apple['member'] if m['file'] == pin['member'] and m['source'] == pin['build'])
+        members.append((key, pin['build'], pin['member'], pin['sha256'], member['sha256']))
+    meta = {'container': PIN['container'], 'builder': PIN['builder'], 'members': members,
+            'tools': {name: digest(REPO / 'tools' / name) for name in (
+                'build-support/drivers.py', 'k27/k27_tree.py', 'k273/check-family-abi.py',
+                'k273/decompress-kernelcache.py')}}
+    return hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
+
+
+def ensure_display_abi(output, inputs, *, need_header=True, page_profile='mixed16k'):
+    suffix = profile_suffix(page_profile)
+    directory = output / 'driver-inputs'
+    directory.mkdir(exist_ok=True)
+    base_bin = directory / 'desktop_collection.bin'
+    ref_bin = directory / 'display_reference.bin'
+    header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    stamp = directory / f'.display-abi{suffix}.sha256'
+    key = display_abi_version()
+    if (stamp.is_file() and stamp.read_text() == key and base_bin.is_file()
+            and ref_bin.is_file() and (not need_header or header.is_file())):
+        return
+    ensure_mac_sdk(output, inputs)
+    checkout('builder', PIN['builder'], inputs, output / 'builder')
+    sources = json.loads((output / 'builder/configs/sources.lock.json').read_text())
+    checkout('lzfse', sources['sources']['lzfse'], inputs, directory / 'lzfse')
+    apple = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
+    fetch_python = inputs / '.venv/bin/python3'
+    py = str(fetch_python) if fetch_python.is_file() else sys.executable
+    for pin in [PIN['display_reference'], PIN['desktop_collection']]:
+        member = next(m for m in apple['member'] if m['file'] == pin['member'] and m['source'] == pin['build'])
+        relative = Path(pin['build']) / member['file']
+        local = inputs / 'apple' / relative
+        target = directory / 'apple' / relative
+        if local.is_file() and digest(local) == member['sha256']:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not (target.is_file() and digest(target) == member['sha256']):
+                shutil.copyfile(local, target)
+        else:
+            run(py, REPO / 'tools/fetch-inputs.py', 'fetch', '--cache', inputs / 'apple',
+                '--source', member['source'], '--only', member['file'])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(local, target)
+        if digest(target) != member['sha256']:
+            sys.exit(f'Wrong {member["file"]} digest. Supply the pinned input at {local}')
+    image = container_image()
+    profile_args = ['--page-profile', page_profile]
+    in_container(output, inputs, image, 'drivers.py', '--prepare-only', *profile_args)
+    stamp.write_text(key)
+
+
+# --- Firmware -----------------------------------------------------------------
+
+def firmware_version(memory_map, board_config, esp=False):
+    board_cfg = tomllib.loads(board_config.read_text())
+    fw_board = {
+        'spmi': board_cfg['spmi'],
+        'input': board_cfg['input'],
+        'boot': board_cfg.get('boot', {}),
+        'product_name': board_cfg['adt']['product']['string']['product-name'],
+        'esp': esp,
+    }
+    size = digest(memory_map)
+    version = hashlib.sha256(json.dumps([size, esp, PIN['container'], fw_board], sort_keys=True).encode())
+    files = ['pins/firmware.lock.toml', 'boards/muyu/muyu.dts',
+             'tools/firmware/fw-prepare-diagnostic.py', 'tools/firmware/fw-stage-profile.py', 'tools/boot/boot-stage-darwin.py',
+             'tools/firmware/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
+             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/muyu-memory.py',
+             'tools/muyu_memory_dynamic.py']
+    files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/muyu').iterdir()
+                    if p.is_file() and p.suffix in ('.c', '.h', '.inc', '.inf', '.patch'))
+    files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
+                                                 'DarwinBundle.c', 'DarwinBundle.h')]
+    files += ['boot/darwin/muyu/' + name for name in ('MuyuMemoryFdt.h', 'MuyuMemoryFdt.c', 'MuyuBoardReserved.h',
+                                                      'MuyuMemoryHandoff.h', 'MuyuMemoryHandoff.c',
+                                                      'MuyuCore.h', 'MuyuCore.c')]
+    files += ['boot/guard/boot_guard.h', 'boot/guard/nvram_layout.h', 'boot/guard/trial_boot.h']
+    files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/boot-manager').iterdir()
+                    if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch'))
+    files += ['firmware/boot-manager/generated/PickerAssets.h']
+    files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
+    if esp:
+        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Muyu.h', 'drivers/soc/ufs/SmmuTakeover.h',
+                  'drivers/common/smmu/SmmuAsid.h']
+        files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/ufs-loader').iterdir()
+                        if p.is_file() and p.suffix in ('.c', '.cpp', '.h', '.inf'))
+    for name in files:
+        version.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
+    return version.hexdigest()
+
+
+def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memory_map=None, esp=False):
+    src = output / 'firmware-inputs'
+    src.mkdir(parents=True, exist_ok=True)
+    with (src / 'build.lock').open('a') as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        variant = '-esp' if esp else ''
+        fd = output / f'muyu{variant}.fd'
+        version = firmware_version(memory_map, board_config, esp=esp)
+        stamp = fd.with_suffix('.inputs.sha256')
+        if fd.is_file() and stamp.is_file() and stamp.read_text() == version:
+            print(fd)
+            return
+        lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
+        uefi = inputs / 'git/uefi'
+        if not uefi.is_dir() or any(
+                subprocess.run(['git', '-C', uefi / tree['path'], 'cat-file', '-e', tree['commit'] + '^{commit}'],
+                               stderr=subprocess.DEVNULL).returncode for tree in lock['tree']):
+            uefi = src / 'uefi'
+            for tree in lock['tree']:
+                checkout('uefi/' + tree['path'], tree, inputs, uefi / tree['path'], objects_only=True)
+        unixnu = inputs / 'git/UniXNU'
+        if not unixnu.is_dir() or subprocess.run(
+                ['git', '-C', unixnu, 'cat-file', '-e', lock['unixnu']['commit'] + '^{commit}'],
+                stderr=subprocess.DEVNULL).returncode:
+            unixnu = src / 'unixnu'
+            checkout('UniXNU', lock['unixnu'], inputs, unixnu, objects_only=True)
+        build = output / f'firmware{variant}' / version
+        build.parent.mkdir(exist_ok=True)
+        if not build.exists():
+            with tempfile.TemporaryDirectory(dir=output) as preparation:
+                staged = Path(preparation) / 'source'
+                run(sys.executable, REPO / 'tools/firmware/fw-prepare-diagnostic.py', '--uefi', uefi,
+                    '--unixnu', unixnu, '--output', staged)
+                run(sys.executable, REPO / 'tools/boot/boot-stage-darwin.py', staged,
+                    '--board-config', board_config, '--memory-map', memory_map, '--esp-name', 'macos_esp')
+                if esp:
+                    run(sys.executable, REPO / 'tools/uefi-ufs-stage.py', '--tree', staged,
+                        '--esp-name', 'macos_esp', '--linux-rootfs-name', 'linux_rootfs')
+                staged.rename(build)
+        image = container_image()
+        jobs = build_jobs()
+        run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
+            '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '16g', '--cpus', jobs,
+            '-v', f'{build}:/build', '-v', f'{REPO}:/project:ro', '-w', '/build',
+            '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
+            'bash', '/project/tools/firmware/fw-compile-diagnostic.sh')
+        with tempfile.TemporaryDirectory(dir=output) as pub:
+            shutil.copyfile(build / 'Build/muyuPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd', Path(pub) / fd.name)
+            (Path(pub) / stamp.name).write_text(version)
+            stamp.unlink(missing_ok=True)
+            (Path(pub) / fd.name).replace(fd)
+            (Path(pub) / stamp.name).replace(stamp)
+        print(fd)
+
+
+# --- Kernel -------------------------------------------------------------------
+
+def profile_suffix(page_profile='mixed16k'):
+    if page_profile == '4k':
+        return ''
+    if page_profile == 'mixed16k':
+        return '-16k'
+    raise ValueError(f'Unknown page profile: {page_profile!r}')
+
+
+def has_profile_kernel_outputs(sources, page_profile):
+    suffix = profile_suffix(page_profile)
+    kdir = sources / f'out/k27{suffix}'
+    return any((
+        (kdir / 'kernel.macho').exists(),
+        (kdir / 'kernel.inputs.sha256').exists(),
+        (kdir / 'kernel.toolchain.sha256').exists(),
+        (sources / f'out/x12377/build/xnu/native{suffix}-obj').exists(),
+        (sources / f'out/x12377/build/xnu/hdrs{suffix}-obj').exists(),
+    ))
+
+
+def clean_profile_kernel_outputs(sources, page_profile):
+    suffix = profile_suffix(page_profile)
+    kdir = sources / f'out/k27{suffix}'
+    if suffix:
+        shutil.rmtree(kdir, ignore_errors=True)
+    elif kdir.is_dir():
+        for entry in kdir.iterdir():
+            if entry.name != 'xnu':
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+    for rel in (
+        f'out/x12377/build/xnu/hdrs{suffix}-obj',
+        f'out/x12377/build/xnu/hdrs{suffix}-sym',
+        f'out/x12377/build/xnu/hdrs{suffix}-dst',
+        f'out/x12377/build/xnu/native{suffix}-obj',
+        f'out/x12377/build/xnu/native{suffix}-sym',
+        f'out/x12377/build/xnu/native{suffix}-dst',
+        f'out/x12377/build/fakeroot-logs{suffix}',
+        f'out/x12377/fakeroot{suffix}',
+        f'out/x12377/un/build/platform-12377-arm64e{suffix}',
+        f'out/x12377/native-kexts{suffix}',
+        f'k27/build-native-rtc{suffix}.sh',
+        f'k27/build-native-cpu{suffix}.sh',
+    ):
+        target = sources / rel
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+    if suffix:
+        shutil.rmtree(sources / f'k27/x12377{suffix}', ignore_errors=True)
+
+
+def kernel_version(page_profile='mixed16k'):
+    if page_profile not in PAGE_PROFILES:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    root = REPO / 'kernel/patches/xnu-12377.121.6'
+    meta = {k: PIN[k] for k in ('builder', 'armcpu', 'container', 'cltools', 'kdk', 'sdk', 'mac17j_segments')}
+    meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
+    if page_profile != '4k':
+        meta['page_profile'] = page_profile
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    paths = [
+        REPO / 'pins/kernel.lock.toml',
+        root / 'series',
+        *sorted(root.rglob('*.patch')),
+        REPO / 'tools/build-support/kernel.py',
+        REPO / 'tools/build-support/kdk-headers.py',
+        REPO / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
+        REPO / 'tools/xnu-tree',
+        REPO / 'tools/project_identity.py',
+        REPO / 'VERSION',
+    ]
+    for path in paths:
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def kernel_toolchain_version(page_profile='mixed16k'):
+    if page_profile not in PAGE_PROFILES:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    meta = {k: PIN[k] for k in ('builder', 'armcpu', 'container', 'cltools', 'sdk', 'kdk')}
+    meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
+    meta['xnu'] = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']
+    if page_profile != '4k':
+        meta['page_profile'] = page_profile
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    for path in (
+        REPO / 'tools/build-support/kernel.py',
+        REPO / 'tools/build-support/kdk-headers.py',
+        REPO / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
+        *sorted((REPO / 'kernel/patches/xnu-12377.121.6/platform').glob('*.patch')),
+    ):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def build_kernel_fresh(output, inputs, *, replace=False, page_profile='mixed16k'):
+    suffix = profile_suffix(page_profile)
+    other_profile = 'mixed16k' if page_profile == '4k' else '4k'
+    kver = kernel_version(page_profile)
+    sdk = inputs / PIN['sdk']['directory']
+    if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['sdk']['settings_sha256']:
+        sys.exit(f'Copy the iPhoneOS 26.5 SDK from Xcode to {sdk}')
+    output.mkdir(parents=True, exist_ok=True)
+    sources = output / 'builder'
+    downloads = output / 'downloads'
+    if replace:
+        if has_profile_kernel_outputs(sources, other_profile):
+            other_suffix = profile_suffix(other_profile)
+            other_tool_stamp = sources / f'out/k27{other_suffix}/kernel.toolchain.sha256'
+            if not (other_tool_stamp.is_file()
+                    and other_tool_stamp.read_text().strip() == kernel_toolchain_version(other_profile)):
+                sys.exit(
+                    f'Cannot replace shared {sources} for {page_profile} while {other_profile} '
+                    f'outputs exist at {sources / f"out/k27{other_suffix}"}; use a separate --output directory'
+                )
+            clean_profile_kernel_outputs(sources, page_profile)
+        else:
+            for d in (sources, downloads):
+                shutil.rmtree(d, ignore_errors=True)
+    checkout('builder', PIN['builder'], inputs, sources)
+    lock = json.loads((sources / 'configs/env.lock.json').read_text())
+    recipes = sources / 'compat/xnu-linux'
+    tool_sources = json.loads((recipes / 'linux/sources.json').read_text())
+    for name in ('bootstrap_cmds-linux', 'cctools-port-linux'):
+        checkout(name, tool_sources[name], inputs, sources / 'toolchains/linux-sources' / name)
+    for name in ('refer-libdispatch', 'refer-libplatform', 'refer-AvailabilityVersions', 'ArmCpu', 'ArmDTPlatform'):
+        pin = dict(lock['git'][name])
+        if name == 'ArmCpu' and 'armcpu' in PIN:
+            pin.update(PIN['armcpu'])
+        checkout(name, pin, inputs, sources / pin['path'])
+
+    xnu = sources / 'out/k27/xnu'
+    reference = inputs / 'git/xnu'
+    if not (xnu / '.git').exists():
+        run(sys.executable, REPO / 'tools/xnu-tree', 'sync', xnu,
+            *(['--reference', reference] if reference.is_dir() else []))
+    original = sources / lock['git']['xnu']['path']
+    if not (original / 'osfmk').is_dir():
+        shutil.rmtree(original, ignore_errors=True)
+        run('git', 'clone', '-q', '--local', '--no-checkout', xnu, original)
+        run('git', '-C', original, 'checkout', '-q', '--detach', lock['git']['xnu']['commit'])
+    sdk_dst = sources / lock['toolchain']['sdk']
+    if not (sdk_dst / 'SDKSettings.json').is_file():
+        shutil.rmtree(sdk_dst, ignore_errors=True)
+        shutil.copytree(sdk, sdk_dst, symlinks=True)
+
+    downloads.mkdir(exist_ok=True)
+    for name in ('cltools', 'kdk'):
+        stage_file(PIN[name], inputs, downloads / PIN[name]['filename'])
+
+    image = container_image()
+    profile_args = ['--page-profile', page_profile]
+    in_container(output, inputs, image, 'kernel.py', *profile_args)
+    kdir = sources / f'out/k27{suffix}'
+    kdir.mkdir(parents=True, exist_ok=True)
+    (kdir / 'kernel.inputs.sha256').write_text(kver)
+    (kdir / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version(page_profile))
+    print(kdir / 'kernel.macho')
+
+
+def refresh_iig_mtimes(builder_dir, changed=()):
+    """Bump mtimes on pre-generated k27/iig headers in hdrs*-obj and native*-obj.
+
+    Prevents Linux installhdrs/incremental builds from trying to invoke macOS-only
+    IIG after resetting the XNU checkout when no .iig sources changed.
+    """
+    if any(Path(p).suffix.lower() == '.iig' for p in changed):
+        return 0
+    iig_root = builder_dir / 'k27/iig'
+    xnu_obj_root = builder_dir / 'out/x12377/build/xnu'
+    if not iig_root.is_dir() or not xnu_obj_root.is_dir():
+        return 0
+    obj_dirs = [
+        d for d in xnu_obj_root.iterdir()
+        if d.is_dir() and (d.name.startswith('hdrs') or d.name.startswith('native')) and d.name.endswith('-obj')
+    ]
+    if not obj_dirs:
+        return 0
+    touched = 0
+    for source in iig_root.rglob('*'):
+        if not source.is_file():
+            continue
+        rel = source.relative_to(iig_root)
+        for obj_dir in obj_dirs:
+            target = obj_dir / rel
+            if target.is_file():
+                os.utime(target, None)
+                touched += 1
+    return touched
+
+
+def ensure_kernel(output, inputs, page_profile='mixed16k'):
+    suffix = profile_suffix(page_profile)
+    other_profile = 'mixed16k' if page_profile == '4k' else '4k'
+    kdir = output / f'builder/out/k27{suffix}'
+    kernel = kdir / 'kernel.macho'
+    stamp = kdir / 'kernel.inputs.sha256'
+    kver = kernel_version(page_profile)
+    tool_ver = kernel_toolchain_version(page_profile)
+    tool_stamp = kdir / 'kernel.toolchain.sha256'
+    if (output / 'builder').exists() and (
+            not tool_stamp.is_file() or tool_stamp.read_text().strip() != tool_ver):
+        # Platform patches modify staged sources. Start from the pinned checkouts.
+        build_kernel_fresh(output, inputs, replace=True, page_profile=page_profile)
+        return
+    if kernel.is_file() and stamp.is_file() and stamp.read_text().strip() == kver:
+        print(kernel)
+        return
+    tree = output / 'builder/out/k27/xnu'
+    obj = output / f'builder/out/x12377/build/xnu/native{suffix}-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
+    if not (kernel.is_file() and (tree / '.git').exists() and obj.is_file()):
+        build_kernel_fresh(output, inputs, page_profile=page_profile)
+        return
+    git = ['git', '-C', str(tree)]
+    reference = inputs / 'git/xnu'
+    if not reference.is_dir():
+        reference = output / 'builder/out/x12377/xnu-m'
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        donor = Path(staging) / 'xnu'
+        run(sys.executable, REPO / 'tools/xnu-tree', 'sync', donor, '--reference', reference)
+        run(*git, 'fetch', '-q', str(donor), 'HEAD')
+        changed = subprocess.check_output([*git, 'diff', '--name-only', 'HEAD', 'FETCH_HEAD'], text=True).splitlines()
+        if changed:
+            run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
+            refresh_iig_mtimes(output / 'builder', changed)
+    flags = ['--incremental']
+    if (any(Path(p).suffix.lower() in ('.h', '.hpp') for p in changed)
+            or (not changed and has_profile_kernel_outputs(output / 'builder', other_profile))):
+        flags.append('--refresh-headers')
+    if page_profile != '4k':
+        flags += ['--page-profile', page_profile]
+    image = container_image()
+    in_container(output, inputs, image, 'kernel.py', *flags)
+    stamp.write_text(kver)
+    tool_stamp.write_text(tool_ver)
+    print(kernel)
+
+
+# --- Collection ---------------------------------------------------------------
+
+REQUIRED_VENDOR = ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn')
+KEXT_MODULES = (
+    'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
+    'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput', 'MuyuKeyboard',
+    'MuyuBacklight', 'Sm8750Policy', 'MuyuDevProxy', 'ErhaiBootMailbox', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
+    'MuyuAdspCore', 'MuyuCdsp', 'MuyuSensors', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost', 'MuyuAudioBackend',
+    'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi',
+    'PianoWifiEthernet', 'PianoAirLink', 'Sm8750Bluetooth',
+)
+VPU_FW_SIZE = 2331336
+VPU_FW_SHA256 = '900bd7ff545789b8a0c4cac214a842dfa16071f51bcdc286c12a1d520a7540e9'
+DEFAULT_ESP_BLOCKS = 262144
+DEFAULT_ESP_FIRST_LBA = 18690048
+
+
+def _validate_kext_base(value):
+    if not value or value.startswith('-') or any(ch.isspace() for ch in value):
+        raise argparse.ArgumentTypeError('REV must be a non-empty Git revision not starting with "-"')
+    return value
+
+
+def parse_fast_kext_names(values):
+    """Parse repeatable/comma-separated kext names against KEXT_MODULES."""
+    names = []
+    known = set(KEXT_MODULES)
+    for item in values or ():
+        for part in item.split(','):
+            name = part.strip()
+            if not name:
+                continue
+            if name not in known:
+                raise ValueError(f'Unknown kext name {name!r}; known: {", ".join(KEXT_MODULES)}')
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def detect_kext_fast_targets(*, kext_base=None, kext_names=None):
+    """Return (ordered_kext_list, scope_desc) for --kext-fast."""
+    explicit = parse_fast_kext_names(kext_names)
+    if explicit:
+        return explicit, f'explicit kext(s): {", ".join(explicit)}'
+
+    checker = runpy.run_path(str(REPO / 'tools/checks/check-kext-compile.py'))
+    changed_files, scope_desc = checker['collect_changed_paths'](REPO, kext_base=kext_base, kext_ref=None)
+    affected = set(checker['map_paths_to_kexts'](changed_files))
+
+    for raw in changed_files:
+        norm = raw.replace('\\', '/').lstrip('./')
+        if norm in ('boards/muyu/gop.toml', 'tools/build-support/dpu_board.py'):
+            affected.update(('PianoDpu', 'NativeGopDisplay'))
+        elif (norm.startswith(('userland/metal/backend/', 'userland/metal/driver/', 'userland/metal/mesa/'))
+              or norm in ('userland/metal/build-macos.py', 'userland/metal/shader_abi.h',
+                          'drivers/soc/gpu/gpu_abi.h')):
+            # A cached kernel collection may predate the Turnip interface used
+            # by a new bundle. Rebuild the kernel peer of a driver change.
+            affected.add('MuyuGpu')
+        elif norm == 'boards/muyu/board.toml':
+            affected.update((
+                'PianoDpu', 'NativeGopDisplay', 'PianoInput', 'MuyuBacklight',
+                'MuyuAudioBackend', 'PianoDwc3', 'PianoUsbHost', 'PianoWifi',
+                'PianoWifiEthernet', 'PianoAirLink', 'Sm8750Bluetooth',
+            ))
+        elif norm == 'tools/k27/NativeKextGlue.cpp':
+            affected.update(m for m in KEXT_MODULES if m != 'PianoUsbHostStackA2')
+        elif norm.startswith('tools/k27/kext/') and norm.endswith('.json'):
+            candidate = Path(norm).stem
+            if candidate in KEXT_MODULES:
+                affected.add(candidate)
+
+    ordered = [name for name in KEXT_MODULES if name in affected]
+    return ordered, scope_desc
+
+
+def _container_to_host_build_path(output, raw_path):
+    text = str(raw_path)
+    if text == '/build':
+        return output
+    if text.startswith('/build/'):
+        return output / text[len('/build/'):]
+    return Path(text)
+
+
+def _verify_cached_kexts(output, *, page_profile='mixed16k', persistent=False, rebuild_kexts=()):
+    """Verify kernel.macho, XNU compile recipes, and unmodified cached kext objects exist in output."""
+    suffix = profile_suffix(page_profile)
+    kernel = output / f'builder/out/k27{suffix}/kernel.macho'
+    if not kernel.is_file():
+        sys.exit(f'Missing cached kernel.macho for --kext-fast: {kernel} (run a full tools/build first)')
+    recipe_dir = output / f'builder/out/x12377/build/xnu/native{suffix}-obj/DEVELOPMENT_ARM64_BCM2837'
+    for rel in ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json', 'bsd/DEVELOPMENT/bsd_init.o.json'):
+        if not (recipe_dir / rel).is_file():
+            sys.exit(f'Missing XNU compile recipe for --kext-fast: {recipe_dir / rel}')
+    if not ((output / 'builder/.git').exists() and (output / 'builder/scripts/fileset_kc.py').is_file()):
+        sys.exit(f'Missing staged builder tree in {output / "builder"} (run a full tools/build first)')
+
+    rebuild_set = set(rebuild_kexts)
+    for name in KEXT_MODULES:
+        if name in rebuild_set:
+            continue
+        kext_root = output / (f'persistent-kexts{suffix}' if persistent and name == 'NativeUfs' else f'native-kexts{suffix}')
+        desc_path = kext_root / f'{name}.json'
+        if not desc_path.is_file():
+            sys.exit(f'Missing cached kext descriptor for {name}: {desc_path} (run full build or pass --kext-name {name})')
+        desc = json.loads(desc_path.read_text())
+        if 'objects' in desc:
+            objects_json = _container_to_host_build_path(output, desc['objects'])
+            if not objects_json.is_file():
+                sys.exit(f'Missing cached objects.json for {name}: {objects_json}')
+            obj_paths = json.loads(objects_json.read_text())
+            if not obj_paths:
+                sys.exit(f'Empty objects.json for cached kext {name}: {objects_json}')
+            for item in obj_paths:
+                obj_file = _container_to_host_build_path(output, item)
+                if not obj_file.is_file():
+                    sys.exit(f'Missing cached object {obj_file} for {name} (pass --kext-name {name})')
+
+
+def stage_vendor_inputs(output, inputs):
+    """Stage required and optional vendor firmware blobs into <output>/driver-inputs/vendor."""
+    for fw_name in REQUIRED_VENDOR:
+        fw_src = inputs / 'vendor' / fw_name
+        if not fw_src.is_file():
+            sys.exit(f'Missing vendor firmware: {fw_src}')
+        fw_dst = output / 'driver-inputs/vendor' / fw_name
+        fw_dst.parent.mkdir(parents=True, exist_ok=True)
+        if not fw_dst.is_file() or digest(fw_dst) != digest(fw_src):
+            shutil.copyfile(fw_src, fw_dst)
+    acf = inputs / 'vendor/aw882xx_acf.bin'
+    staged = output / 'driver-inputs/vendor/aw882xx_acf.bin'
+    if acf.is_file():
+        shutil.copyfile(acf, staged)
+    else:
+        staged.unlink(missing_ok=True)
+    vfw = inputs / 'vendor/vpu30_2v.mbn'
+    vfw_dst = output / 'driver-inputs/vendor/vpu30_2v.mbn'
+    if vfw.is_file():
+        vfw_dst.parent.mkdir(parents=True, exist_ok=True)
+        if not vfw_dst.is_file() or vfw_dst.read_bytes() != vfw.read_bytes():
+            shutil.copyfile(vfw, vfw_dst)
+    else:
+        vfw_dst.unlink(missing_ok=True)
+    return vfw_dst, staged
+
+
+def mvp_drivers_version(vendor, persistent=False, page_profile='mixed16k'):
+    key_data = [persistent, PIN['container'], PIN['mac_sdk']]
+    if page_profile != '4k':
+        key_data.append(page_profile)
+    state = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode())
+    state.update((REPO / 'tools/build-support/drivers.py').read_bytes())
+    state.update((REPO / 'tools/build-support/keyboard_bridge.py').read_bytes())
+    state.update(kernel_version(page_profile).encode())
+    state.update((REPO / 'tools/build-support/dpu_board.py').read_bytes())
+    for name in REQUIRED_VENDOR:
+        state.update(name.encode() + b'\0' + digest(vendor / name).encode())
+    state.update(display_abi_version().encode())
+    for folder in ('tools/k27', 'drivers/common', 'drivers/soc/ufs', 'drivers/soc/display', 'drivers/soc/frametrace',
+                   'drivers/soc/thermal', 'drivers/soc/gpu', 'drivers/soc/video', 'drivers/soc/power', 'drivers/soc/adsp', 'drivers/soc/cdsp', 'drivers/soc/usb', 'drivers/soc/wifi', 'drivers/soc/bluetooth',
+                   'drivers/board/muyu/touch', 'drivers/board/muyu/keyboard', 'drivers/board/muyu/input', 'drivers/board/muyu/backlight',
+                   'drivers/board/muyu/audio', 'drivers/board/muyu/sensors', 'boards/muyu', 'userland/gop-shot'):
+        root = REPO / folder
+        if root.is_dir():
+            for path in sorted(p for p in root.rglob('*') if p.is_file() and not {'tests', '__pycache__'}.intersection(p.relative_to(root).parts)):
+                state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def keyboard_selection_changed(output, page_profile, bridge):
+    # Both KC profiles share the native keyboard object list. Never reuse an
+    # explicitly embedded image when the next invocation omits the argument.
+    objects = output / ('native-kexts' + profile_suffix(page_profile)) / 'MuyuKeyboard/objects.json'
+    embedded = objects.is_file() and any(Path(p).name == 'KeyboardBridge.o' for p in json.loads(objects.read_text()))
+    return embedded != (bridge is not None)
+
+
+def keyboard_build_args(bridge):
+    return {} if bridge is None else {'keyboard_bridge':bridge}
+
+
+def collection(output, inputs, persistent=False, page_profile='mixed16k', keyboard_bridge=None):
+    ensure_kernel(output, inputs, page_profile=page_profile)
+    ensure_mac_sdk(output, inputs)
+    vfw_dst, staged = stage_vendor_inputs(output, inputs)
+    ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
+    image = container_image()
+    dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent, page_profile=page_profile)
+    if vfw_dst.is_file():
+        dver = hashlib.sha256(dver.encode() + vfw_dst.read_bytes()).hexdigest()
+    if staged.is_file():
+        dver = hashlib.sha256(dver.encode() + staged.read_bytes() +
+                              (REPO / 'tools/muyu-audio-acf.py').read_bytes()).hexdigest()
+    suffix = profile_suffix(page_profile)
+    kexts_dir = f'persistent-kexts{suffix}' if persistent else f'native-kexts{suffix}'
+    profile_args = ['--page-profile', page_profile]
+    dstamp = output / kexts_dir / 'mvp.sha256'
+    if keyboard_bridge is not None:
+        dver = hashlib.sha256(dver.encode() + b'O81:' + digest(keyboard_bridge).encode()).hexdigest()
+    if not (dstamp.is_file() and dstamp.read_text() == dver) or keyboard_selection_changed(output, page_profile, keyboard_bridge):
+        in_container(output, inputs, image, 'drivers.py', '--mvp-rw' if persistent else '--mvp-ro', *profile_args,
+                     **keyboard_build_args(keyboard_bridge))
+        dstamp.parent.mkdir(parents=True, exist_ok=True)
+        dstamp.write_text(dver)
+    mode = ['--persistent-data'] if persistent else []
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+
+
+def collection_kext_fast(output, inputs, *, persistent=False, page_profile='mixed16k', kext_base=None, kext_names=None,
+                         keyboard_bridge=None):
+    """Recompile only affected kext(s) against cached kernel.macho and relink the kernel collection."""
+    selected, scope_desc = detect_kext_fast_targets(kext_base=kext_base, kext_names=kext_names)
+    if 'MuyuKeyboard' not in selected and keyboard_selection_changed(output, page_profile, keyboard_bridge):
+        selected.append('MuyuKeyboard')
+        scope_desc += ', changed O81 bridge selection'
+    _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=selected)
+    ensure_mac_sdk(output, inputs)
+    stage_vendor_inputs(output, inputs)
+    suffix = profile_suffix(page_profile)
+    base_bin = output / 'driver-inputs/desktop_collection.bin'
+    ref_bin = output / 'driver-inputs/display_reference.bin'
+    abi_header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    if not (base_bin.is_file() and ref_bin.is_file() and abi_header.is_file()):
+        ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
+
+    kdir = output / f'builder/out/k27{suffix}'
+    kstamp = kdir / 'kernel.inputs.sha256'
+    if not (kstamp.is_file() and kstamp.read_text().strip() == kernel_version(page_profile)):
+        print(
+            f'note: --kext-fast reusing cached {kdir / "kernel.macho"} '
+            '(kernel.inputs.sha256 differs from HEAD; kernel.macho is not rebuilt)',
+            file=sys.stderr,
+        )
+
+    image = container_image()
+    profile_args = ['--page-profile', page_profile]
+    if selected:
+        print(f'kext-fast: rebuilding {len(selected)} kext(s) ({scope_desc}): {", ".join(selected)}')
+        kext_args = [f'--kext={name}' for name in selected]
+        in_container(output, inputs, image, 'drivers.py',
+                     '--mvp-rw' if persistent else '--mvp-ro', *profile_args, *kext_args,
+                     **(keyboard_build_args(keyboard_bridge) if 'MuyuKeyboard' in selected else {}))
+    else:
+        print(f'kext-fast: 0 kext(s) affected ({scope_desc}); reusing all cached kext objects')
+    mode = ['--persistent-data'] if persistent else []
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+    return selected, scope_desc
+
+
+def collection_kernel_fast(output, inputs, *, persistent=False, page_profile='mixed16k', keyboard_bridge=None):
+    """Incrementally recompile XNU kernel in Docker, reuse already-built kexts, and relink the KC."""
+    if keyboard_selection_changed(output, page_profile, keyboard_bridge):
+        sys.exit('O81 bridge selection changed; rebuild MuyuKeyboard with --kext-fast first')
+    _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=())
+    ensure_kernel(output, inputs, page_profile=page_profile)
+    ensure_mac_sdk(output, inputs)
+    stage_vendor_inputs(output, inputs)
+    suffix = profile_suffix(page_profile)
+    base_bin = output / 'driver-inputs/desktop_collection.bin'
+    ref_bin = output / 'driver-inputs/display_reference.bin'
+    abi_header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    if not (base_bin.is_file() and ref_bin.is_file() and abi_header.is_file()):
+        ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
+
+    image = container_image()
+    profile_args = ['--page-profile', page_profile]
+    mode = ['--persistent-data'] if persistent else []
+    print(f'kernel-fast: incremental XNU kernel rebuilt; reusing cached kexts for {page_profile} KC relink')
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+
+
+def pack_esp_image(output, inputs, bundle_path, esp_out, *, blocks=DEFAULT_ESP_BLOCKS, first_lba=DEFAULT_ESP_FIRST_LBA):
+    """Build a 4 KiB-sector FAT32 -c 2 ESP image containing BOOT.BIN and optional vpu30_2v.mbn."""
+    vpu_args = []
+    vfw = output / 'driver-inputs/vendor/vpu30_2v.mbn'
+    if not vfw.is_file() and inputs is not None:
+        vfw = inputs / 'vendor/vpu30_2v.mbn'
+    if vfw.is_file():
+        if vfw.stat().st_size != VPU_FW_SIZE or digest(vfw) != VPU_FW_SHA256:
+            sys.exit(f'Unexpected video firmware pin for {vfw}')
+        vpu_args = ['--vpu-fw', str(vfw)]
+    else:
+        print(f'note: {vfw} absent; packing {esp_out.name} without EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn',
+              file=sys.stderr)
+    esp_out.parent.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, '-B', REPO / 'tools/esp-image', bundle_path, esp_out,
+        '--blocks', str(blocks), '--first-lba', str(first_lba), *vpu_args)
+    return esp_out
+
+
+# --- Boot Image ---------------------------------------------------------------
+
+BOOT_ARG = re.compile(r'-?[A-Za-z0-9_.-]+(=[!#-&(-~]+)?')
+VM_COMPRESSION_LIMIT_4K = 655360  # 2.5 GiB at 4 KiB pages (matches UniXNU-sheng 163840@16K on 12 GB RAM)
+VM_COMPRESSION_LIMIT_16K = 163840  # 2.5 GiB at 16 KiB pages
+PAGE_PROFILES = ('4k', 'mixed16k')
+GOLDEN_BOOT_RECIPE = REPO / 'boards/muyu/Sample.plist'
+APPLE_COMMON_NVRAM_GUID = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
+
+
+def load_boot_recipe(spec):
+    """Load a boot-args recipe from Sample.plist ('golden' or .plist) or legacy TOML."""
+    import plistlib
+    path = GOLDEN_BOOT_RECIPE if str(spec) == 'golden' else Path(spec)
+    if path.suffix.lower() == '.plist':
+        plist_data = plistlib.loads(path.read_bytes())
+        raw_ba = (
+            plist_data.get('NVRAM', {})
+            .get('Add', {})
+            .get(APPLE_COMMON_NVRAM_GUID, {})
+            .get('boot-args')
+        )
+        if not isinstance(raw_ba, str) or not raw_ba.strip():
+            raise ValueError(f'{path}: invalid NVRAM.Add.{APPLE_COMMON_NVRAM_GUID}.boot-args')
+        tokens = raw_ba.split()
+        if not all(BOOT_ARG.fullmatch(t) for t in tokens):
+            raise ValueError(f'{path}: invalid token in boot-args')
+        return {'path': path, 'tokens': tuple(tokens), 'reset_after': 0}
+    data = tomllib.loads(path.read_text(encoding='utf-8'))
+    tokens = data.get('baseline', {}).get('tokens')
+    if not isinstance(tokens, list) or not tokens or not all(isinstance(t, str) and BOOT_ARG.fullmatch(t) for t in tokens):
+        raise ValueError(f'{path}: invalid [baseline].tokens')
+    meta = data.get('recipe', {})
+    return {'path': path, 'tokens': tuple(tokens), 'reset_after': meta.get('reset_after')}
+
+
+def warn_explicit_compression_limit(page_profile, boot_args):
+    if page_profile != 'mixed16k':
+        return
+    for token in boot_args:
+        name, sep, raw = token.partition('=')
+        if name == 'vm_compression_limit' and sep and raw.isdecimal():
+            pages = int(raw)
+            gib = pages * 16384 / (1024 ** 3)
+            print(
+                f'note: mixed16k keeps explicit {token} ({gib:.2f} GiB at 16 KiB pages; '
+                f'if converted from 4 KiB pages, divide by 4 -> {pages // 4})',
+                file=sys.stderr,
+            )
+
+
+def merge_boot_args(args, extra):
+    tokens = []
+    index = {}
+    for token in (*args.split(), *extra):
+        name = token.split('=', 1)[0]
+        at = index.get(name)
+        if at is None:
+            index[name] = len(tokens)
+            tokens.append(token)
+        else:
+            tokens[at] = token
+    return ' '.join(tokens)
+
+
+def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='mixed16k', project_image=False, boot_recipe=None):
+    """Assemble default kernel boot-args with explicit --boot-arg overrides taking precedence."""
+    if page_profile == '4k':
+        vm_limit = VM_COMPRESSION_LIMIT_4K
+    elif page_profile == 'mixed16k':
+        vm_limit = VM_COMPRESSION_LIMIT_16K
+    else:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    if seeded:
+        data_args = ('data-persist=2 data-store-flatten=1' if persistent
+                     else 'data-persist=0 data-volatile-mib=3072 data-volatile-reserve-mib=512')
+        args = (f'sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
+                f'vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 '
+                f'native-ufs-root=1 offline-apfs-load=1 {data_args} rootauth=0 union-hide-lower=1 '
+                'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd '
+                'acm_fastsim=1 native-gop-display-builtin=1 panic_on_crash_disabled=1 '
+                'ca-triple-buffer=1 ca-free-wakeup=1 native-gop-display-120=1')
+    else:
+        args = (f'sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
+                f'vm_compression_limit={vm_limit} native-ufs-root=1')
+    if reset_after:
+        args += f' piano-reset-after={reset_after}'
+    # Daily uses NativeGopDisplay and PianoDpu defaults. Keep explicit
+    # bringup settings and apply recipe/CLI overrides after this step.
+    if seeded:
+        args += ' piano-dpu=2 piano-dpu-flip=4 piano-wifi-iova=1'
+    if profile == 'daily':
+        omit = {'-v', 'rootauth=0', 'acm_fastsim=1', 'panic_on_crash_disabled=1',
+                'native-gop-display-builtin=1', 'native-gop-display-120=1',
+                'piano-dpu=2', 'piano-dpu-flip=4'}
+        args = ' '.join(t for t in args.split() if t not in omit and not t.startswith('piano-reset-after='))
+    recipe_tokens = ()
+    if boot_recipe is not None:
+        recipe = boot_recipe if isinstance(boot_recipe, dict) else load_boot_recipe(boot_recipe)
+        recipe_tokens = recipe['tokens']
+    extra = (*recipe_tokens, *boot_args, 'project-image=1') if project_image else (*recipe_tokens, *boot_args)
+    return merge_boot_args(args, extra)
+
+
+def repo_git_head():
+    try:
+        return subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return 'unknown'
+
+
+def _manifest_input_record(path, *, repo_relative=False):
+    resolved = path.resolve()
+    if repo_relative and resolved.is_relative_to(REPO):
+        recorded_path = resolved.relative_to(REPO).as_posix()
+    else:
+        recorded_path = str(resolved)
+    return {'path': recorded_path, 'sha256': digest(resolved)}
+
+
+def _memory_map_dram_metadata(memory_map):
+    """Return (dram_size, dram_gib) computed from memory-map JSON banks, or (None, None)."""
+    try:
+        record = json.loads(Path(memory_map).read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None
+    banks = record.get('banks') if isinstance(record, dict) else None
+    if not isinstance(banks, list) or not banks:
+        return None, None
+    total = 0
+    for entry in banks:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            return None, None
+        start, end = entry
+        if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
+            return None, None
+        if end <= start:
+            return None, None
+        total += end - start
+    if total <= 0:
+        return None, None
+    gib = total // (1 << 30) if total % (1 << 30) == 0 else None
+    return total, gib
+
+
+def write_bundle_manifest(output, *, memory_map, dtb_path, boot_recipe=None, retroactive=False,
+                          artifacts=None, esp_images=(), memory_mode=None):
+    """Write <output>/bundle-manifest.json recording inputs, git HEAD, and output artifact digests."""
+    output = output.resolve()
+    golden_path = (
+        boot_recipe['path'] if isinstance(boot_recipe, dict) else
+        (Path(boot_recipe) if boot_recipe is not None and str(boot_recipe) != 'golden' else GOLDEN_BOOT_RECIPE)
+    )
+    if artifacts is None:
+        candidates = (
+            'BOOT.BIN',
+            'BOOT-16k.BIN',
+            'muyu-esp.fd',
+            'muyu.fd',
+            'boot-esp-persistent.img',
+            'boot-esp.img',
+            'boot-persistent.img',
+            'boot.img',
+            'boot-esp-16k-persistent.img',
+            'boot-16k-persistent.img',
+        )
+        artifact_names = [name for name in candidates if (output / name).is_file()]
+    else:
+        artifact_names = list(artifacts)
+
+    resolved_esp = []
+    if esp_images:
+        for item in esp_images:
+            p = Path(item)
+            candidate = (p if p.is_absolute() else (output / p)).resolve()
+            if not candidate.is_file():
+                sys.exit(f'Missing ESP image for manifest: {candidate}')
+            if not candidate.is_relative_to(output):
+                sys.exit(f'ESP image must reside inside output directory {output}: {candidate}')
+            rel = candidate.relative_to(output).as_posix()
+            if rel not in artifact_names and rel not in resolved_esp:
+                resolved_esp.append(rel)
+    elif retroactive:
+        found_esp = sorted(p.name for p in output.glob('esp-*.img') if p.is_file())
+        if len(found_esp) == 1:
+            resolved_esp.append(found_esp[0])
+        elif len(found_esp) > 1:
+            sys.exit(
+                f'Multiple esp-*.img files in {output} ({", ".join(found_esp)}); '
+                'specify --esp-image explicitly'
+            )
+
+    artifact_records = []
+    seen = set()
+    for name in [*artifact_names, *resolved_esp]:
+        if name in seen:
+            continue
+        seen.add(name)
+        target = output / name
+        if not target.is_file():
+            sys.exit(f'Missing artifact for manifest: {target}')
+        artifact_records.append({'filename': name, 'sha256': digest(target)})
+
+    resolved_memory_mode = memory_mode if memory_mode is not None else ('static' if retroactive else 'universal-staging')
+    dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+    manifest = {
+        'schema_version': 1,
+        'git_head': repo_git_head(),
+        'retroactive': bool(retroactive),
+        'memory_mode': resolved_memory_mode,
+        'memory_map': _manifest_input_record(memory_map),
+        'stock_dtb': _manifest_input_record(dtb_path),
+        'boot_args_golden': _manifest_input_record(golden_path, repo_relative=True),
+        'artifacts': artifact_records,
+    }
+    if dram_size is not None:
+        manifest['dram_size'] = dram_size
+    if dram_gib is not None:
+        manifest['dram_gib'] = dram_gib
+    manifest_path = output / 'bundle-manifest.json'
+    with tempfile.NamedTemporaryFile('w', dir=output, prefix='.bundle-manifest-', suffix='.json',
+                                     encoding='utf-8', delete=False) as tmp:
+        json.dump(manifest, tmp, indent=2)
+        tmp.write('\n')
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(manifest_path)
+    return manifest_path
+
+
+def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
+    """Offline check mirroring DarwinLoader.c: bundle /chosen window must match FDT/loader window."""
+    dyn = runpy.run_path(str(REPO / 'tools/muyu_memory_dynamic.py'))
+    mem = runpy.run_path(str(REPO / 'tools/muyu-memory.py'))
+    board_rsv = mem['board_reserved']()
+    try:
+        # Match DarwinLoader.c / MuyuMemoryFdt.c default: apply 12 GiB top 1 MiB guard on 12 GiB DDR only.
+        _, expected_layout, _ = dyn['extract_from_fdt'](
+            dtb_path.read_bytes(),
+            board_dts=None,
+            board_reserved=board_rsv,
+            sku_top_reserve='auto',
+        )
+    except dyn['PreInjectedFdtError']:
+        # Pre-ABL stock DTB lacks injected DDR/HLOS topology; fall back to the verified memory map JSON
+        # with the same 'auto' 12 GiB guard policy used by the loader.
+        _, expected_layout = dyn['load_json_layout'](
+            memory_map,
+            board_dts=None,
+            board_reserved=board_rsv,
+            sku_top_reserve='auto',
+        )
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'DTB memory layout validation failed for {dtb_path}: {exc}') from exc
+    try:
+        return dyn['verify_boot_bundle_memory'](bundle_path.read_bytes(), expected_layout)
+    except dyn['LayoutMismatchError'] as exc:
+        raise SystemExit(f'{bundle_path}: {exc}') from exc
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'{bundle_path}: {exc}') from exc
+
+
+def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
+              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='mixed16k',
+              project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
+              allow_live_fdt=False, write_manifest=True, model_identity=None, root_model=None, display_gamut=None,
+              memory_mode=None):
+    if (data_seed is None) != (trust_cache is None):
+        raise ValueError('--data-seed and --trust-cache must be supplied together')
+    if project_image is not None and (data_seed is None or trust_cache is None):
+        raise ValueError('--project-image requires --data-seed and --trust-cache')
+    if project_trustcache is not None and project_image is None:
+        raise ValueError('--project-trustcache requires --project-image')
+    if (root_image is None) != (trust_inventory is None):
+        raise ValueError('--root-image and --trust-inventory must be supplied together')
+    if project_image is not None and (root_image is None or trust_inventory is None):
+        raise ValueError('--project-image requires --root-image and --trust-inventory')
+    dyn = runpy.run_path(str(REPO / 'tools/muyu_memory_dynamic.py'))
+    try:
+        dyn['validate_pack_dtb'](dtb_path.read_bytes())
+    except dyn['LiveFdtError'] as exc:
+        if not allow_live_fdt:
+            raise SystemExit(
+                f'ERROR: {dtb_path}: {exc} (pass --allow-live-fdt to override)'
+            ) from exc
+        print(
+            f'WARNING: --allow-live-fdt enabled; packing live FDT {dtb_path}: {exc}',
+            file=sys.stderr,
+        )
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'ERROR: Invalid --dtb {dtb_path}: {exc}') from exc
+    directory = output / 'boot-inputs'
+    directory.mkdir(exist_ok=True)
+    deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
+    dtc_stamp = directory / 'tools/.dtc-inputs.sha256'
+    dtc_key = PIN['dtc']['sha256'] + PIN['libfdt']['sha256']
+    if not (dtc_stamp.is_file() and dtc_stamp.read_text() == dtc_key and (directory / 'tools/usr/bin/dtc').is_file()):
+        shutil.rmtree(directory / 'tools', ignore_errors=True)
+        for key in ('dtc', 'libfdt'):
+            deb = directory / PIN[key]['filename']
+            stage_file(PIN[key], inputs, deb)
+            deb_extract(deb, directory / 'tools')
+        dtc_stamp.write_text(dtc_key)
+    shutil.copyfile(dtb_path, directory / 'muyu-abl.dtb')
+
+    firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
+    config = firmware_lock['muyu']
+    console = config['ramoops_base'] + config['console_offset']
+    page_suffix = profile_suffix(page_profile)
+    suffix = '-persistent' if persistent else ''
+    variant = '-esp' if esp else ''
+    filename = f'boot{variant}{page_suffix}{suffix}.img'
+    bundle_name = f'BOOT{page_suffix}.BIN'
+
+    command = ['python3', '/project/tools/boot/boot-build-kc.py',
+               '--kc', f'/build/kernelcollection{page_suffix}{suffix}.bin',
+               '--fd', f'/build/muyu{variant}.fd',
+               '--dtb', '/build/boot-inputs/muyu-abl.dtb',
+               '--adt-tools', '/project/tools/k27/adt',
+               '--abl-splash-region',
+               '--memory-map', '/target-memory.json',
+               '--output', f'/boot-output/{filename}']
+    if esp:
+        command += ['--esp-bundle', f'/boot-output/{bundle_name}']
+    mounts = ['-v', f'{memory_map.resolve()}:/target-memory.json:ro']
+    if data_seed and trust_cache:
+        mounts += ['-v', f'{data_seed.resolve()}:/data-seed:ro',
+                   '-v', f'{trust_cache.resolve()}:/trust-cache:ro']
+        command += ['--data-seed', '/data-seed', '--trust-cache', '/trust-cache']
+    if project_image is not None:
+        mounts += ['-v', f'{project_image.resolve()}:/project-image:ro']
+        command += ['--project-image', '/project-image']
+    if project_trustcache is not None:
+        mounts += ['-v', f'{project_trustcache.resolve()}:/project-trustcache:ro']
+        command += ['--project-trustcache', '/project-trustcache']
+    if root_image is not None and trust_inventory is not None:
+        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
+                   '-v', f'{trust_inventory.resolve()}:/trust-inventory.json:ro']
+        command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory.json']
+    args = build_boot_args(
+        console,
+        config['console_size'],
+        reset_after=reset_after,
+        persistent=persistent,
+        seeded=bool(data_seed and trust_cache),
+        boot_args=boot_args, profile=profile, page_profile=page_profile,
+        project_image=project_image is not None,
+        boot_recipe=boot_recipe,
+    )
+    command += ['--boot-args', args]
+
+    image = container_image()
+    jobs = build_jobs()
+    revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
+    with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
+        stage = Path(folder)
+        if model_identity is not None or root_model is not None or display_gamut is not None:
+            ident_mod = runpy.run_path(str(REPO / 'tools/muyu-identity.py'))
+            chosen_id, rendered_board = ident_mod['render_board_toml'](
+                REPO / 'boards/muyu/board.toml',
+                REPO / 'boards/muyu/identities.toml',
+                model_identity,
+                root_model=root_model,
+                display_gamut=display_gamut,
+            )
+            board_override = stage / 'board-identity.toml'
+            board_override.write_text(rendered_board, encoding='utf-8')
+            mounts += ['-v', f'{board_override.resolve()}:/board-identity.toml:ro']
+            command += ['--board-config', '/board-identity.toml']
+            print(f'model-identity={chosen_id} (root_model={root_model or "preset"}, display_gamut={display_gamut or "preset"})')
+        run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
+            '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '16g', '--cpus', jobs,
+            '-v', f'{output}:/build:ro', '-v', f'{stage}:/boot-output', '-v', f'{REPO}:/project:ro', *mounts,
+            '-w', '/build', '-e', 'HOME=/build',
+            '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
+            '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu',
+            '-e', f'PROJECT_REVISION={revision}', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+            image, *command)
+        verify_target = (stage / bundle_name) if esp else (stage / filename)
+        verify_packed_boot_memory(verify_target, dtb_path, memory_map)
+        (stage / filename).replace(output / filename)
+        produced = []
+        if esp:
+            (stage / bundle_name).replace(output / bundle_name)
+            print(output / bundle_name)
+            produced.append(bundle_name)
+        fd_name = f'muyu{variant}.fd'
+        if (output / fd_name).is_file():
+            produced.append(fd_name)
+        produced.append(filename)
+    print(output / filename)
+    if write_manifest:
+        manifest_path = write_bundle_manifest(
+            output,
+            memory_map=memory_map,
+            dtb_path=dtb_path,
+            boot_recipe=boot_recipe,
+            retroactive=False,
+            artifacts=produced,
+            memory_mode=memory_mode,
+        )
+        print(manifest_path)
+    return produced
+
+
+# --- Native Metal V2 ----------------------------------------------------------
+
+
+def native_metal_v2(output, inputs, page_profile='mixed16k', codesign_pagesize=None):
+    if sys.platform != 'darwin':
+        raise SystemExit('native-metal-v2 target currently requires a macOS host with Xcode/Clang')
+    if codesign_pagesize is None:
+        codesign_pagesize = 16384 if page_profile == 'mixed16k' else 4096
+    lock = tomllib.loads((REPO / 'pins/native-metal-v2.lock.toml').read_text())
+    pac = lock['pac_rewrite']
+    if digest(REPO / pac['local_copy']) != pac['sha256']:
+        sys.exit('NativeMetal PAC rewrite digest mismatch')
+    nm_git = inputs / 'git/NativeMetal'
+    mesa_git = inputs / 'git/mesa-nativemetal'
+    sdk = inputs / 'MacOSX26.5.sdk'
+    for req in (nm_git, mesa_git, sdk):
+        if not req.exists():
+            raise SystemExit(f'Missing required input for native-metal-v2: {req}')
+
+    mesa_patch_dir = REPO / 'userland/native-metal-v2/mesa-patches'
+    mesa_patches = lock['mesa'].get('patches', [])
+    h = hashlib.sha256()
+    h.update(f'codesign_pagesize={codesign_pagesize}\0'.encode())
+    for p in [REPO / 'pins/native-metal-v2.lock.toml', REPO / 'tools/build-native-metal-v2.py',
+              REPO / 'userland/native-metal-v2/rust-pac-rewrite.py',
+              *sorted((REPO / 'userland/native-metal-v2/patches').glob('*')),
+              *(sorted(mesa_patch_dir.glob('*')) if mesa_patch_dir.is_dir() else [])]:
+        if p.is_file():
+            h.update(p.relative_to(REPO).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+    key = h.hexdigest()
+
+    mh = hashlib.sha256()
+    mh.update(lock['mesa']['commit'].encode() + b'\0')
+    for patch_rel in mesa_patches:
+        p = REPO / patch_rel
+        mh.update(patch_rel.encode() + b'\0' + p.read_bytes() + b'\0')
+    mesa_patch_key = mh.hexdigest()
+
+    bundle_out = output / 'graphics/NativeAdrenoMetalV2.bundle'
+    stamp = output / 'native-metal-v2.inputs.sha256'
+    if stamp.is_file() and stamp.read_text() == key and (bundle_out / 'Contents/MacOS/NativeAdrenoMetalV2').is_file():
+        return bundle_out
+
+    nmv2_work = output / 'nmv2-work'
+    src_checkout = nmv2_work / 'src'
+    shutil.rmtree(src_checkout, ignore_errors=True)
+    nmv2_work.mkdir(parents=True, exist_ok=True)
+    run('git', 'clone', '--no-checkout', str(nm_git), str(src_checkout))
+    run('git', '-C', str(src_checkout), 'checkout', '-f', lock['nativemetal']['commit'])
+    for patch_rel in lock['nativemetal'].get('patches', []):
+        run('git', '-C', str(src_checkout), 'apply', str(REPO / patch_rel))
+
+    mesa_checkout = nmv2_work / 'mesa-src'
+    mesa_stamp = nmv2_work / 'mesa-patches.sha256'
+    mesa_cloned = False
+    if not (mesa_checkout / 'meson.build').is_file():
+        shutil.rmtree(mesa_checkout, ignore_errors=True)
+        run('git', 'clone', '--no-checkout', str(mesa_git), str(mesa_checkout))
+        run('git', '-C', str(mesa_checkout), 'checkout', '-f', lock['mesa']['commit'])
+        mesa_cloned = True
+    if mesa_cloned or not mesa_stamp.is_file() or mesa_stamp.read_text() != mesa_patch_key:
+        if not mesa_cloned:
+            run('git', '-C', str(mesa_checkout), 'checkout', '-f', lock['mesa']['commit'])
+        for patch_rel in mesa_patches:
+            run('git', '-C', str(mesa_checkout), 'apply', str(REPO / patch_rel))
+        mesa_build = nmv2_work / 'mesa-arm64e'
+        if mesa_build.is_dir():
+            for lib_rel in ('src/freedreno/ir3/libfreedreno_ir3.a',
+                            'src/freedreno/common/libfreedreno_common.a',
+                            'src/compiler/nir/libnir.a'):
+                lib_path = mesa_build / lib_rel
+                if lib_path.is_file():
+                    lib_path.unlink()
+        mesa_stamp.write_text(mesa_patch_key)
+
+    venv_dir = output / '.venv'
+    if not (venv_dir / 'bin/python3').is_file():
+        py_ok = subprocess.run([sys.executable, '-c', 'import mako, yaml, packaging'], capture_output=True).returncode == 0
+        if not py_ok:
+            py_base = shutil.which('python3.11', path='/opt/homebrew/opt/python@3.11/bin:' + os.environ.get('PATH', '')) or sys.executable
+            run(py_base, '-m', 'venv', str(venv_dir))
+            run(str(venv_dir / 'bin/pip'), 'install', '--quiet', 'mako', 'pyyaml', 'packaging')
+
+    cmd = [
+        sys.executable, str(REPO / 'tools/build-native-metal-v2.py'),
+        '--src', str(src_checkout),
+        '--mesa-src', str(mesa_checkout),
+        '--out', str(output / 'graphics'),
+        '--work-dir', str(nmv2_work),
+        '--sdk', str(sdk),
+        '--pac-rewrite', str(REPO / lock['pac_rewrite']['local_copy']),
+        '--codesign-pagesize', str(codesign_pagesize),
+    ]
+    if (venv_dir / 'bin/python3').is_file():
+        cmd += ['--venv-bin', str(venv_dir / 'bin')]
+    run(*cmd)
+    stamp.write_text(key)
+    return bundle_out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('target', nargs='?',
+                        choices=['image', 'firmware', 'kernel', 'collection', 'boot', 'native-metal-v2', 't1', 'manifest'])
+    parser.add_argument('--output', type=Path, required=True, help='external build directory')
+    parser.add_argument('--inputs', type=Path, help='local Apple inputs and caches')
+    parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
+    parser.add_argument('--memory-mode', choices=('universal-staging', 'static'), default=None,
+                        help='memory_mode recorded in bundle-manifest.json (default: universal-staging for fresh builds, static for retroactive)')
+    parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
+    parser.add_argument('--write-manifest', action='store_true',
+                        help='write <output>/bundle-manifest.json for an existing build directory')
+    parser.add_argument('--retroactive', dest='retroactive', action='store_true', default=None,
+                        help='mark bundle-manifest.json as retroactive (default for manifest/--write-manifest)')
+    parser.add_argument('--no-retroactive', dest='retroactive', action='store_false',
+                        help='mark bundle-manifest.json as non-retroactive')
+    parser.add_argument('--esp-image', action='append', default=[],
+                        help='ESP image filename/path inside --output to record in bundle-manifest.json')
+    parser.add_argument('--allow-live-fdt', action='store_true',
+                        help='allow packing an ABL-injected live FDT as --dtb (emits a warning)')
+    parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
+                        help='daily removes diagnostic defaults and automatic reset (unverified on device)')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='mixed16k',
+                        help='CPU page translation profile (default: mixed16k)')
+    parser.add_argument('--reset-after', type=int, default=None, help='auto-reset timeout in seconds (default: 60, or recipe value)')
+    parser.add_argument('--persistent-data', action='store_true')
+    parser.add_argument('--esp', action='store_true', help='build UfsEspDxe UEFI + separate EFI/DARWIN/BOOT.BIN')
+    parser.add_argument('--data-seed', type=Path)
+    parser.add_argument('--project-image', type=Path,
+                        help='optional packed DBRDISK1 project image (requires --data-seed, --trust-cache, --root-image, --trust-inventory)')
+    parser.add_argument('--project-trustcache', type=Path,
+                        help='optional standalone v2 trustcache verified against /image/Project/ inventory slices')
+    parser.add_argument('--root-image', type=Path,
+                        help='assembled OS/SystemOS root image for image/trust_gate.py verification')
+    parser.add_argument('--trust-inventory', type=Path,
+                        help='trust_gate.py inventory JSON matching root, data seed, and optional project image')
+    parser.add_argument('--trust-cache', type=Path)
+    parser.add_argument('--boot-recipe', help="boot-args recipe plist/TOML path or 'golden' (boards/muyu/Sample.plist)")
+    parser.add_argument('--model-identity', help="ADT model identity preset from boards/muyu/identities.toml (e.g. Mac17,11, Mac16,1, Mac17,9)")
+    parser.add_argument('--root-model', help='override ADT root device-tree model property (used with pack_boot)')
+    parser.add_argument('--display-gamut', choices=('P3', 'sRGB', 'Rec2020'), help='override ADT /product artwork-display-gamut')
+    parser.add_argument('--boot-arg', action='append', default=[])
+    parser.add_argument('--codesign-pagesize', type=int, choices=(4096, 16384), default=None,
+                        help='with native-metal-v2, override codesign --pagesize (default: 16384 for mixed16k, 4096 for 4k)')
+    parser.add_argument('--kernel-fast', action='store_true',
+                        help='incrementally recompile XNU kernel in Docker, reuse already-built kexts, relink KC, and repack boot/ESP')
+    parser.add_argument('--kext-fast', action='store_true',
+                        help='incrementally recompile affected kext(s) against cached kernel.macho, relink KC, repack boot/ESP, and run pr-check --preflash')
+    parser.add_argument('--kext-base', metavar='REV', type=_validate_kext_base, default=None,
+                        help='with --kext-fast, diff REV..HEAD to detect affected kext(s)')
+    parser.add_argument('--kext-name', action='append', default=None,
+                        help='with --kext-fast, explicitly rebuild named kext(s) (repeatable or comma-separated)')
+    parser.add_argument('--esp-blocks', type=int, default=DEFAULT_ESP_BLOCKS,
+                        help=f'with --kext-fast --esp, FAT32 ESP block count (default: {DEFAULT_ESP_BLOCKS})')
+    parser.add_argument('--esp-first-lba', type=int, default=DEFAULT_ESP_FIRST_LBA,
+                        help=f'with --kext-fast --esp, FAT32 ESP first LBA (default: {DEFAULT_ESP_FIRST_LBA})')
+    parser.add_argument('--skip-preflash-check', action='store_true',
+                        help='with --kext-fast boot, skip trailing tools/pr-check --preflash')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--keyboard-bridge', type=Path, metavar='FILE',
+                        help='embed a private pinned O81 bridge image, inactive without the separate boot opt-in')
+    parser.add_argument('--check-only', action='store_true')
+    args = parser.parse_args()
+
+    manifest_only = args.write_manifest or args.target == 'manifest'
+    if args.kernel_fast and args.kext_fast:
+        parser.error('--kernel-fast and --kext-fast are mutually exclusive')
+    if (args.kext_fast or args.kernel_fast) and args.target is None and not manifest_only:
+        args.target = 'boot'
+    if not manifest_only and args.target is None:
+        parser.error('target is required unless --write-manifest is specified')
+    if args.kernel_fast and args.target not in ('boot', 'collection'):
+        parser.error('--kernel-fast only supports targets boot and collection')
+    if args.kext_fast and args.target not in ('boot', 'collection'):
+        parser.error('--kext-fast only supports targets boot and collection')
+    if (args.kext_base is not None or args.kext_name is not None) and not args.kext_fast:
+        parser.error('--kext-base and --kext-name require --kext-fast')
+    if (args.kext_fast or args.kernel_fast) and args.esp and len(args.esp_image) > 1:
+        parser.error('--kext-fast/--kernel-fast --esp accepts at most one --esp-image path')
+    if not manifest_only and args.inputs is None:
+        parser.error('--inputs is required')
+    if args.keyboard_bridge is not None:
+        if manifest_only or args.target not in ('collection','boot'):
+            parser.error('--keyboard-bridge requires a collection or boot build')
+        try:
+            runpy.run_path(str(REPO/'tools/build-support/keyboard_bridge.py'))['checked_image'](args.keyboard_bridge)
+        except (OSError, ValueError):
+            parser.error('expected a matching O81 MCU_Upgrade.bin')
+
+    boot_recipe = None
+    if args.boot_recipe:
+        try:
+            boot_recipe = load_boot_recipe(args.boot_recipe)
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as err:
+            parser.error(str(err))
+    reset_after = (
+        args.reset_after
+        if args.reset_after is not None
+        else (boot_recipe['reset_after'] if boot_recipe and boot_recipe.get('reset_after') is not None else 60)
+    )
+
+    if (args.data_seed is None) != (args.trust_cache is None):
+        parser.error('--data-seed and --trust-cache must be supplied together')
+    if args.project_image is not None and args.target != 'boot':
+        parser.error('--project-image is only valid with target boot')
+    if args.project_image is not None and (args.data_seed is None or args.trust_cache is None):
+        parser.error('--project-image requires --data-seed and --trust-cache')
+    if args.project_trustcache is not None and args.project_image is None:
+        parser.error('--project-trustcache requires --project-image')
+    if (args.root_image is None) != (args.trust_inventory is None):
+        parser.error('--root-image and --trust-inventory must be supplied together')
+    if args.trust_inventory is not None and args.data_seed is None:
+        parser.error('--trust-inventory requires --data-seed')
+    for token in args.boot_arg:
+        if not BOOT_ARG.fullmatch(token):
+            parser.error(f'Invalid --boot-arg {token!r}')
+
+    output = args.output.resolve()
+    if output.is_relative_to(REPO):
+        parser.error('Build outside the source repository')
+    inputs = args.inputs.resolve() if args.inputs is not None else None
+    if manifest_only:
+        if not output.is_dir():
+            parser.error(f'Missing output directory: {output}')
+        if args.memory_map is not None:
+            memory_map = args.memory_map.resolve()
+        elif inputs is not None:
+            memory_map = (inputs / 'muyu-memory.json').resolve()
+        else:
+            parser.error('--memory-map or --inputs is required to write manifest')
+        if args.dtb is not None:
+            dtb_path = args.dtb.resolve()
+        elif (output / 'inputs/muyu-stock-abl.dtb').is_file():
+            dtb_path = (output / 'inputs/muyu-stock-abl.dtb').resolve()
+        elif inputs is not None:
+            dtb_path = (inputs / 'muyu-stock-dtb.dtb').resolve()
+        else:
+            parser.error('--dtb or --inputs is required to write manifest')
+        if not memory_map.is_file():
+            parser.error(f'Missing memory map: {memory_map}')
+        if not dtb_path.is_file():
+            parser.error(f'Missing stock ABL DTB: {dtb_path}')
+        retro = True if args.retroactive is None else args.retroactive
+        manifest_path = write_bundle_manifest(
+            output,
+            memory_map=memory_map,
+            dtb_path=dtb_path,
+            boot_recipe=boot_recipe,
+            retroactive=retro,
+            esp_images=args.esp_image,
+            memory_mode=args.memory_mode,
+        )
+        print(manifest_path)
+        return
+    memory_map = (args.memory_map or (inputs / 'muyu-memory.json')).resolve()
+    dtb_path = (args.dtb or (inputs / 'muyu-stock-dtb.dtb')).resolve()
+    effective_memory_mode = args.memory_mode or 'universal-staging'
+    if args.target in ('firmware', 'boot') and args.memory_map is None:
+        dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+        gib_desc = f'{dram_gib} GiB' if dram_gib is not None else (
+            f'{dram_size} B' if dram_size is not None else 'unknown DRAM size'
+        )
+        print(
+            f'WARNING: --memory-map not supplied; defaulting to {memory_map} ({gib_desc}, '
+            f'memory_mode={effective_memory_mode}). Pass --memory-map explicitly to avoid wrong-SKU defaults.',
+            file=sys.stderr,
+        )
+
+    if args.target == 'image':
+        print(container_image())
+        return
+    warn_explicit_compression_limit(
+        args.page_profile,
+        (*((boot_recipe or {}).get('tokens', ())), *args.boot_arg),
+    )
+    if args.dry_run or args.check_only:
+        preview = build_boot_args(0xA7000000, 0x100000, reset_after=reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile, project_image=args.project_image is not None, boot_recipe=boot_recipe)
+        page_suffix = profile_suffix(args.page_profile)
+        kexts_kind = 'persistent-kexts' if args.persistent_data else 'native-kexts'
+        kc_suffix = f'{page_suffix}-persistent' if args.persistent_data else page_suffix
+        print(f'plan target={args.target} output={output}')
+        print(f'page-profile={args.page_profile}')
+        if args.keyboard_bridge is not None:
+            print('keyboard-bridge=O81-V209 (private input checked)')
+        if args.target in ('firmware', 'boot'):
+            dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+            gib_label = str(dram_gib) if dram_gib is not None else 'unknown'
+            print(f'memory-map={memory_map} dram-gib={gib_label} dram-size={dram_size if dram_size is not None else "unknown"} memory-mode={effective_memory_mode}')
+        if args.kernel_fast:
+            if keyboard_selection_changed(output, args.page_profile, args.keyboard_bridge):
+                parser.error('O81 bridge selection changed; rebuild MuyuKeyboard with --kext-fast first')
+            print(f'kernel-fast=true page-profile={args.page_profile} kexts=reuse')
+        if args.kext_fast:
+            try:
+                selected_kexts, scope_desc = detect_kext_fast_targets(
+                    kext_base=args.kext_base,
+                    kext_names=args.kext_name,
+                )
+                if ('MuyuKeyboard' not in selected_kexts and
+                        keyboard_selection_changed(output, args.page_profile, args.keyboard_bridge)):
+                    selected_kexts.append('MuyuKeyboard')
+            except (ValueError, subprocess.CalledProcessError) as err:
+                parser.error(str(err))
+            print(f'kext-fast=true scope={scope_desc} rebuild={",".join(selected_kexts) or "none"}')
+        print(
+            f'paths kernel=builder/out/k27{page_suffix}/kernel.macho '
+            f'obj=builder/out/x12377/build/xnu/native{page_suffix}-obj '
+            f'kexts={kexts_kind}{page_suffix} '
+            f'kc=kernelcollection{kc_suffix}.bin'
+        )
+        if args.project_image is not None:
+            print(f'project-image={args.project_image.resolve()}')
+        print(f'boot-args-bytes={len(preview.encode("ascii"))} budget=4095')
+        print(preview)
+        return
+    if args.target in ('firmware', 'boot') and not memory_map.is_file():
+        parser.error(f'Missing memory map: {memory_map}')
+    if args.target == 'boot' and not dtb_path.is_file():
+        parser.error(f'Missing stock ABL DTB: {dtb_path}')
+    if args.project_image is not None:
+        if not args.project_image.is_file():
+            parser.error(f'Missing project image: {args.project_image}')
+        if args.root_image is None or args.trust_inventory is None:
+            parser.error('--project-image requires --root-image and --trust-inventory for trust_gate.py verification')
+        if not args.root_image.is_file():
+            parser.error(f'Missing root image: {args.root_image}')
+        if not args.trust_inventory.is_file():
+            parser.error(f'Missing trust inventory: {args.trust_inventory}')
+    if args.project_trustcache is not None and not args.project_trustcache.is_file():
+        parser.error(f'Missing project trustcache: {args.project_trustcache}')
+
+    esp_out = None
+    if (args.kext_fast or args.kernel_fast) and args.esp and args.target == 'boot':
+        if args.esp_image:
+            raw_esp = Path(args.esp_image[0])
+            esp_out = (raw_esp if raw_esp.is_absolute() else (output / raw_esp)).resolve()
+            if not esp_out.is_relative_to(output):
+                parser.error(f'--esp-image must reside inside --output {output}: {esp_out}')
+        else:
+            mode_tag = 'kernel-fast' if args.kernel_fast else 'kext-fast'
+            esp_out = output / f'esp-c2{profile_suffix(args.page_profile)}-{mode_tag}.img'
+
+    if args.target in ('firmware', 'boot'):
+        dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+        gib_label = str(dram_gib) if dram_gib is not None else 'unknown'
+        print(f'memory-map={memory_map} dram-gib={gib_label} memory-mode={effective_memory_mode}')
+    if args.target == 'firmware':
+        firmware(output, inputs, memory_map=memory_map, esp=args.esp)
+    elif args.target == 'native-metal-v2':
+        native_metal_v2(output, inputs, page_profile=args.page_profile, codesign_pagesize=args.codesign_pagesize)
+    elif args.target == 'kernel':
+        ensure_kernel(output, inputs, page_profile=args.page_profile)
+    elif args.target == 't1':
+        ensure_kernel(output, inputs, page_profile=args.page_profile)
+        ensure_mac_sdk(output, inputs)
+        profile_args = ['--page-profile', args.page_profile]
+        in_container(output, inputs, container_image(), 'drivers.py', '--t1', *profile_args)
+    elif args.target == 'collection':
+        if args.kernel_fast:
+            collection_kernel_fast(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge,
+                                   page_profile=args.page_profile)
+        elif args.kext_fast:
+            try:
+                collection_kext_fast(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge,
+                                     page_profile=args.page_profile,
+                                     kext_base=args.kext_base, kext_names=args.kext_name)
+            except ValueError as err:
+                parser.error(str(err))
+        else:
+            collection(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge, page_profile=args.page_profile)
+    elif args.target == 'boot':
+        if args.kernel_fast or args.kext_fast:
+            if args.kernel_fast:
+                collection_kernel_fast(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge,
+                                       page_profile=args.page_profile)
+            else:
+                try:
+                    collection_kext_fast(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge,
+                                         page_profile=args.page_profile,
+                                         kext_base=args.kext_base, kext_names=args.kext_name)
+                except ValueError as err:
+                    parser.error(str(err))
+            firmware(output, inputs, memory_map=memory_map, esp=args.esp)
+            produced = pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
+                                 persistent=args.persistent_data, data_seed=args.data_seed,
+                                 trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
+                                 profile=args.profile, page_profile=args.page_profile,
+                                 project_image=args.project_image, project_trustcache=args.project_trustcache,
+                                 root_image=args.root_image, trust_inventory=args.trust_inventory,
+                                 boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
+                                 write_manifest=False, model_identity=args.model_identity,
+                                 root_model=args.root_model, display_gamut=args.display_gamut,
+                                 memory_mode=effective_memory_mode)
+            esp_images = []
+            if args.esp:
+                bundle_path = output / f'BOOT{profile_suffix(args.page_profile)}.BIN'
+                pack_esp_image(output, inputs, bundle_path, esp_out,
+                               blocks=args.esp_blocks, first_lba=args.esp_first_lba)
+                esp_images.append(esp_out)
+            manifest_path = write_bundle_manifest(
+                output,
+                memory_map=memory_map,
+                dtb_path=dtb_path,
+                boot_recipe=boot_recipe,
+                retroactive=False,
+                artifacts=produced,
+                esp_images=esp_images,
+                memory_mode=effective_memory_mode,
+            )
+            print(manifest_path)
+            if not args.skip_preflash_check:
+                run(sys.executable, '-B', REPO / 'tools/pr-check', '--preflash', '--preflash-dir', output)
+        else:
+            collection(output, inputs, persistent=args.persistent_data, keyboard_bridge=args.keyboard_bridge, page_profile=args.page_profile)
+            firmware(output, inputs, memory_map=memory_map, esp=args.esp)
+            pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
+                      persistent=args.persistent_data, data_seed=args.data_seed,
+                      trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
+                      profile=args.profile, page_profile=args.page_profile,
+                      project_image=args.project_image, project_trustcache=args.project_trustcache,
+                      root_image=args.root_image, trust_inventory=args.trust_inventory,
+                      boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
+                      model_identity=args.model_identity, root_model=args.root_model,
+                      display_gamut=args.display_gamut, memory_mode=effective_memory_mode)
+
+
+if __name__ == '__main__':
+    main()

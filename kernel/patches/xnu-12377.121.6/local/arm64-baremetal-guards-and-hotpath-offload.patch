@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 09:31:49 +0800
+Subject: [PATCH] arm64: tighten veil/0051 guard, cache diag boot-args, and
+ offload telemetry
+
+- Gate veil/0051 vnode_rele_dead_past_zero under XNU_VM_GUEST ||
+  XNU_OWNER_UNION_SYSTEMOS (evaluating values, not merely defined()).
+- Cache exec-log, mount-log, and union-hide-lower boot-args on first
+  read so execve/proc_exit/statfs avoid linear scans of boot-args.
+- Gate droidvm/0019 timer_resync_deadlines() past-deadline diagnostics
+  under virt_pc_sample_period != 0.
+- Turn OFF pure telemetry bits 6/7/8 (CS_NATIVE4K_STATS,
+  WORK_INTERVAL_STATS, TIMEBASE_TRAP_COUNT) in MUYU_KFEAT_DEFAULT
+  (0x01FFu -> 0x003Fu); still opt-in via muyu-kfeat.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f195511..9bd252b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -477,6 +477,22 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+ 
+ extern uint32_t muyu_kfeat_mask;
+ 
++int virt_exec_log_level(void);
++
++int
++virt_exec_log_level(void)
++{
++	static int cached = -1;
++	int val = os_atomic_load(&cached, relaxed);
++	if (__improbable(val < 0)) {
++		int parsed = 0;
++		PE_parse_boot_argn("exec-log", &parsed, sizeof(parsed));
++		val = parsed < 0 ? 0 : parsed;
++		os_atomic_store(&cached, val, relaxed);
++	}
++	return val;
++}
++
+ #if CONFIG_THREAD_GROUPS
+ static const char *
+ native_connectivity_tg_exec_name(const char *path)
+@@ -2812,13 +2828,8 @@ cleanup_rosetta_fp:
+ 
+ 	/* UniXNU virt boards: exec-log=1 reports every image activation on the console. */
+ 	{
+-		static int exec_log = -1;
+-		if (exec_log < 0) {
+-			int value = 0;
+-			PE_parse_boot_argn("exec-log", &value, sizeof(value));
+-			exec_log = value;
+-		}
+-		if (exec_log) {
++		extern int virt_exec_log_level(void);
++		if (__improbable(virt_exec_log_level() != 0)) {
+ 			printf("exec: pid %d %s\n", proc_getpid(p), p->p_comm);
+ 		}
+ 	}
+@@ -3043,8 +3054,8 @@ exec_activate_image(struct image_params *imgp)
+ 
+ 	/* UniXNU virt boards: exec-log=2 also reports the start of every activation (an exec that never returns) */
+ 	{
+-		int value = 0;
+-		if (PE_parse_boot_argn("exec-log", &value, sizeof(value)) && value >= 2) {
++		extern int virt_exec_log_level(void);
++		if (__improbable(virt_exec_log_level() >= 2)) {
+ 			printf("exec-begin: pid %d %s path %s\n", proc_getpid(current_proc()), current_proc()->p_comm, excpath);
+ 		}
+ 	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6e740c2..8ec915b 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2363,8 +2363,8 @@ proc_exit(proc_t p)
+ 	exitval = p->p_xstat;
+ 	/* UniXNU virt boards: exec-log=1 also reports every exit with its wait status. */
+ 	{
+-		int exec_log = 0;
+-		if (PE_parse_boot_argn("exec-log", &exec_log, sizeof(exec_log)) && exec_log) {
++		extern int virt_exec_log_level(void);
++		if (__improbable(virt_exec_log_level() != 0)) {
+ 			os_reason_t reason = p->p_exit_reason;
+ 			if (reason != OS_REASON_NULL) {
+ 				char *desc = exit_reason_get_string_desc(reason);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 9cec12f..c4c57a9 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -2661,7 +2661,7 @@ vnode_rele_ext(vnode_t vp, int fmode, int dont_reenter)
+ }
+ 
+ 
+-#if defined(XNU_VM_GUEST)   /* the piano's k27, VM and native alike: the union root, not the VM */
++#if (defined(XNU_VM_GUEST) && XNU_VM_GUEST) || (defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS)
+ uint32_t vnode_rele_dead_past_zero;
+ #endif
+ 
+@@ -2681,7 +2681,7 @@ vnode_rele_internal(vnode_t vp, int fmode, int dont_reenter, int locked)
+ #endif
+ 	/* Enable atomic ops on v_usecount without the vnode lock */
+ 	old_usecount = os_atomic_dec_orig(&vp->v_usecount, relaxed);
+-#if defined(XNU_VM_GUEST)
++#if (defined(XNU_VM_GUEST) && XNU_VM_GUEST) || (defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS)
+ 	if (old_usecount < 1 && vp->v_type == VBAD) {
+ 		/*
+ 		 * A reclaimed vnode a child still names as its parent across mounts: the union of the SystemOS
+@@ -7673,6 +7673,36 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
+ 	return 0;
+ }
+ 
++int virt_mount_log_enabled(void);
++
++int
++virt_mount_log_enabled(void)
++{
++	static int cached = -1;
++	int val = os_atomic_load(&cached, relaxed);
++	if (__improbable(val < 0)) {
++		uint32_t parsed = 0;
++		val = (PE_parse_boot_argn("mount-log", &parsed, sizeof(parsed)) && parsed != 0) ? 1 : 0;
++		os_atomic_store(&cached, val, relaxed);
++	}
++	return val;
++}
++
++int virt_union_hide_lower_enabled(void);
++
++int
++virt_union_hide_lower_enabled(void)
++{
++	static int cached = -1;
++	int val = os_atomic_load(&cached, relaxed);
++	if (__improbable(val < 0)) {
++		uint32_t parsed = 0;
++		val = (PE_parse_boot_argn("union-hide-lower", &parsed, sizeof(parsed)) && parsed != 0) ? 1 : 0;
++		os_atomic_store(&cached, val, relaxed);
++	}
++	return val;
++}
++
+ int
+ mount_list_add(mount_t mp)
+ {
+@@ -7689,8 +7719,7 @@ mount_list_add(mount_t mp)
+ 	mount_list_unlock();
+ 
+ 	/* Bring-up diagnostic (boot-arg mount-log=1): CoreServices' FileIDTree aborts on two volumes with the same device id. */
+-	uint32_t virt_mount_log = 0;
+-	if (PE_parse_boot_argn("mount-log", &virt_mount_log, sizeof(virt_mount_log)) && virt_mount_log) {
++	if (__improbable(virt_mount_log_enabled())) {
+ 		printf("mount-log: %s on %s from %s fsid %#x %#x\n", mp->mnt_vfsstat.f_fstypename, mp->mnt_vfsstat.f_mntonname,
+ 		    mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fsid.val[0], mp->mnt_vfsstat.f_fsid.val[1]);
+ 	}
+@@ -13540,11 +13569,10 @@ vnode_isappendonly(vnode_t vp)
+ mount_t
+ virt_union_top(mount_t mp)
+ {
+-	uint32_t enabled = 0;
+ 	vnode_t rvp = NULLVP;
+ 	mount_t top = mp;
+ 
+-	if (mp == NULL || !PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
++	if (mp == NULL || !virt_union_hide_lower_enabled()) {
+ 		return mp;
+ 	}
+ 	if (VFS_ROOT(mp, &rvp, vfs_context_current()) == 0) {
+@@ -13564,12 +13592,11 @@ virt_union_top(mount_t mp)
+ uint32_t
+ virt_union_visflags(mount_t mp)
+ {
+-	uint32_t enabled = 0;
+ 	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 	vnode_t covered = mp->mnt_vnodecovered;
+ 
+ 	if (covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL && (covered->v_mount->mnt_flag & MNT_ROOTFS) &&
+-	    PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) && enabled) {
++	    virt_union_hide_lower_enabled()) {
+ 		flags |= MNT_ROOTFS;
+ 	}
+ 	return flags;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index f81553b..890f374 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3727,14 +3727,16 @@ extern uint32_t virt_union_visflags(mount_t mp);
+  * device id equals the boot volume's. Here Preboot is an empty directory of the root volume, not a mount: statfs64 reports it missing
+  * (boot-arg union-hide-lower=1), which that code skips.
+  */
++extern int virt_union_hide_lower_enabled(void);
++extern int virt_mount_log_enabled(void);
++
+ static bool
+ virt_preboot_hidden(vnode_t vp)
+ {
+-	uint32_t enabled = 0;
+ 	char path[128];
+ 	int length = sizeof(path);
+ 
+-	if (!PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
++	if (!virt_union_hide_lower_enabled()) {
+ 		return false;
+ 	}
+ 	if (vn_getpath(vp, path, &length) != 0) {
+@@ -3862,8 +3864,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	strlcpy(&sfs->f_mntfromname[0], &vsfs->f_mntfromname[0], MAXPATHLEN);
+ 
+ 	/* Bring-up diagnostic (boot-arg mount-log=1): the fsid a process sees; see virt-mount-log.patch. */
+-	uint32_t virt_mount_log = 0;
+-	if (PE_parse_boot_argn("mount-log", &virt_mount_log, sizeof(virt_mount_log)) && virt_mount_log) {
++	if (__improbable(virt_mount_log_enabled())) {
+ 		printf("mount-log: statfs64 pid %d %s: %s fsid %#x %#x flags %#x ext %#x subtype %u\n", proc_selfpid(), proc_best_name(current_proc()),
+ 		    vsfs->f_mntonname, vsfs->f_fsid.val[0], vsfs->f_fsid.val[1], sfs->f_flags, sfs->f_flags_ext, sfs->f_fssubtype);
+ 	}
+@@ -4011,11 +4012,10 @@ struct getfsstat_struct {
+ static bool
+ virt_union_lower_hidden(mount_t mp, vfs_context_t ctx)
+ {
+-	uint32_t enabled = 0;
+ 	vnode_t rvp = NULLVP;
+ 	bool hidden = false;
+ 
+-	if (!PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
++	if (!virt_union_hide_lower_enabled()) {
+ 		return false;
+ 	}
+ 	if (VFS_ROOT(mp, &rvp, ctx) == 0) {
+diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
+index 4a98688..2ca40e5 100644
+--- a/osfmk/arm/arm_timer.c
++++ b/osfmk/arm/arm_timer.c
+@@ -175,7 +175,9 @@ timer_resync_deadlines(void)
+ 
+ 	/* bring-up (boot-arg pc-sample): which source picks a deadline already past (0 the timer queue, 1 the idle timer, 2 a running
+ 	 * timer, 3 + i running timer i) */
+-	if (deadline > 0 && deadline != EndOfAllTime && deadline <= mach_absolute_time()) {
++	extern uint32_t virt_pc_sample_period;
++	if (__improbable(virt_pc_sample_period != 0 &&
++	    deadline > 0 && deadline != EndOfAllTime && deadline <= mach_absolute_time())) {
+ 		extern uint32_t virt_timer_past[3 + RUNNING_TIMER_MAX];
+ 		processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
+ 		unsigned int source = deadline == run_deadline ? 2 : deadline == cpu_data_ptr->idle_timer_deadline ? 1 : 0;
+diff --git a/osfmk/kern/muyu_kfeat.h b/osfmk/kern/muyu_kfeat.h
+index a8ccccc..c4d660a 100644
+--- a/osfmk/kern/muyu_kfeat.h
++++ b/osfmk/kern/muyu_kfeat.h
+@@ -4,8 +4,10 @@
+  * Allows binary-search bisection of default-ON post-winW XNU changes using
+  * config.plist only (no KC rebuild required).
+  *
+- * Bits 0..8 default ON (MUYU_KFEAT_DEFAULT = 0x01ffu) to preserve current winZ2
+- * behavior unchanged. Setting muyu-kfeat=0x0 disables all 9 gated behaviors.
++ * Bits 0..5 default ON (MUYU_KFEAT_DEFAULT = 0x003fu). Pure telemetry bits
++ * 6..8 (CS_NATIVE4K_STATS, WORK_INTERVAL_STATS, TIMEBASE_TRAP_COUNT) default
++ * OFF to avoid hot-path atomic ping-pong; opt in via muyu-kfeat=0x01ff.
++ * Setting muyu-kfeat=0x0 disables all 9 gated behaviors.
+  *
+  * Note: bsd/ and pexpert/ compilation units access muyu_kfeat_mask via extern
+  * declaration rather than including this header directly (matching piano_pm.h).
+@@ -34,7 +36,7 @@
+ #define MUYU_KFEAT_TIMEBASE_TRAP_COUNT      (1u << MUYU_KFEAT_TIMEBASE_TRAP_COUNT_BIT)
+ 
+ #define MUYU_KFEAT_KNOWN_MASK               0x01FFu
+-#define MUYU_KFEAT_DEFAULT                  0x01FFu
++#define MUYU_KFEAT_DEFAULT                  0x003Fu
+ #define MUYU_KFEAT_WINW_EQUIV               0x0000u
+ 
+ #ifndef __ASSEMBLER__

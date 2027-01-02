@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// As much of the Metal shading language as the conformance shaders use, declared for clang's C++, so that a host without Metal's
+// compiler finds their mistakes in names, types and syntax. Address spaces and attributes are not checked, and nothing here runs.
+#pragma once
+#include <array>
+#include <concepts>
+#include <cstdint>
+
+#define kernel
+#define vertex
+#define fragment
+#define constant
+#define device
+#define threadgroup
+#define threadgroup_imageblock
+#define thread
+#define object_data
+
+using uchar = unsigned char;
+using ushort = unsigned short;
+using uint = unsigned;
+using ulong = unsigned long;
+using half = _Float16;
+
+template <class T, int n> using vec = T __attribute__((ext_vector_type(n)));
+template <class T> struct shape { using scalar = T; static constexpr int size = 1; };
+template <class T, int n> struct shape<vec<T, n>> { using scalar = T; static constexpr int size = n; };
+template <class T> using scalar_t = typename shape<T>::scalar;
+
+// float4(a, b, c) of any mix of scalars and vectors that has one, or as many components as the vector.
+template <class V, class... A> V make(A... parts) {
+    constexpr int given = (shape<A>::size + ...);
+    static_assert(given == shape<V>::size || (given == 1 && sizeof...(A) == 1), "a vector is made from the wrong number of components");
+    static_assert((std::convertible_to<scalar_t<A>, scalar_t<V>> && ...));
+    V made;
+    return made;
+}
+#define VECTORS(type)                                                                                 \
+    using type##2 = vec<type, 2>; using type##3 = vec<type, 3>; using type##4 = vec<type, 4>;
+VECTORS(float) VECTORS(half) VECTORS(int) VECTORS(uint) VECTORS(short) VECTORS(ushort) VECTORS(char) VECTORS(uchar) VECTORS(bool)
+VECTORS(ulong)
+#define float2(...) make<float2>(__VA_ARGS__)
+#define float3(...) make<float3>(__VA_ARGS__)
+#define float4(...) make<float4>(__VA_ARGS__)
+#define half2(...) make<half2>(__VA_ARGS__)
+#define half4(...) make<half4>(__VA_ARGS__)
+#define int2(...) make<int2>(__VA_ARGS__)
+#define int3(...) make<int3>(__VA_ARGS__)
+#define int4(...) make<int4>(__VA_ARGS__)
+#define uchar4(...) make<uchar4>(__VA_ARGS__)
+#define uint2(...) make<uint2>(__VA_ARGS__)
+#define uint3(...) make<uint3>(__VA_ARGS__)
+#define uint4(...) make<uint4>(__VA_ARGS__)
+#define ulong4(...) make<ulong4>(__VA_ARGS__)
+#define short2(...) make<short2>(__VA_ARGS__)
+#define ushort2(...) make<ushort2>(__VA_ARGS__)
+struct packed_uint3 { uint x, y, z; };
+
+namespace metal {
+
+using std::array;
+
+struct float2x2 { float2x2(float, float, float, float); };
+float2 operator*(float2x2, float2);
+
+template <class To, class From> To as_type(From value) { return __builtin_bit_cast(To, value); }
+template <class T> bool is_function_constant_defined(T);
+
+#define UNARY(name) template <class T> T name(T);
+#define BINARY(name) template <class T> T name(T, T);
+#define TERNARY(name) template <class T> T name(T, T, T);
+UNARY(abs) UNARY(floor) UNARY(ceil) UNARY(trunc) UNARY(rint) UNARY(fract) UNARY(sqrt) UNARY(rsqrt) UNARY(exp2) UNARY(log2) UNARY(sin)
+UNARY(cos) UNARY(sinpi) UNARY(tanh) UNARY(asin) UNARY(acos) UNARY(saturate) UNARY(clz) UNARY(ctz) UNARY(popcount) UNARY(reverse_bits)
+UNARY(dfdx) UNARY(dfdy) UNARY(fwidth) UNARY(simd_sum) UNARY(simd_product) UNARY(simd_min) UNARY(simd_max)
+UNARY(simd_prefix_exclusive_sum) UNARY(simd_prefix_inclusive_sum) UNARY(simd_prefix_exclusive_product) UNARY(simd_prefix_inclusive_product)
+UNARY(simd_and) UNARY(simd_or) UNARY(simd_xor) UNARY(simd_broadcast_first)
+UNARY(quad_sum) UNARY(quad_broadcast_first)
+UNARY(quad_prefix_exclusive_sum) UNARY(quad_prefix_inclusive_sum) UNARY(quad_prefix_exclusive_product) UNARY(quad_prefix_inclusive_product)
+BINARY(min) BINARY(max) BINARY(mulhi) BINARY(addsat) BINARY(subsat) BINARY(hadd) BINARY(rhadd) BINARY(rotate) BINARY(pow) BINARY(atan2)
+BINARY(copysign) BINARY(fmin) BINARY(fmax)
+TERNARY(clamp) TERNARY(fma) TERNARY(smoothstep)
+template <class T> std::make_unsigned_t<T> absdiff(T, T);
+template <class T> T mix(T, T, scalar_t<T>);
+template <class T> T mix(T, T, T) requires(shape<T>::size > 1);
+template <class T> T extract_bits(T, uint, uint);
+template <class T> T insert_bits(T, T, uint, uint);
+template <class T> T select(T, T, bool);
+template <class T> T ldexp(T, int);
+template <class T> scalar_t<T> dot(T, T);
+template <class T> scalar_t<T> length(T);
+template <class T> T normalize(T);
+template <class T> bool all(T) requires(shape<T>::size > 1);
+template <class T> bool any(T) requires(shape<T>::size > 1);
+template <class T> T simd_shuffle(T, ushort);
+template <class T, int columns, int rows> struct simdgroup_matrix {};
+template <class M, class T> void simdgroup_load(M &, const T *, ulong elementsInRow);
+template <class M, class T> void simdgroup_store(M, T *, ulong elementsInRow);
+template <class M> void simdgroup_multiply_accumulate(M &, M, M, M);
+template <class T> T simd_shuffle_xor(T, ushort);
+template <class T> T simd_shuffle_down(T, ushort);
+template <class T> T simd_shuffle_up(T, ushort);
+template <class T> T simd_shuffle_rotate_down(T, ushort);
+template <class T> T simd_shuffle_rotate_up(T, ushort);
+template <class T> T simd_shuffle_and_fill_down(T, T, ushort);
+template <class T> T simd_shuffle_and_fill_up(T, T, ushort);
+template <class T> T simd_broadcast(T, ushort);
+template <class T> T quad_shuffle(T, ushort);
+uint pack_float_to_unorm4x8(float4);
+float4 unpack_unorm4x8_to_float(uint);
+float2 unpack_snorm2x16_to_float(uint);
+void discard_fragment();
+uint get_num_samples();
+float2 get_sample_position(uint);
+
+struct simd_vote { enum vote_t : ulong {}; explicit operator vote_t() const; bool all() const; bool any() const; };
+simd_vote simd_active_threads_mask();
+simd_vote simd_ballot(bool);
+bool simd_is_first();
+bool simd_any(bool);
+bool simd_all(bool);
+struct quad_vote { enum vote_t : ulong {}; explicit operator vote_t() const; bool all() const; bool any() const; };
+quad_vote quad_active_threads_mask();
+quad_vote quad_ballot(bool);
+bool quad_is_first();
+bool quad_any(bool);
+bool quad_all(bool);
+
+enum memory_order { memory_order_relaxed };
+enum class mem_flags { mem_none, mem_device, mem_threadgroup, mem_texture, mem_threadgroup_imageblock };
+mem_flags operator|(mem_flags, mem_flags);
+void threadgroup_barrier(mem_flags);
+void simdgroup_barrier(mem_flags);
+template <class T> struct atomic { T value; };
+using atomic_uint = atomic<uint>;
+using atomic_int = atomic<int>;
+using atomic_ulong = atomic<ulong>;
+#define ATOMIC(name) template <class T> T atomic_##name##_explicit(atomic<T> *, std::type_identity_t<T>, memory_order);
+ATOMIC(fetch_add) ATOMIC(fetch_sub) ATOMIC(fetch_or) ATOMIC(fetch_and) ATOMIC(fetch_xor) ATOMIC(fetch_max) ATOMIC(fetch_min) ATOMIC(exchange)
+void atomic_min_explicit(atomic_ulong *, ulong, memory_order);
+void atomic_max_explicit(atomic_ulong *, ulong, memory_order);
+template <class T> T atomic_load_explicit(atomic<T> *, memory_order);
+template <class T> void atomic_store_explicit(atomic<T> *, std::type_identity_t<T>, memory_order);
+template <class T> bool atomic_compare_exchange_weak_explicit(atomic<T> *, T *, std::type_identity_t<T>, memory_order, memory_order);
+
+enum class filter { nearest, linear, bicubic };
+enum class mip_filter { none, nearest, linear };
+enum class s_address { clamp_to_edge, clamp_to_zero, repeat, mirrored_repeat };
+enum class t_address { clamp_to_edge, clamp_to_zero, repeat, mirrored_repeat };
+enum class address { clamp_to_edge, clamp_to_zero, repeat, mirrored_repeat };
+enum class coord { normalized, pixel };
+struct sampler {
+    template <class... A> constexpr sampler(A...) requires((std::same_as<A, filter> || std::same_as<A, mip_filter> || std::same_as<A, s_address> ||
+                                                            std::same_as<A, t_address> || std::same_as<A, address> || std::same_as<A, coord>) && ...) {}
+};
+
+struct option {};
+struct level : option { explicit level(float); };
+struct bias : option { explicit bias(float); };
+struct min_lod_clamp : option { explicit min_lod_clamp(float); };
+struct gradient2d : option { gradient2d(float2, float2); };
+template <class O> concept lookup_option = std::derived_from<O, option>;
+enum class component { x, y, z, w };
+enum class access { sample, read, write, read_write };
+
+template <access a> concept readable = a != access::write;
+template <access a> concept writable = a == access::write || a == access::read_write;
+struct image {
+    uint get_width(uint = 0) const;
+    uint get_height(uint = 0) const;
+    uint get_num_mip_levels() const;
+    void fence() const;
+};
+template <class T> struct sparse_color {
+    bool resident() const;
+    T value() const;
+};
+struct imageblock_layout_implicit {};
+struct imageblock_layout_explicit {};
+template <class E, class Layout> struct imageblock_slice {};
+template <class T, access a = access::sample> struct texture1d : image {
+    vec<T, 4> read(uint, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint, uint = 0) const requires writable<a>;
+};
+template <class T, access a = access::sample> struct texture1d_array : image {
+    vec<T, 4> read(uint, uint, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint, uint, uint = 0) const requires writable<a>;
+};
+template <class T, access a = access::sample> struct texture2d : image {
+    vec<T, 4> read(uint2, uint = 0) const requires readable<a>;
+    vec<T, 4> read(sampler, int2, int2 = 0, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint2, uint = 0) const requires writable<a>;
+    template <class E, class L> void write(imageblock_slice<E, L>, ushort2, ushort = 0) const requires writable<a>;
+    template <lookup_option... O> vec<T, 4> sample(sampler, float2, O...) const requires(a == access::sample);
+    vec<T, 4> gather(sampler, float2, int2 = 0, component = component::x) const requires(a == access::sample);
+    sparse_color<vec<T, 4>> sparse_read(uint2, uint = 0) const requires readable<a>;
+    template <lookup_option... O> sparse_color<vec<T, 4>> sparse_sample(sampler, float2, O...) const requires(a == access::sample);
+    sparse_color<vec<T, 4>> sparse_gather(sampler, float2, int2 = 0, component = component::x) const requires(a == access::sample);
+    vec<T, 4> atomic_load(uint2) const requires(a == access::read_write);
+    bool atomic_compare_exchange_weak(uint2, vec<T, 4> *, vec<T, 4>) const requires(a == access::read_write && sizeof(T) == 4);
+    void atomic_min(uint2, ulong4) const requires(a == access::read_write && sizeof(T) == 8);
+    void atomic_max(uint2, ulong4) const requires(a == access::read_write && sizeof(T) == 8);
+    float calculate_clamped_lod(sampler, float2) const;
+    float calculate_unclamped_lod(sampler, float2) const;
+};
+template <class T, access a = access::sample> struct texture2d_array : image {
+    vec<T, 4> read(uint2, uint, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint2, uint, uint = 0) const requires writable<a>;
+    template <class E, class L> void write(imageblock_slice<E, L>, ushort2, ushort, ushort = 0) const requires writable<a>;
+    template <lookup_option... O> vec<T, 4> sample(sampler, float2, uint, O...) const requires(a == access::sample);
+    void atomic_min(uint2, uint, ulong4) const requires(a == access::read_write && sizeof(T) == 8);
+};
+template <class T, access a = access::sample> struct texture3d : image {
+    vec<T, 4> read(uint3, uint = 0) const requires readable<a>;
+    vec<T, 4> read(sampler, int3, int3 = 0, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint3, uint = 0) const requires writable<a>;
+    template <lookup_option... O> vec<T, 4> sample(sampler, float3, O...) const requires(a == access::sample);
+};
+template <class T, access a = access::sample> struct texturecube : image {
+    vec<T, 4> read(uint2, uint, uint = 0) const requires readable<a>;
+    vec<T, 4> read(sampler, int2, uint, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint2, uint, uint = 0) const requires writable<a>;
+    template <lookup_option... O> vec<T, 4> sample(sampler, float3, O...) const requires(a == access::sample);
+};
+template <class T, access a = access::sample> struct texturecube_array : image {
+    vec<T, 4> read(uint2, uint, uint, uint = 0) const requires readable<a>;
+    void write(vec<T, 4>, uint2, uint, uint, uint = 0) const requires writable<a>;
+    template <lookup_option... O> vec<T, 4> sample(sampler, float3, uint, O...) const requires(a == access::sample);
+};
+template <class T, access a = access::read> struct texture2d_ms : image {
+    vec<T, 4> read(uint2, uint) const;
+    uint get_num_samples() const;
+};
+template <class T, access a = access::sample> struct depth2d : image {
+    T read(uint2, uint = 0) const;
+    template <lookup_option... O> T sample_compare(sampler, float2, float, O...) const;
+};
+template <class T, access a = access::read> struct texture_buffer {
+    vec<T, 4> read(uint) const requires readable<a>;
+    void write(vec<T, 4>, uint) requires writable<a>;
+    uint get_width() const;
+};
+
+enum class interpolation { perspective, no_perspective };
+template <class T, interpolation> struct interpolant {
+    T interpolate_at_center() const;
+    T interpolate_at_centroid() const;
+    T interpolate_at_sample(uint) const;
+    T interpolate_at_offset(float2) const;
+};
+
+template <class T> struct array_ref {
+    const T &operator[](uint) const;
+    uint size() const;
+};
+template <class T> struct patch_control_point {
+    T operator[](uint) const;
+    uint size() const;
+};
+struct MTLQuadTessellationFactorsHalf {
+    half edgeTessellationFactor[4], insideTessellationFactor[2];
+};
+struct MTLTriangleTessellationFactorsHalf {
+    half edgeTessellationFactor[3], insideTessellationFactor;
+};
+
+template <class F> struct visible_function_table {
+    F *operator[](uint) const;
+    uint size() const;
+};
+template <class F> bool is_null_visible_function_table(visible_function_table<F>);
+
+struct command_buffer { uint size() const; };
+enum class primitive_type { point, line, line_strip, triangle, triangle_strip };
+struct render_pipeline_state {};
+struct render_command {
+    render_command(command_buffer, uint);
+    void reset();
+    void copy_command(render_command);
+    void set_render_pipeline_state(render_pipeline_state);
+    template <class T> void set_vertex_buffer(T *, uint);
+    template <class T> void set_vertex_buffer(T *, ulong, uint);
+    template <class T> void set_fragment_buffer(T *, uint);
+    void draw_primitives(primitive_type, uint, uint, uint, uint);
+    template <class T> void draw_indexed_primitives(primitive_type, uint, T *, uint, uint, uint);
+    template <class T> void draw_patches(uint, uint, uint, const uint *, uint, uint, const T *, uint = 0);
+    template <class T> void draw_indexed_patches(uint, uint, uint, const uint *, const void *, uint, uint, const T *, uint = 0);
+};
+struct compute_pipeline_state {};
+struct compute_command {
+    compute_command(command_buffer, uint);
+    void reset();
+    void copy_command(compute_command);
+    void set_compute_pipeline_state(compute_pipeline_state);
+    template <class T> void set_kernel_buffer(T *, uint);
+    void set_threadgroup_memory_length(uint, uint);
+    void set_stage_in_region(uint3, uint3);
+    void set_barrier();
+    void clear_barrier();
+    void concurrent_dispatch_threadgroups(uint3, uint3);
+    void concurrent_dispatch_threads(uint3, uint3);
+};
+
+struct rasterization_rate_map_data;
+struct rasterization_rate_map_decoder {
+    explicit rasterization_rate_map_decoder(constant rasterization_rate_map_data &);
+    float2 map_screen_to_physical_coordinates(float2, uint = 0) const;
+    float2 map_physical_to_screen_coordinates(float2, uint = 0) const;
+};
+
+enum class topology { point, line, triangle };
+template <class V, class P, uint vertices, uint primitives, topology> struct mesh {
+    void set_primitive_count(uint);
+    void set_vertex(uint, V);
+    template <class Q = P> void set_primitive(uint, std::type_identity_t<Q>);
+    void set_index(uint, uchar);
+    void set_indices(uint, uchar2);
+    void set_indices(uint, uchar4);
+};
+struct mesh_grid_properties { void set_threadgroups_per_grid(uint3); };
+
+template <class T, class Layout> struct imageblock {
+    ushort get_width() const;
+    ushort get_height() const;
+    T read(ushort2) const requires std::is_same_v<Layout, imageblock_layout_implicit>;
+    void write(T, ushort2) requires std::is_same_v<Layout, imageblock_layout_implicit>;
+    T *data(ushort2) const requires std::is_same_v<Layout, imageblock_layout_explicit>;
+    template <class E> imageblock_slice<E, Layout> slice(const E &) const;
+    template <class E> imageblock_slice<E, Layout> slice(const E &, ushort2) const;
+};
+
+}  // namespace metal
+
+#include "metal_raytracing"

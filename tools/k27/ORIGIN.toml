@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "tooling/k27/NativeKextGlue.cpp",
+    "tooling/k27/coalesce-weak.py",
+    "tooling/k27/normalize-bluetooth-codeless.py",
+    "tooling/k27/k27_tree.py",
+]
+modifications = "Unmodified file contents. Local paths and license sidecars added."
+
+[files]
+"NativeKextGlue.cpp" = "tooling/k27/NativeKextGlue.cpp"
+"coalesce-weak.py" = "tooling/k27/coalesce-weak.py"
+"normalize-bluetooth-codeless.py" = "tooling/k27/normalize-bluetooth-codeless.py"
+"k27_tree.py" = "tooling/k27/k27_tree.py"

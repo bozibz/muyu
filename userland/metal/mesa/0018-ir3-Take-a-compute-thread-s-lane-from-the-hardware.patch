@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:04:58 +0800
+Subject: [PATCH] ir3: Take a compute thread's lane from the hardware
+
+It was worked out from the local invocation index, which leaves gaps at the
+edge of an unaligned dispatch: the workgroups there lack threads, and the
+waves hold the remaining ones without a hole. Shuffles and ballots then
+addressed other lanes than the shader believed.
+---
+ src/freedreno/ir3/ir3_nir.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 91d6df2..113e4b1 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -978,6 +978,11 @@ lower_subgroup_id(nir_builder *b, nir_instr *instr, void *_shader)
+ 
+    if (intr->intrinsic == nir_intrinsic_load_subgroup_invocation) {
+       shader->cs.force_linear_dispatch = true;
++      /* The threads of a partial workgroup are packed, so their lanes do not
++       * follow from an index that counts the ones it lacks.
++       */
++      if (shader->compiler->info->props.has_getfiberid)
++         return NULL;
+       return nir_iand(
+          b, nir_load_local_invocation_index(b),
+          nir_iadd_imm(b, nir_load_subgroup_size(b), -1));

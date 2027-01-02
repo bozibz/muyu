@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Tue, 29 Dec 2026 17:00:29 +0800
+Subject: [PATCH] util: guard get_ctr_el0 on Apple and add Darwin HW_MEMSIZE
+ fallback
+
+Port critical Darwin runtime fixes from Snapdragon8Elite-Hackintosh
+Mesa 85fda3b patch:
+- src/util/cache_ops_aarch64.c: guard get_ctr_el0() under __APPLE__
+  returning 64-byte Cortex cache line geometry (CWG=4, DminLine=4) to
+  prevent EL0 SIGILL from mrs ctr_el0 on Darwin.
+- src/util/os_misc.c: fall back to sysctl(CTL_HW, HW_MEMSIZE) under
+  DETECT_OS_APPLE when Seatbelt sandboxes (e.g. com.apple.WebKit.GPU)
+  deny _SC_PHYS_PAGES/_SC_PAGESIZE, avoiding 0-byte GPU heap OOM.
+
+SPDX-License-Identifier: MIT
+---
+ src/util/cache_ops_aarch64.c |  7 +++++++
+ src/util/os_misc.c           | 11 ++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..aa34346 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,16 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not let EL0 read CTR_EL0 (the instruction raises SIGILL, which would take down whichever system process hosts the
++    * driver). The Adreno 735/740/750 hosts are Cortex cores with 64-byte data cache lines: CWG = DminLine = 4 (16 words). A line
++    * size that is too small only costs extra cache maintenance operations; one that is too large would skip lines. */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 7c1bf83..7ca4e6a 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -360,8 +360,17 @@ os_get_total_physical_memory(uint64_t *size)
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+-   if (phys_pages <= 0 || page_size <= 0)
++   if (phys_pages <= 0 || page_size <= 0) {
++#if DETECT_OS_APPLE
++      /* A sandbox may refuse the sysctls behind _SC_PHYS_PAGES (hw.physmem, hw.pagesize) and still allow hw.memsize: Darwin's
++       * WebKit GPU process does, and its GPU heap came out 0 bytes, so every allocation failed. */
++      size_t len = sizeof(*size);
++      int mib[2] = {CTL_HW, HW_MEMSIZE};
++      return sysctl(mib, 2, size, &len, NULL, 0) == 0 && *size;
++#else
+       return false;
++#endif
++   }
+ 
+    *size = (uint64_t)phys_pages * (uint64_t)page_size;
+    return true;
+-- 
+2.50.1 (Apple Git-155)
+

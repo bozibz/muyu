@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: record MMCX gate inputs and sleep slot readback per suspend
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -592,6 +592,32 @@
+ 	struct piano_rpmh_cache_snap    cache[PIANO_RPMH_MAX_CACHE];
+ 	uint32_t                        cache_count;
+ };
++
++/* Only enabled SLEEP slots count. A zero command is a request, not
++ * proof that the hardware actually collapsed the rail. */
++enum piano_mmcx_slot {
++	PIANO_MMCX_UNKNOWN, PIANO_MMCX_ABSENT, PIANO_MMCX_ZERO,
++	PIANO_MMCX_NONZERO, PIANO_MMCX_MULTIPLE
++};
++
++static inline enum piano_mmcx_slot
++piano_mmcx_sleep_slot(const struct piano_rpmh_suspend_snap *snap, uint32_t addr)
++{
++	if (!addr || !snap || snap->sleep_count > PIANO_RPMH_SLEEP_SLOTS_MAX) {
++		return PIANO_MMCX_UNKNOWN;
++	}
++	enum piano_mmcx_slot result = PIANO_MMCX_ABSENT;
++	for (uint32_t i = 0; i < snap->sleep_count; i++) {
++		if (snap->sleep_slots[i].addr != addr) {
++			continue;
++		}
++		if (result != PIANO_MMCX_ABSENT) {
++			return PIANO_MMCX_MULTIPLE;
++		}
++		result = snap->sleep_slots[i].data ? PIANO_MMCX_NONZERO : PIANO_MMCX_ZERO;
++	}
++	return result;
++}
+ 
+ typedef void (*piano_rpmh_line_emit_fn)(void *ctx, const char *line);
+ 
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -428,6 +428,7 @@
+ static uint32_t piano_rpmh_io_rd32(void *ctx, uint32_t off);
+ static void piano_rpmh_emit_printf(void *ctx, const char *line);
+ static uint32_t piano_sleep_mmcx_release;         /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video quiesced (default 0) */
++static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
+@@ -849,12 +850,8 @@
+ 
+ /* Flush cached sleep/wake TCSes on the last CPU with IRQs masked (Linux rpmh_flush). */
+ static void
+-piano_rpmh_flush_irqs_off(void)
+-{
+-	const bool mmcx_rel = piano_s2idle_mmcx_release_allowed(
+-	    piano_sleep_mmcx_release,
+-	    __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE) != 0u,
+-	    __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE) != 0u);
++piano_rpmh_flush_irqs_off(bool mmcx_rel)
++{
+ 	(void)piano_rpmh_set_mmcx_sleep_release(&piano_rpmh_cache, mmcx_rel);
+ 	if (!piano_s2idle_rpmh_flush_allowed(piano_sleep_rpmh_flush, piano_rsc_drv2 != NULL, piano_rpmh_cache.dirty)) {
+ 		return;
+@@ -4313,8 +4310,17 @@
+ 	if (quiesce != NULL) {
+ 		quiesce();
+ 	}
+-	piano_rpmh_flush_irqs_off();
++	const bool disp_idle = __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE) != 0u;
++	const bool video_idle = __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE) != 0u;
++	const bool release_mmcx = piano_s2idle_mmcx_release_allowed(piano_sleep_mmcx_release, disp_idle, video_idle);
++	piano_rpmh_flush_irqs_off(release_mmcx);
+ 	piano_rpmh_capture_snap_irqs_off();
++	/* Reuse the readback already taken with secondaries frozen. Publish
++	 * one word so a later display-on cannot change this suspend's inputs. */
++	const enum piano_mmcx_slot slot = piano_mmcx_sleep_slot(
++	    piano_rsc_drv2 ? &piano_rpmh_snap : NULL, piano_rpmh_cache.mmcx_addr);
++	__atomic_store_n(&piano_mmcx_last, ((uint64_t)n << 32) | ((uint32_t)slot << 8) |
++	    (release_mmcx ? 4u : 0u) | (video_idle ? 2u : 0u) | (disp_idle ? 1u : 0u), __ATOMIC_RELEASE);
+ 	piano_pdc_arm_s2idle(&base, spi_parked);
+ 	cpu_data_t *cdp = getCpuDatap();
+ 	struct piano_idle_cpu *pc = &piano_idle[boot];
+@@ -4744,6 +4750,17 @@
+ 		}
+ 	}
+ 	if (n < len) {
++		static const char *const slots[] = { "unknown", "absent", "zero", "nonzero", "multiple" };
++		_Static_assert(sizeof(slots) / sizeof(slots[0]) == PIANO_MMCX_MULTIPLE + 1, "MMCX slot names");
++		const uint64_t last = __atomic_load_n(&piano_mmcx_last, __ATOMIC_ACQUIRE);
++		const uint32_t flags = (uint32_t)last;
++		const uint32_t slot = (flags >> 8) & 0xffu;
++		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
++		    "; mmcx_last(n=%u,d=%u,v=%u,allow=%u,sleep=%s)",
++		    (uint32_t)(last >> 32), flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u,
++		    slots[slot <= PIANO_MMCX_MULTIPLE ? slot : PIANO_MMCX_UNKNOWN]));
++	}
++	if (n < len) {
+ 		uint32_t wdt_off = 0u, wdt_on = 0u;
+ 		int32_t wdt_rc = 0;
+ 		piano_watchdog_sleep_snapshot(&wdt_off, &wdt_on, &wdt_rc);

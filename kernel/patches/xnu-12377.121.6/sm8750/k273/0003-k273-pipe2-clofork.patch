@@ -1,0 +1,20 @@
+From: leozhang <zwj8727@gmail.com>
+Date: Mon, 7 Dec 2026 11:00:17 +0800
+Subject: [PATCH] k273: report FD_CLOFORK in fcntl(F_GETFD)
+
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/e6b679160c2bb81d7886ca931bb0d906323fd80b/patches/k273/0003-k273-pipe2-clofork.patch
+
+---
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2955,7 +2955,8 @@
+ 		goto out;
+ 
+ 	case F_GETFD:
+-		*retval = (fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0;
++		*retval = ((fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0) |
++		    ((fp->fp_flags & FP_CLOFORK) ? FD_CLOFORK : 0);
+ 		error = 0;
+ 		goto out;
+ 

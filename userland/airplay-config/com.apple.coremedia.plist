@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Ported from UniXNU/scripts/build-boot-runtime.py (484b8a6c688ff05271750ee98a81ebfb4a422453). -->
+<plist version="1.0">
+<dict>
+	<key>wirelessdisplay_enable_hw_acc</key>
+	<false/>
+	<key>wirelessdisplay_encoder_codec_type</key>
+	<string>avc1</string>
+	<key>wirelessdisplay_encoder_input_pixel_format</key>
+	<string>420f</string>
+	<key>wirelessdisplay_encodermaxframes</key>
+	<integer>8</integer>
+	<key>wirelessdisplay_encoderusage</key>
+	<string>facetime</string>
+	<key>wirelessdisplay_writeback_pixel_format</key>
+	<string>420f</string>
+</dict>
+</plist>

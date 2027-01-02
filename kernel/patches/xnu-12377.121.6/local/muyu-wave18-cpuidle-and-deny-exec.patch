@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 15 Dec 2026 17:40:00 +0800
+Subject: [PATCH] arm64/bsd: diagnose 0%-idle CPUs, rail-pc fallback on DENIED, and basename k27-deny-exec
+
+1. Widen k27-deny-exec buffer from 256 to 512 bytes and support basename tokens
+   (tokens not starting with '/') alongside exact full-path tokens in k27_exec_denied().
+2. On PSCI_E_DENIED in piano_idle_do() from level 3 (l3-off), fall back to level 2
+   (rail-pc) when enabled instead of jumping straight down to level 1 (pc).
+3. In piano_cpuidle_tick(), whenever a CPU records 0 idle entries over the last period,
+   sample its active_thread via cpu_xcall and log "cpuN 0% idle -> proc[pid] pri=P".
+
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ffe6bef..adecb9d 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7487,7 +7487,7 @@ bad:
+  * identity it validates in dealwith_activation ("Failed to validate OIC", "Invalid UIK/UCRT") and crashed every 15 s, each time with a
+  * ReportCrash. EPERM from exec: launchd's spawn fails, the job's clients get an error from the lookup instead.
+  */
+-static TUNABLE_STR(k27_deny_exec, 256, "k27-deny-exec", "/usr/libexec/mobileactivationd");
++static TUNABLE_STR(k27_deny_exec, 512, "k27-deny-exec", "/usr/libexec/mobileactivationd");
+ 
+ static bool
+ k27_exec_denied(struct vnode *vp)
+@@ -7499,14 +7499,25 @@ k27_exec_denied(struct vnode *vp)
+ 	int len = MAXPATHLEN;
+ 	bool denied = false;
+ 	if (vn_getpath(vp, path, &len) == 0) {
++		const size_t path_len = strlen(path);
++		const char *slash = strrchr(path, '/');
++		const char *base = slash ? slash + 1 : path;
++		const size_t base_len = strlen(base);
+ 		for (const char *n = k27_deny_exec; *n;) {
+ 			size_t l = 0;
+ 			while (n[l] && n[l] != ',') {
+ 				l++;
+ 			}
+-			if (l && strlen(path) == l && strncmp(path, n, l) == 0) {
+-				denied = true;
+-				break;
++			if (l) {
++				if (n[0] == '/') {
++					if (path_len == l && strncmp(path, n, l) == 0) {
++						denied = true;
++						break;
++					}
++				} else if (base_len == l && strncmp(base, n, l) == 0) {
++					denied = true;
++					break;
++				}
+ 			}
+ 			n += l + (n[l] == ',');
+ 		}
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 0e6ff2c..4682975 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -47,6 +47,9 @@
+ #include <kern/cpu_number.h>
+ #include <kern/simple_lock.h>
+ #include <kern/misc_protos.h>
++#include <kern/thread.h>
++#include <kern/task.h>
++extern char *proc_name_address(void *);
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_topology.h>
+ #include <arm/machine_routines.h>
+@@ -1080,15 +1083,15 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 		uint64_t called = piano_counter();
+ 		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 		if (r == PSCI_E_DENIED && level >= 2) {
+-			/* OSI: a CPU of the domain was not suspended after all; this CPU's own state instead */
++			/* OSI: a CPU of the domain was not suspended after all; fall back to rail-pc (level 2) before pc (level 1). */
+ 			pc->denied[level]++;
+-			level = 1;
+-			param = pc->table[1].param;
+-			if (allow_pd && piano_cpuidle_pd) {
++			level = (level >= 3 && !pc->disabled[2]) ? 2 : 1;
++			param = pc->table[level].param;
++			if (allow_pd && piano_cpuidle_pd && level == 1) {
+ 				param |= PIANO_PM_POWER_DOWN;
+ 			}
+ 			if (allow_pd && ((param & PIANO_PM_POWER_DOWN) != 0)) {
+-				pc->pd_level = 1;
++				pc->pd_level = (uint32_t)level;
+ 				pc->pd_pending = 1;
+ 				clean_dcache((vm_offset_t)pc, sizeof(*pc), FALSE);
+ 				__builtin_arm_dsb(DSB_SY);
+@@ -1263,14 +1266,77 @@ piano_cpuidle_line(char *buf, size_t len, unsigned cpu, bool since_last)
+ 	return n;
+ }
+ 
++struct piano_busy_snap {
++	int pid;
++	int pri;
++	uint32_t done;
++	char name[24];
++};
++static struct piano_busy_snap piano_busy_snaps[MAX_CPUS];
++
++static void
++piano_sample_active_cb(void *arg)
++{
++	struct piano_busy_snap *s = (struct piano_busy_snap *)arg;
++	thread_t th = current_thread();
++	s->pid = -1;
++	s->pri = 0;
++	s->name[0] = '\0';
++	if (th != THREAD_NULL) {
++		s->pri = (int)th->sched_pri;
++		task_t t = get_threadtask(th);
++		if (t != TASK_NULL) {
++			s->pid = task_pid(t);
++			void *bsd = get_bsdtask_info(t);
++			if (bsd != NULL) {
++				const char *pn = proc_name_address(bsd);
++				if (pn != NULL) {
++					strlcpy(s->name, pn, sizeof(s->name));
++				}
++			}
++		}
++	}
++	if (s->name[0] == '\0') {
++		strlcpy(s->name, "kernel", sizeof(s->name));
++	}
++	os_atomic_store(&s->done, 1u, release);
++}
++
+ static void
+ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+ 	char line[480];
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS; cpu++) {
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		const bool was_ready = pc->ready && piano_counter() > pc->seen_at;
++		uint64_t delta_entries = 0;
++		if (was_ready) {
++			for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
++				delta_entries += pc->entries[l] - pc->seen_entries[l];
++			}
++		}
+ 		piano_cpuidle_line(line, sizeof(line), cpu, true);
+ 		printf("piano-cpuidle: %s\n", line);
++		if (was_ready && delta_entries == 0) {
++			struct piano_busy_snap *s = &piano_busy_snaps[cpu];
++			s->pid = -1;
++			s->pri = 0;
++			s->name[0] = '\0';
++			os_atomic_store(&s->done, 0u, relaxed);
++			if (cpu == (unsigned)cpu_number()) {
++				piano_sample_active_cb(s);
++			} else if (cpu_xcall((int)cpu, piano_sample_active_cb, s) == KERN_SUCCESS) {
++				for (unsigned i = 0; i < 2000u && os_atomic_load(&s->done, acquire) == 0u; i++) {
++					delay(1);
++				}
++			}
++			if (os_atomic_load(&s->done, acquire) != 0u) {
++				printf("piano-cpuidle: cpu%u 0%% idle -> %s[%d] pri=%d\n", cpu, s->name, s->pid, s->pri);
++			} else {
++				printf("piano-cpuidle: cpu%u 0%% idle -> (xcall timeout)\n", cpu);
++			}
++		}
+ 	}
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-cpuidle: RPMh sleep %s\n", line);

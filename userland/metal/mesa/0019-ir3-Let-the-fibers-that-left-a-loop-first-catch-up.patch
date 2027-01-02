@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:57:51 +0800
+Subject: [PATCH] ir3: Let the fibers that left a loop first catch up
+
+The last branch of a scan or elect loop goes backwards, so the fibers that are
+done wait at the instruction behind it. When that block held nothing but a
+jump, opt_jump() led the branch past it, and the (jp) went with the block: the
+last fiber jumped on alone and the ones that waited never ran again. It takes
+a scan at the end of an if to get there.
+---
+ src/freedreno/ir3/ir3_legalize.c | 33 ++++++++++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 55fac43..ecec444 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1005,6 +1005,24 @@ apply_push_consts_load_macro(struct ir3_legalize_ctx *ctx,
+    }
+ }
+ 
++/* Whether the block follows a loop whose fibers leave one by one, through a
++ * branch that goes backwards for the others.
++ */
++static bool
++is_loop_exit(struct ir3_block *block)
++{
++   for (unsigned i = 0; i < block->predecessors_count; i++) {
++      struct ir3_block *pred = block->predecessors[i];
++      for (unsigned j = 0; pred->successors[1] && j < 2; j++) {
++         if (pred->successors[j] == block &&
++             pred->successors[!j]->index <= pred->index)
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ /* NOTE: branch instructions are always the last instruction(s)
+  * in the block.  We take advantage of this as we resolve the
+  * branches, since "if (foo) break;" constructs turn into
+@@ -1047,6 +1065,13 @@ resolve_dest_block(struct ir3_block *block)
+    if (!block->successors[0])
+       return block;
+ 
++   /* The fibers that left a loop wait right behind it. When the last one jumped
++    * on from there without (jp) the others would never run again.
++    */
++   if (block->reconvergence_point && is_loop_exit(block) &&
++       !list_is_empty(&block->instr_list))
++      return block;
++
+    /* NOTE that we may or may not have inserted the jump
+     * in the target block yet, so conditions to resolve
+     * the dest to the dest block's successor are:
+@@ -1233,11 +1258,11 @@ resolve_jumps(struct ir3 *ir)
+ static void
+ mark_jp(struct ir3_block *block)
+ {
+-   /* We only call this on the end block (in kill_sched) or after retargeting
+-    * all jumps to empty blocks (in mark_xvergence_points) so there's no need to
+-    * worry about empty blocks.
++   /* The jump of a loop's exit goes when it leads to the next block, which the
++    * exit then falls through to.
+     */
+-   assert(!list_is_empty(&block->instr_list));
++   while (list_is_empty(&block->instr_list))
++      block = block->successors[0];
+ 
+    struct ir3_instruction *target =
+       list_first_entry(&block->instr_list, struct ir3_instruction, node);

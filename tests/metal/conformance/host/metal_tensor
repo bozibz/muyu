@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What the test shaders use of MSL's tensors, for metal_stdlib beside it. Here an element is found by its last index alone.
+#pragma once
+#include "metal_stdlib"
+
+namespace metal {
+
+template <class T, unsigned rank> struct dextents {
+    dextents() = default;
+    template <class... N> dextents(N...) requires(sizeof...(N) == rank) {}
+};
+struct tensor_handle {};
+struct tensor_offset {};
+struct tensor_inline {};
+template <class T, class E, class D = tensor_handle> struct tensor {
+    tensor() = default;
+    template <class S> tensor(T *, E, S) {}
+    uint get_extent(uint) const;
+    uint get_stride(uint) const;
+    T &operator[](uint) const;
+    template <class... N> tensor<T, E, tensor_offset> slice(N...) const;
+};
+template <class T, class E, class D> bool is_null_tensor(tensor<T, E, D>);
+
+}  // namespace metal

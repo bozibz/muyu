@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Kickstarts airportd once PianoWifi80211 answers apple80211 requests if airportd
+     did not adopt en0 automatically; runs once per boot when piano-wifi-native-boot=1. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.airportd-kick</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/usr/local/libexec/muyu-airportd-kick</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

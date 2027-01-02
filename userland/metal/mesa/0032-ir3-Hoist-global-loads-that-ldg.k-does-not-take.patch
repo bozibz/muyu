@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:00:00 +0800
+Subject: [PATCH] ir3: Hoist global loads that ldg.k does not take
+
+ir3_nir_opt_preamble gives a load_global_offset that could become ldg.k no
+cost, so that nir_opt_preamble leaves it for ir3_nir_lower_const_global_loads.
+That pass however only takes an address that can be computed again in the
+preamble, and one that was itself loaded cannot. Such a load stayed in the
+shader and ran for every wave: the handles of the textures and samplers in
+an argument buffer are all of that kind. Let nir_opt_preamble have them.
+
+Over 3295 Metal functions, 1416 of which change: cycles waiting for (sy)
+-6.3%, (sy) flags -7.2%, instructions +0.4%, those in preambles +3.6%,
+registers -1.2%.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -183,9 +183,11 @@
+ 
+       case nir_intrinsic_load_global_offset: {
+          /* If we can lower this to ldg.k, that should be preferred as it can
+-          * use shared sources.
++          * use shared sources. ir3_nir_lower_const_global_loads() only takes
++          * an address that it can compute again in the preamble.
+           */
+-         if (ir3_nir_can_lower_to_ldg_k(intrin))
++         if (ir3_nir_can_lower_to_ldg_k(intrin) &&
++             ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa, NULL))
+             return 0;
+          return 8;
+       }

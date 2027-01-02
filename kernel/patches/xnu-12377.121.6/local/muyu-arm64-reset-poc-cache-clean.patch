@@ -1,0 +1,98 @@
+From 271d9cb6c0f25b1d00cad4bb18bc0370fb645522 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <author@example.invalid>
+Date: Tue, 15 Dec 2026 22:16:24 +0800
+Subject: [PATCH] arm64: clean warm-reset and CPU-start globals to PoC
+
+---
+ osfmk/arm64/arm_vm_init.c      | 2 ++
+ osfmk/arm64/cpu.c              | 7 +++++++
+ osfmk/arm64/machine_routines.c | 1 +
+ osfmk/arm64/piano_pm.c         | 1 +
+ 4 files changed, 11 insertions(+)
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 0f306d5..db33709 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -45,6 +45,7 @@ extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link
+ #include <arm64/lowglobals.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
++#include <arm/caches_internal.h>
+ #include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -2329,6 +2330,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
++	CleanPoC_DcacheRegion((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
+ 	bzero(cpu_tte, ARM_PGBYTES);
+ 	avail_end = gPhysBase + mem_size;
+ 	assert(!(avail_end & PAGE_MASK));
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 7e5fb63..6c009b6 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -57,6 +57,7 @@
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map.h>
+ #include <pexpert/arm/protos.h>
++#include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+ #include <sys/kdebug.h>
+ #include <arm/machine_routines.h>
+@@ -78,6 +79,7 @@
+ 
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
++extern boot_args        const_boot_args;
+ 
+ #if WITH_CLASSIC_S2R
+ void sleep_token_buffer_init(void);
+@@ -924,6 +926,7 @@ cpu_data_register(cpu_data_t *cpu_data_ptr)
+ 	__builtin_arm_dmb(DMB_ISH); // Ensure prior stores to cpu data are visible
+ 	CpuDataEntries[cpu].cpu_data_vaddr = cpu_data_ptr;
+ 	CpuDataEntries[cpu].cpu_data_paddr = (void *)ml_vtophys((vm_offset_t)cpu_data_ptr);
++	CleanPoC_DcacheRegion((vm_offset_t)&CpuDataEntries[cpu], sizeof(CpuDataEntries[cpu]));
+ }
+ 
+ #if defined(KERNEL_INTEGRITY_CTRR)
+@@ -1286,6 +1289,10 @@ cpu_machine_idle_init(boolean_t from_boot)
+ #if !CONFIG_SPTM
+ 		ResetHandlerData.assist_reset_handler = 0;
+ 		ResetHandlerData.cpu_data_entries = ml_static_vtop((vm_offset_t)CpuDataEntries);
++		CleanPoC_DcacheRegion((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++		CleanPoC_DcacheRegion((vm_offset_t)&const_boot_args, sizeof(const_boot_args));
++		CleanPoC_DcacheRegion((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++		CleanPoC_DcacheRegion((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
+ #endif
+ 
+ #ifdef MONITOR
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index dee7556..7f0de64 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3165,6 +3165,7 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	    ((this_cpu_datap->cpu_cluster_id << MACHDEP_TPIDR_CLUSTERID_SHIFT) & MACHDEP_TPIDR_CLUSTERID_MASK);
+ 	assert(((this_cpu_datap->cpu_tpidr_el0 & MACHDEP_TPIDR_CPUNUM_MASK) >> MACHDEP_TPIDR_CPUNUM_SHIFT) == this_cpu_datap->cpu_number);
+ 	assert(((this_cpu_datap->cpu_tpidr_el0 & MACHDEP_TPIDR_CLUSTERID_MASK) >> MACHDEP_TPIDR_CLUSTERID_SHIFT) == this_cpu_datap->cpu_cluster_id);
++	CleanPoC_DcacheRegion((vm_offset_t)this_cpu_datap, sizeof(cpu_data_t));
+ 
+ #if HAS_CLUSTER
+ 	this_cpu_datap->cluster_master = !OSTestAndSet(this_cpu_datap->cpu_cluster_id, &cluster_initialized);
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 6516f07..8d1cfc4 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1020,6 +1020,7 @@ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ 		}
+ 	}
+ 	pc->seen_at = piano_counter();
++	clean_dcache((vm_offset_t)cdp, sizeof(cpu_data_t), FALSE);
+ 	pc->ready = true;
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

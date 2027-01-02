@@ -1,0 +1,24 @@
+name: Boot report · 启动问题
+description: Report a boot failure or unexpected restart · 启动失败或意外重启
+labels: [boot]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Omit identifiers, private paths and secrets. Do not attach images, firmware or raw dumps.
+        请隐藏设备标识、私有路径及密钥。请勿上传系统镜像、固件或原始转储。
+  - type: input
+    id: revision
+    attributes: {label: Git revision · 提交版本}
+    validations: {required: true}
+  - type: input
+    id: configuration
+    attributes: {label: RAM size and boot mode · 内存容量与引导方式}
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you see? · 观察到的现象
+      description: Include the last visible stage and whether recovery was possible. 请说明最后可见阶段及能否恢复。
+    validations: {required: true}
+

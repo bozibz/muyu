@@ -1,0 +1,774 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# WCN7850 historical evidence index. IDs, order and historical statuses are stable.
+# Each title identifies the original scope. next_action points to a maintained offline checker, not the original capture.
+# For current checks see docs/muyu-wifi-transfer.md.
+# Archived experiments are not installation instructions or current boot defaults.
+schema_version = 1
+
+[[area]]
+id = "wifi_wcn7850_passive_rx"
+title = "冷校准、MHI、QMI、WMI 就绪及 2.4 GHz 被动扫描"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_level7_handoff"
+title = "信道组 11/6/1 与首次扫描交接"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_scan_order"
+title = "独立被动扫描请求的信道次序"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_mgmt_tx"
+title = "Kiwi v2 单链路管理帧发送的 40 字节固定字段"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_vdev_start"
+title = "VDEV_START 的 128 字节固定区与信道字段"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_offline_rx_handoff"
+title = "扫描结束后的接收环继续处理"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_rx_layout"
+title = "Kiwi BE 接收数据偏移 272 的适用条件"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_defaults"
+title = "HTT 的 LMAC 环默认值"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_rx_ownership"
+title = "BE 接收池的返回管理器编号 6"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_reo_poll"
+title = "第四个 REO 目标环遗漏的接收事件"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_join_sync"
+title = "加入阶段的信标、探测回复与定时器"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_mgmt_rx"
+title = "WMI 管理事件 0x7001 的信道、长度与状态字段"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_start_response"
+title = "启动响应的十个字段和定时器选择"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_diag"
+title = "WMI 0x1d011 诊断事件与普通扫描完成事件"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_macphy"
+title = "2.4 GHz 和 5 GHz 各自的 MAC/PHY 能力"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_streams"
+title = "STA 收发流数量的独立上限"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_init"
+title = "服务位 77、220 与 EXT、EXT2 初始化顺序"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_wire"
+title = "Kiwi 四字节 HTT 版本请求"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_target_attach"
+title = "HTT 目标连接阶段的消息顺序"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_reo_init_closure"
+title = "PCI 0x1107 的 Kiwi REO 初始化分支"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot52_53_rddm"
+title = "启动 52 和 53 在认证帧排队前的故障记录"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_w53_rxsel_toggles"
+title = "W53 接收选择开关及默认值"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot54_56_single_var"
+title = "启动 54 至 56 的单变量比较与 SMMU 故障计数"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_offline_wal_rx_audit"
+title = "固件 WAL 接收路径的断言归类"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_reo_hwcc_stageab"
+title = "RXDMA 补充环和 DMA 窗口容量"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot57_stageab"
+title = "启动 57 的 REO 与硬件地址转换组合"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_post_boot57_offline_re"
+title = "零队列断言与启动前描述符问题的区分"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_p0_reodsc_wmi_offline"
+title = "REO 队列初始化与单帧 BA 窗口编码"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot58a"
+title = "启动 58A 关闭硬件地址转换的对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot58b"
+title = "启动 58B 返回管理器 6 与七个 RXDMA 环"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot58c"
+title = "启动 58C 对 WMI_INIT 扩展标志的接收"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_p0a_htt1mac"
+title = "共享补充环的 HTT 单 MAC 通告范围"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot59ab"
+title = "启动 59A/B 的双 MAC 对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_p0b_runtime_dbs"
+title = "MAC_PHY ID 低三位与运行期 DBS 匹配"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_hwcc_confound"
+title = "比较接收实验前核对 HWCC 配置"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_spt_cc_descriptors"
+title = "硬件地址转换使用的 CMEM 页表和主机二级表"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-flow-audit.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot60_spt"
+title = "启动 60 的硬件地址转换与 65536 项二级表"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot61_k57args"
+title = "启动 61 扫描完成后进入目标匹配"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot62_q6rings"
+title = "固件接收环表与 RDDM 对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot63_shadow_mon_q6bt"
+title = "影子寄存器、CE、CMEM 页表与 WMI 初始化"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot64_stock_align_rxdma"
+title = "主机 CE 管道 7、36 个影子槽及接收环布局"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot65_qwz"
+title = "启动 65 的 VDEV_START 成功与随后断言"
+status = "device-verified"
+next_action = ["tools/wifi/qwz/wifi-qwz-rxdma.py"]
+
+[[area]]
+id = "wifi_wcn7850_qwz_rxdma_audit"
+title = "OpenBSD qwz 的 RXDMA 参考实现"
+status = "host-verified"
+next_action = ["tools/wifi/qwz/wifi-qwz-rxdma.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot66_socreset0_rxdma_diag"
+title = "启动 66 两次初始化跳过芯片复位的对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_qwz_p0_p2_offline"
+title = "qwz 参考路径与本板参数的差异"
+status = "host-verified"
+next_action = ["tools/wifi/qwz/wifi-qwz-rxdma.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_cold_init_baseline"
+title = "Android 任务模式的冷启动参考"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot67_android_combo"
+title = "启动 67 的 WMI 0xa005 和 HTT 环通告"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot68_stock_wmiinit_qmi"
+title = "启动 68 对照原厂 WMI_INIT 与 QMI"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot69_stock_prescan"
+title = "启动 69 扫描前的 11 条 WMI 命令"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot70_stock_prescan_split"
+title = "启动 70 分离扫描前 WMI 与两条 HTT 命令"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot71_prescan_bisect"
+title = "启动 71 的分步比较及通道超时归类"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot72_dualmac_postvdev"
+title = "启动 72 的双 MAC 配置与 VDEV 后指令"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot73_stock_split"
+title = "启动 73 拆分原厂初始化参数"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot74_rxdma_diag"
+title = "启动 74 的 RXDMA 运行记录"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxring_tp_offline"
+title = "接收环尾指针的更新与读回"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_athdiag_sample"
+title = "Android 端控制器状态参考"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot75_q6dump"
+title = "启动 75 的 Q6 接收路径状态"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_hram_offline_re"
+title = "片内存储区与主机接收环的对应"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_scan_compare"
+title = "Android 已连接与仅扫描状态对照"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_rx_pause_offline_re"
+title = "接收暂停和恢复状态"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_readonly"
+title = "Q6 固件版本与只读样本对应"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_tp_writeback_offline"
+title = "RXDMA 尾指针写回、缓冲池归属和环映射"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_rxdma_hwio_readonly"
+title = "Android RXDMA 控制寄存器参考"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_ctl_offline_re"
+title = "88 个 RXDMA 控制字的语义"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_rxdma_vtable"
+title = "固件 RXDMA 硬件抽象接口"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot76_rxdma_diag"
+title = "启动 76 的控制字与 rx3buf 对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_halmac_4090_readonly"
+title = "HALMAC 双实例状态及相关控制位"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_f1_halmac_rom_trigger"
+title = "固件触发条件与 WMI 0x4003 的关联"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_g_offline_wmi_srng_audit"
+title = "跨启动 WMI 及 SRNG 初始化对照"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_h1_rxdma_ext_readonly"
+title = "RXDMA 扩展寄存器参考"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_i_outside_94_audit"
+title = "控制块以外的 R0 与内存映射差异"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_h2_umac90_readonly"
+title = "UMAC 控制寄存器基线"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_j_deep_offline_audit"
+title = "片内环状态与 UMAC 配置"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_k_desc_pmic_audit"
+title = "rx0、rx1、rx3 描述符和 PMIC 依赖"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_h3_rxole_umac_readonly"
+title = "RXOLE 与 UMAC 原厂参考"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot77_umac_diag_offline"
+title = "启动 77 的 UMAC 时钟请求核对"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot77_umac_diag_live"
+title = "启动 77 收敛到九项寄存器差异"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot77_9diffs_offline"
+title = "九项差异与 WMI 初值表第 13 项"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_part1_2_offline_fixes_and_outside95"
+title = "原厂初值修正及外围控制块比较"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_e0a3_e0b4bb_offline"
+title = "WBM、REO、PMM 与 CXC 寄存器范围"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_tcl_and_rxdma_rings_offline"
+title = "TCL 与四组固件环表及消费者位置"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_wmac_rxpcu_indirect_offline"
+title = "WMAC 的 RXPCU 与 RXDMA 交接"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_pre_vdev_cold_init_diff_offline"
+title = "VDEV_CREATE 前的冷启动层次比较"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_srng_cnss2_offline"
+title = "HAL_SRNG 接口及 CNSS2 参数"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxpcu_wbm_h4_baseline"
+title = "WBM、REO 和 RXPCU 原厂参考"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_pcie_mhi_smmu_offline"
+title = "PCIe、MHI、SMMU 设备树与模块对照"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot78_h4_offline_prep"
+title = "启动 78 的 WBM 与 RXPCU 对照范围"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot78_h4_device"
+title = "启动 78 的 17 个控制块样本"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot78_30diffs_offline"
+title = "启动 78 扫描前 30 项差异的归类"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_q6_tp_r0st_offline"
+title = "Q6 尾指针写回与 R0_ST 队列"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot79_offline"
+title = "启动 79 的 23 个数据环与 CE4 容量"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot79_q6peek_device"
+title = "启动 79 的 R2 状态与尾指针区"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot79_r2tp_lag_and_79b_offline"
+title = "R2 的 16 槽窗口及八帧滞后"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot79b_dp_full23_device"
+title = "启动 79B 的完整数据环对照"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot79b_offline_closure"
+title = "四个 R2 环与 BAR0 配置"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_wcss_umac14_h5_device"
+title = "WCSS 的 UMAC_REG 基线"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot80_q6peek_h5_offline"
+title = "启动 80 的附加状态对照范围"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot80_q6peek_h5_device"
+title = "启动 80 的 rx0、rx1、rx3 控制块"
+status = "device-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot80_h5_closure_offline"
+title = "五组寄存器差异与 VDEV 后断言的时序"
+status = "host-verified"
+next_action = ["tools/wifi/boot/wifi-boot-matrix.py"]
+
+[[area]]
+id = "wifi_wcn7850_qmi_phya_intsetup_closure_offline"
+title = "QMI、MLO 和物理层中断配置"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_deep_offline_audit"
+title = "启动 53 至 80 的 RXDMA 与 WMI_INIT 差异"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_r2tp_srng_offline_audit"
+title = "R2_TP 读数和实际写回地址的区分"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_wmi17_l2l5_offline_audit"
+title = "17 项 WMI 处理逻辑与寄存器范围"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_htt_srng_setup_offline_audit"
+title = "RXDMA 配置和 HTT 0x0b、0x0c 对照"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_qmi_wmi_rom_offline_audit"
+title = "QMI WLFW 分发和 WMI、HTT 固件路径"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-timeline.py"]
+
+[[area]]
+id = "wifi_wcn7850_l2l5_transport_rxdma_offline_audit"
+title = "传输层的五项差异与接收初始化"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot81_mlo_fwlog_offline_prep"
+title = "启动 81 的 MLO 配置及分级诊断"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot81a_mlo_fix_live"
+title = "启动 81A 的固定 MLO TLV 0x26 对照"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot81b_fwlog_live"
+title = "启动 81B 的固件日志通路"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_rxdma_r1_audit"
+title = "Q6 原厂参考与事件 0x1d011"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot82_fwlog_full_offline_prep"
+title = "启动 82 的事件边界与日志格式"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot82_fwlog_full_live"
+title = "启动 82 的 478 项 TLV 0x11 解码"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot83_fwlog_all_offline_prep"
+title = "启动 83 的 64 KiB、48 帧缓冲上限"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot83_fwlog_all_live"
+title = "启动 83 的 28 帧和 1608 项日志解码"
+status = "device-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot83_fwlog_xref_offline"
+title = "固件停止接收时的状态 0x8"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-fwlog-decode.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_dmac_irq_slp_r2"
+title = "两个 DMAC 实例的中断与睡眠计时基线"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_dmac3070_slptmr_offline"
+title = "DMAC 共用控制块和五个睡眠计时器"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot84_dmac3070_offline_prep"
+title = "启动 84 的 DMAC 与睡眠计时对照范围"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot84_dmac3070_live"
+title = "启动 84 的 DMAC 共用时钟请求差异"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot84_0db6_offline_closure"
+title = "DMAC 欠缺请求位与启动 77 对照"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_pmk8550_gpio3_r3"
+title = "PMK8550 GPIO3 的备用睡眠时钟配置"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_dmac_m0_6030_offline_xref"
+title = "DMAC_M0 状态与睡眠计时器"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_rx_tp_writeback_offline_xref"
+title = "HAL_SRNG 暂停恢复与尾指针写回"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_android_rxdma_r4"
+title = "两次采样中的 RXDMA R0 基址"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot85_pmk_clk_offline_prep"
+title = "启动 85 的 RXDMA 与 PMK8550 时钟对照"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot85b_pmk_clk_live"
+title = "启动 85B 的 GPIO3 功能选择与 rx1、rx3 写回"
+status = "device-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_pmk_clk_default_l7_audit"
+title = "PMK8550 GPIO3 的 32.768 kHz 时钟与加入流程"
+status = "host-verified"
+next_action = ["tools/wifi/rxdma/wifi-rxdma-hwcfg.py"]
+
+[[area]]
+id = "wifi_wcn7850_boot87_88_offline"
+title = "管理帧保护、32 位 IOVA 默认值及 WPA3 兼容性范围"
+status = "host-verified"
+next_action = ["tools/wifi/firmware/wifi-l7-join-audit.py"]

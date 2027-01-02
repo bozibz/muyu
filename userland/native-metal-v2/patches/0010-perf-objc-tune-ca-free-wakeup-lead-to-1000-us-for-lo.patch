@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 01:12:00 +0800
+Subject: [PATCH 10/21] perf(objc): tune ca-free-wakeup lead to 1000 us for
+ locked 120 fps
+
+Raises the ca-free-wakeup=1 early-wakeup lead from 500 us to 1000 us
+(with optional NM_V2_CA_WAKE_LEAD_US init-time override clamped 0..4000)
+so WindowServer keeps ~0.5-1.0 ms phase headroom before the 120 Hz vsync
+grid without falling past `due` into `ahead = start + 1.25 * refresh + 1 ms`.
+
+Measured on winQ-wsab-12g (auto-window-drag 13, 120 Hz):
+- 500 us control: 113.362 fps, 3.717% long (40/1076)
+- 1000 us (4 runs): 119.428 / 117.597 / 118.449 / 119.106 fps (0.190-1.299% long)
+- 1100 us: 119.107 fps, 0.561% long
+- 1500 us (3 runs): 114.652 / 111.486 / 113.164 fps (hits ahead cliff)
+- 1750/2000 us: 105.798 / 104.285 fps
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6a97a49..361622d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3156,6 +3156,16 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+                    !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
+             return;
+         }
++        // Tuned from 500 us to 1000 us for 120 Hz WindowServer phase headroom
++        // while staying below the ahead = start + 1.25 * refresh + 1 ms cliff.
++        double wakeLeadSec = 0.001;
++        if (const char *envLead = getenv("NM_V2_CA_WAKE_LEAD_US")) {
++            char *end = nullptr;
++            const long val = strtol(envLead, &end, 10);
++            if (end != envLead && val >= 0 && val <= 4000) {
++                wakeLeadSec = (double)val * 1e-6;
++            }
++        }
+         gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+         static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
+@@ -3176,12 +3186,13 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+             const double now = (double)nowNs * 1e-9;
+             const double start = (double)beganNs * 1e-9;
+             if (now - start > 1.0) return grid;
+-            const double due = start + effRefresh - 0.0005;
++            const double due = start + effRefresh - wakeLeadSec;
+             const double ahead = start + 1.25 * effRefresh + 0.001;
+             if (now < due) return due < grid ? due : grid;
+             return now > ahead ? now : ahead;
+         }));
+-        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u, lead=%.2f ms)",
++               refresh * 1e3, hz, wakeLeadSec * 1e3);
+     }
+ }
+ #if TARGET_OS_OSX

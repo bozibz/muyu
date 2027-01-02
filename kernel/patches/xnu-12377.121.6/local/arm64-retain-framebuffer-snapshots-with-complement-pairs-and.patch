@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:00:00 +0800
+Subject: [PATCH] arm64: retain framebuffer snapshots with complement pairs and
+ CRC
+
+Retain a complete grayscale framebuffer before reset. Complement pairs turn
+asymmetric RAM retention faults into erasures; repeated valid votes and CRC
+protect the frame. Use exact RLE to keep larger snapshots when they fit.
+
+Co-Authored-By: gpt-6-astra <noreply@openai.com>
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index c2426b2..585d6ba 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -54,6 +54,7 @@
+ #include <arm/cpu_data_internal.h>
+ #include <kern/kalloc.h>
+ #include <kern/misc_protos.h>
++#include <mach/mach_time.h>
+ #include <pexpert/arm64/boot.h>
+ #include <pexpert/pexpert.h>
+ #endif
+@@ -666,7 +667,164 @@ console_pstore_init(void)
+ /* DarwinBoot accepts only 32-bit BGRX GOP modes in the boot video descriptor. */
+ static uint8_t *fbdump_buffer;
+ static vm_offset_t fbdump_mapping;
+-static unsigned fbdump_width, fbdump_height;
++static unsigned fbdump_width, fbdump_height, fbdump_capacity;
++
++
++/* Complement pairs turn one-sided retention faults into detectable erasures. */
++#define FBDUMP_COPIES 17u
++#define FBDUMP_SLOT_BYTES 0x9000u
++#define FBDUMP_SLOT_OFFSET 0x200u
++
++struct fbdump_record {
++	uint8_t magic[8];
++	uint32_t version;
++	uint32_t header_bytes;
++	uint32_t width;
++	uint32_t height;
++	uint32_t payload_bytes;
++	uint32_t payload_crc32;
++	uint64_t boot_tag;
++	uint64_t capture_ticks;
++	uint32_t row_bytes;
++	uint32_t format;
++	uint32_t copies;
++	uint32_t header_crc32;
++};
++_Static_assert(sizeof(struct fbdump_record) == 64, "frame record header size");
++#define FBDUMP_PAYLOAD_LIMIT ((FBDUMP_SLOT_BYTES - FBDUMP_SLOT_OFFSET) / 2 - sizeof(struct fbdump_record))
++
++static volatile uint8_t *fbdump_mailbox;
++static uint64_t fbdump_boot_tag;
++
++static uint32_t
++fbdump_crc32(const uint8_t *data, size_t length)
++{
++	uint32_t crc = UINT32_MAX;
++	for (size_t i = 0; i < length; i++) {
++		crc ^= data[i];
++		for (unsigned bit = 0; bit < 8; bit++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++		}
++	}
++	return ~crc;
++}
++
++static void
++fbdump_prepare_mailbox(void)
++{
++	uint64_t base = 0, bytes = 0;
++	if (!PE_parse_boot_argn("fbdump-mailbox", &base, sizeof(base)) || base == 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("fbdump-mailbox-size", &bytes, sizeof(bytes));
++	(void)PE_parse_boot_argn("fbdump-id", &fbdump_boot_tag, sizeof(fbdump_boot_tag));
++	const vm_size_t length = FBDUMP_COPIES * FBDUMP_SLOT_BYTES;
++	if ((base & PAGE_MASK) || bytes < length || base > UINT64_MAX - length) {
++		printf("FBDUMP: mailbox does not fit the configured region\n");
++		return;
++	}
++	vm_offset_t mapping = ml_io_map(base, length);
++	if (mapping == 0) {
++		printf("FBDUMP: mailbox mapping failed\n");
++		return;
++	}
++	fbdump_mailbox = (volatile uint8_t *)mapping;
++	for (unsigned copy = 0; copy < FBDUMP_COPIES; copy++) {
++		volatile uint8_t *record = fbdump_mailbox + copy * FBDUMP_SLOT_BYTES + FBDUMP_SLOT_OFFSET;
++		for (unsigned i = 0; i < 8; i++) {
++			record[i] = 0;
++			record[sizeof(struct fbdump_record) + i] = 0;
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	printf("FBDUMP: mailbox ready, %u copies, tag %llu\n", FBDUMP_COPIES, fbdump_boot_tag);
++}
++
++static void
++fbdump_save_mailbox(const uint8_t *payload, unsigned bytes, unsigned width, unsigned height, unsigned format)
++{
++	if (fbdump_mailbox == NULL) {
++		return;
++	}
++	const struct fbdump_record initial = {
++		.magic = { 'E', 'R', 'H', 'A', 'I', 'F', 'B', '3' },
++		.version = 3,
++		.header_bytes = sizeof(struct fbdump_record),
++		.width = width,
++		.height = height,
++		.payload_bytes = bytes,
++		.payload_crc32 = fbdump_crc32(payload, bytes),
++		.boot_tag = fbdump_boot_tag,
++		.capture_ticks = mach_absolute_time(),
++		.row_bytes = width,
++		.format = format,
++		.copies = FBDUMP_COPIES,
++	};
++	struct fbdump_record header = initial;
++	header.header_crc32 = fbdump_crc32((const uint8_t *)&header, sizeof(header) - sizeof(header.header_crc32));
++	for (unsigned copy = 0; copy < FBDUMP_COPIES; copy++) {
++		volatile uint8_t *record = fbdump_mailbox + copy * FBDUMP_SLOT_BYTES + FBDUMP_SLOT_OFFSET;
++		for (unsigned i = 0; i < header.payload_bytes; i++) {
++			record[2 * sizeof(header) + i] = payload[i];
++			record[2 * sizeof(header) + header.payload_bytes + i] = (uint8_t)~payload[i];
++		}
++		__builtin_arm_dsb(0xf);
++		for (unsigned i = 0; i < sizeof(header); i++) {
++			record[i] = ((const uint8_t *)&header)[i];
++			record[sizeof(header) + i] = (uint8_t)~((const uint8_t *)&header)[i];
++		}
++		__builtin_arm_dsb(0xf);
++	}
++	char line[128];
++	int count = snprintf(line, sizeof(line), "\nFBDUMP mailbox %ux%u format=%u bytes=%u crc32=%08x\n",
++	    width, height, format, bytes, header.payload_crc32);
++	console_pstore_put(line, count);
++
++}
++
++static unsigned
++fbdump_encode_rle(const uint8_t *gray, unsigned pixels, uint8_t *encoded, unsigned limit)
++{
++	unsigned used = 0;
++	for (unsigned offset = 0; offset < pixels;) {
++		unsigned run = 1;
++		while (run < 255 && offset + run < pixels && gray[offset + run] == gray[offset]) {
++			run++;
++		}
++		if (limit - used < 2) {
++			return 0;
++		}
++		encoded[used++] = (uint8_t)run;
++		encoded[used++] = gray[offset];
++		offset += run;
++	}
++	return used;
++}
++
++static void
++fbdump_sample_frame(uint8_t *gray, unsigned w, unsigned h)
++{
++	const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
++	const unsigned long sw = v->v_width, sh = v->v_height, stride = v->v_rowBytes;
++	const vm_offset_t fb = fbdump_mapping;
++	for (unsigned y = 0; y < h; y++) {
++		unsigned long top = y * sh / h, bottom = (y + 1) * sh / h;
++		for (unsigned x = 0; x < w; x++) {
++			unsigned long left = x * sw / w, right = (x + 1) * sw / w;
++			uint64_t sum = 0;
++			for (unsigned long sy = top; sy < bottom; sy++) {
++				const volatile uint32_t *row = (const volatile uint32_t *)(fb + sy * stride);
++				for (unsigned long sx = left; sx < right; sx++) {
++					uint32_t p = row[sx];
++					sum += 77 * ((p >> 16) & 255) + 150 * ((p >> 8) & 255) + 29 * (p & 255);
++				}
++			}
++			unsigned long count = (right - left) * (bottom - top);
++			gray[y * w + x] = (uint8_t)((sum + 128 * count) / (256 * count));
++		}
++	}
++
++}
+ 
+ static void
+ console_prepare_boot_framebuffer(void)
+@@ -683,12 +841,16 @@ console_prepare_boot_framebuffer(void)
+ 		return;
+ 	}
+ 
+-	/* Fit either orientation in 256 x 256; even a square is < 89 KiB on the console. */
+-	const unsigned long scale = MAX(256ul, MAX(sw, sh));
+-	const unsigned w = (unsigned)MAX(1ul, sw * 256 / scale);
+-	const unsigned h = (unsigned)MAX(1ul, sh * 256 / scale);
+-	const unsigned pixels = w * h, b64_size = ((pixels + 2) / 3) * 4;
+-	const size_t alloc_size = pixels + b64_size + (b64_size + 75) / 76 + 96;
++	/* Allocate before reset: the largest sample and either RLE or console output. */
++	fbdump_prepare_mailbox();
++	const unsigned dimension = fbdump_mailbox != NULL ? 1024 : 256;
++	const unsigned long scale = MAX((unsigned long)dimension, MAX(sw, sh));
++	const unsigned w = (unsigned)MAX(1ul, sw * dimension / scale);
++	const unsigned h = (unsigned)MAX(1ul, sh * dimension / scale);
++	const unsigned pixels = w * h;
++	const unsigned b64_size = ((256 * 256 + 2) / 3) * 4;
++	const size_t output_size = MAX(FBDUMP_PAYLOAD_LIMIT, b64_size + (b64_size + 75) / 76 + 96);
++	const size_t alloc_size = pixels + output_size;
+ 	uint8_t *gray = kalloc_data(alloc_size, Z_WAITOK);
+ 	if (gray == NULL) {
+ 		printf("FBDUMP: thumbnail allocation failed\n");
+@@ -700,6 +862,7 @@ console_prepare_boot_framebuffer(void)
+ 	fbdump_mapping = io_map(v->v_baseAddr, length, VM_WIMG_WCOMB, VM_PROT_READ, false);
+ 	fbdump_width = w;
+ 	fbdump_height = h;
++	fbdump_capacity = pixels;
+ 	os_atomic_store(&fbdump_buffer, gray, release);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, console_prepare_boot_framebuffer);
+@@ -713,26 +876,31 @@ console_dump_boot_framebuffer(void)
+ 		return;
+ 	}
+ 	console_report_panel_reset("before-fbdump");
+-	const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
+-	const unsigned long sw = v->v_width, sh = v->v_height, stride = v->v_rowBytes;
+-	const unsigned w = fbdump_width, h = fbdump_height, pixels = w * h;
+-	const vm_offset_t fb = fbdump_mapping;
+-	for (unsigned y = 0; y < h; y++) {
+-		unsigned long top = y * sh / h, bottom = (y + 1) * sh / h;
+-		for (unsigned x = 0; x < w; x++) {
+-			unsigned long left = x * sw / w, right = (x + 1) * sw / w;
+-			uint64_t sum = 0;
+-			for (unsigned long sy = top; sy < bottom; sy++) {
+-				const volatile uint32_t *row = (const volatile uint32_t *)(fb + sy * stride);
+-				for (unsigned long sx = left; sx < right; sx++) {
+-					uint32_t p = row[sx];
+-					sum += 77 * ((p >> 16) & 255) + 150 * ((p >> 8) & 255) + 29 * (p & 255);
+-				}
++	if (fbdump_mailbox != NULL) {
++		static const unsigned dimensions[] = { 1024, 512, 256, 160 };
++		const Boot_Video *v = &((const boot_args *)PE_state.bootArgs)->Video;
++		uint8_t *encoded = gray + fbdump_capacity;
++		for (unsigned i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); i++) {
++			unsigned dimension = dimensions[i];
++			unsigned long scale = MAX((unsigned long)dimension, MAX(v->v_width, v->v_height));
++			unsigned width = (unsigned)MAX(1ul, v->v_width * dimension / scale);
++			unsigned height = (unsigned)MAX(1ul, v->v_height * dimension / scale);
++			fbdump_sample_frame(gray, width, height);
++			unsigned bytes = fbdump_encode_rle(gray, width * height, encoded, FBDUMP_PAYLOAD_LIMIT);
++			if (bytes != 0) {
++				fbdump_save_mailbox(encoded, bytes, width, height, 2);
++				return;
++			}
++			if (dimension == 160 && width * height <= FBDUMP_PAYLOAD_LIMIT) {
++				fbdump_save_mailbox(gray, width * height, width, height, 1);
++				return;
+ 			}
+-			unsigned long count = (right - left) * (bottom - top);
+-			gray[y * w + x] = (uint8_t)((sum + 128 * count) / (256 * count));
+ 		}
++		printf("FBDUMP: complete frame exceeds mailbox capacity\n");
++		return;
+ 	}
++	const unsigned w = fbdump_width, h = fbdump_height, pixels = w * h;
++	fbdump_sample_frame(gray, w, h);
+ 
+ 	static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 	char *text = (char *)(gray + pixels);

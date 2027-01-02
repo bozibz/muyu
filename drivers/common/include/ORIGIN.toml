@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "package/PianoKeyboard/CmdDb.h",
+    "package/PianoKeyboard/UPSTREAM",
+]
+modifications = "Unmodified file contents. Local paths and license sidecars added."
+
+[files]
+"CmdDb.h" = "package/PianoKeyboard/CmdDb.h"
+"CmdDb.UPSTREAM" = "package/PianoKeyboard/UPSTREAM"

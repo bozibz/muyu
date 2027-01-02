@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 15 Dec 2026 19:40:00 +0800
+Subject: [PATCH] arm64: force WFI on next_idle_short, export idle ticks, and count wakeups/SIGP
+
+---
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..db27a54 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -57,17 +57,20 @@
+ #include <arm/machine_routines.h>
+ #include <arm64/proc_reg.h>
+ #include <libkern/OSAtomic.h>
++#include <kern/startup.h>
+ 
+ SECURITY_READ_ONLY_LATE(struct percpu_base) percpu_base;
+ vm_address_t     percpu_base_cur;
+ cpu_data_t       PERCPU_DATA(cpu_data);
+ cpu_data_entry_t CpuDataEntries[MAX_CPUS];
+ 
+ static LCK_GRP_DECLARE(cpu_lck_grp, "cpu_lck_grp");
+ static LCK_RW_DECLARE(cpu_state_lock, &cpu_lck_grp);
+ static LCK_MTX_DECLARE(cpu_xcall_mtx, &cpu_lck_grp);
+ 
+ unsigned int    real_ncpus = 1;
++uint64_t        piano_sigp_stats[6];
++static TUNABLE(uint32_t, piano_ipi_stats_en, "piano-ipi-stats", 0);
+ boolean_t       idle_enable = FALSE;
+ uint64_t        wake_abstime = 0x0ULL;
+ 
+@@ -503,6 +506,21 @@ cpu_signal_internal(cpu_data_t *target_proc,
+ 	__builtin_arm_dsb(DSB_ISHST);
+ 
+ 	if (!(target_proc->cpu_signal & SIGPdisabled)) {
++		if (__improbable(piano_ipi_stats_en)) {
++			unsigned sig_idx = 5;
++			if (defer || (signal & SIGPdeferred)) {
++				sig_idx = 2;
++			} else if (signal & (SIGPxcall | SIGPxcallImm)) {
++				sig_idx = 3;
++			} else if (signal & SIGPast) {
++				sig_idx = 1;
++			} else if (signal == SIGPnop) {
++				sig_idx = 0;
++			} else if (signal & SIGPTimerLocal) {
++				sig_idx = 4;
++			}
++			os_atomic_inc(&piano_sigp_stats[sig_idx], relaxed);
++		}
+ 		/* Make sure cpu_phys_id is actually initialized */
+ 		assert3u(os_atomic_load(&target_proc->cpu_flags, relaxed) & (InitState | StartedState),
+ 		    ==, InitState | StartedState);
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 48d9bb9..bfc960e 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -155,8 +155,12 @@ struct piano_idle_cpu {
+ 	uint8_t  disabled[PIANO_IDLE_LEVELS];
+ 	int64_t  last_error;
+ 	uint64_t reset_resumes;
++	/* live active-idle entry timestamp (0 when not idle) & short-WFI stats */
++	uint64_t idle_enter_t0;
++	uint64_t short_wfi;
+ 	/* the summary's previous sample */
+ 	uint64_t seen_ticks[PIANO_IDLE_LEVELS], seen_entries[PIANO_IDLE_LEVELS], seen_at;
++	uint64_t seen_short_wfi, seen_timer_cnt, seen_ipi_cnt;
+ 	/* power-down (piano-cpuidle-pd): what the reset path restores, and the entry being accounted */
+ 	volatile uint32_t pd_pending;
+ 	uint32_t pd_level;
+@@ -1130,6 +1134,7 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 	}
+ 	pc->entries[level]++;
+ 	pc->ticks[level] += piano_counter() - t0;
++	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	return level;
+ }
+ 
+@@ -1141,6 +1146,12 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 		piano_idle_cpu_setup(cdp, pc);
+ 	}
+ 	const uint64_t t0 = piano_counter();
++	os_atomic_store(&pc->idle_enter_t0, t0, release);
++	if (current_processor()->next_idle_short) {
++		pc->short_wfi++;
++		(void)piano_idle_do(cdp, pc, 0, 0, t0, true);
++		return;
++	}
+ 	uint32_t param = 0;
+ 	int level = piano_idle_pick(pc, cdp->cpu_number, os_atomic_load(&piano_cpuidle_cur, relaxed), mach_absolute_time(),
+ 	    cdp->rtcPop, &param);
+@@ -1169,6 +1180,43 @@ piano_cpuidle_reset_resume(cpu_data_t *cdp)
+ 	pc->reset_resumes++;
+ 	pc->entries[pc->pd_level]++;
+ 	pc->ticks[pc->pd_level] += piano_counter() - pc->pd_t0;
++	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
++}
++
++int
++piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8])
++{
++	if (!piano_cpuidle_on || now_out == NULL || idle_out == NULL) {
++		return 0;
++	}
++	const uint64_t now = piano_counter();
++	*now_out = now;
++	for (unsigned cpu = 0; cpu < 8u && cpu < MAX_CPUS; cpu++) {
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		if (!pc->ready) {
++			idle_out[cpu] = 0ULL;
++			continue;
++		}
++		uint64_t sum = 0ULL;
++		uint64_t t0 = 0ULL;
++		for (int attempt = 0; attempt < 3; attempt++) {
++			uint64_t t0_a = os_atomic_load(&pc->idle_enter_t0, acquire);
++			sum = 0ULL;
++			for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
++				sum += pc->ticks[l];
++			}
++			uint64_t t0_b = os_atomic_load(&pc->idle_enter_t0, acquire);
++			t0 = t0_b;
++			if (t0_a == t0_b) {
++				break;
++			}
++		}
++		if (t0 != 0ULL && now > t0) {
++			sum += now - t0;
++		}
++		idle_out[cpu] = sum;
++	}
++	return 1;
+ }
+ 
+ /* ---- latency holds ---- */
+@@ -1371,6 +1419,40 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 			}
+ 		}
+ 	}
++	extern uint64_t piano_sigp_stats[6];
++	static uint64_t seen_sigp[6];
++	uint64_t sigp_d[6] = {0};
++	for (int si = 0; si < 6; si++) {
++		uint64_t cur_s = os_atomic_load(&piano_sigp_stats[si], relaxed);
++		sigp_d[si] = cur_s - seen_sigp[si];
++		seen_sigp[si] = cur_s;
++	}
++	char wbuf[240];
++	size_t wn = 0;
++	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS; cpu++) {
++		struct piano_idle_cpu *pc = &piano_idle[cpu];
++		uint64_t dt = 0, di = 0, dsw = 0;
++		if (pc->ready) {
++			const cpu_data_t *cdp = cpu_datap((int)cpu);
++			if (cdp != NULL) {
++				uint64_t tc = cdp->cpu_stat.timer_cnt;
++				uint64_t ic = cdp->cpu_stat.ipi_cnt;
++				dt = tc - pc->seen_timer_cnt;
++				di = ic - pc->seen_ipi_cnt;
++				pc->seen_timer_cnt = tc;
++				pc->seen_ipi_cnt = ic;
++			}
++			dsw = pc->short_wfi - pc->seen_short_wfi;
++			pc->seen_short_wfi = pc->short_wfi;
++		}
++		wn += (size_t)snprintf(wbuf + wn, sizeof(wbuf) > wn ? sizeof(wbuf) - wn : 0,
++		    "%s%u(%llu/%llu/%llu)", cpu ? " " : "", cpu,
++		    (unsigned long long)dt, (unsigned long long)di, (unsigned long long)dsw);
++	}
++	printf("piano-cpuidle: wakeups c0..7(t/i/sw): %s\n", wbuf);
++	printf("piano-cpuidle: sigp nop=%llu ast=%llu def=%llu xcall=%llu tmr=%llu oth=%llu\n",
++	    (unsigned long long)sigp_d[0], (unsigned long long)sigp_d[1], (unsigned long long)sigp_d[2],
++	    (unsigned long long)sigp_d[3], (unsigned long long)sigp_d[4], (unsigned long long)sigp_d[5]);
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-cpuidle: RPMh sleep %s\n", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+@@ -3213,6 +3295,12 @@ piano_cpuidle_latency_release(int handle __unused)
+ {
+ }
+ 
++int
++piano_cpuidle_snapshot_ticks(uint64_t *now_out __unused, uint64_t idle_out[8] __unused)
++{
++	return 0;
++}
++
+ /* ==== k27 0062 stubs begin ==== */
+ size_t
+ piano_sleep_format(char *buf, size_t len)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 97fab3d..6f3f017 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -35,6 +35,7 @@ int piano_cpuidle_set_level(int level);
+  */
+ int piano_cpuidle_latency_hold(uint32_t max_exit_us);
+ void piano_cpuidle_latency_release(int handle);
++int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]);
+ 
+ /* k27 0062: piano-sleep=1. machdep.piano_sleep (string). */
+ size_t piano_sleep_format(char *buf, size_t len);

@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:00:00 +0800
+Subject: [PATCH] tu: Render to the depth and stencil of two images
+
+Vulkan asks that the depth and the stencil attachment of dynamic rendering
+are one view. Metal lets them be two textures, and the hardware has an
+address, a pitch and a place in GMEM for each of them, as D32S8 with its two
+planes already uses.
+
+So a pass with two images gets one view with the plane of depth from one and
+that of stencil from the other, and stays the pass of one D32S8 attachment to
+everything after it. What looked at the format of the image now looks at that
+of the view. The two may differ in size, so whether BLIT events can move them
+is asked of both. Depth has to be D32: the first draw with D16 and a separate
+stencil hangs the GPU.
+
+Of a multisampled attachment depth, stencil or each of them can be resolved,
+to one image or to two. Resolving one no longer overwrites the other in a
+target that has both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_clear_blit.cc |  58 ++++++++++-------
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 115 ++++++++++++++++++++++++++++++----
+ src/freedreno/vulkan/tu_cmd_buffer.h  |   1 +
+ src/freedreno/vulkan/tu_image.cc      |   1 +
+ src/freedreno/vulkan/tu_image.h       |  15 ++++-
+ src/freedreno/vulkan/tu_pass.cc       |   3 +-
+ 6 files changed, 156 insertions(+), 37 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 83e2eb1..9e7412d 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4303,8 +4303,8 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
+           (vk_format_is_depth_or_stencil(src->image->vk.format) &&
+            vk_format_is_depth_or_stencil(dst->image->vk.format)));
+ 
+-   bool src_separate_ds = src->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+-   bool dst_separate_ds = dst->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
++   bool src_separate_ds = src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
++   bool dst_separate_ds = dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+ 
+    if (dst_separate_ds) {
+       resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT,
+@@ -4314,7 +4314,8 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
+                      src, dst, layer_mask, layers, per_layer_rect, rect,
+                      src_separate_ds, dst_separate_ds);
+    } else {
+-      resolve_sysmem<CHIP>(cmd, cs, src->vk.format, dst->vk.format,
++      resolve_sysmem<CHIP>(cmd, cs,
++                     src_separate_ds ? dst->vk.format : src->vk.format, dst->vk.format,
+                      src, dst, layer_mask, layers, per_layer_rect, rect,
+                      src_separate_ds, dst_separate_ds);
+    }
+@@ -5978,10 +5979,9 @@ tu_end_load_store_cond_exec(struct tu_cmd_buffer *cmd,
+  * image that has no padding after its rows. Outside of it even a load faults.
+  */
+ static bool
+-tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
++tu_blocks_leave_view(struct tu_cmd_buffer *cmd, const struct fdl6_view *view)
+ {
+    const struct fd_dev_info *info = cmd->device->physical_device->info;
+-   const struct fdl6_view *view = &cmd->state.attachments[a]->view;
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+@@ -5997,6 +5997,15 @@ tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
+    return false;
+ }
+ 
++static bool
++tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   const struct tu_image_view *iview = cmd->state.attachments[a];
++
++   return tu_blocks_leave_view(cmd, tu_image_view_fdl_view(iview, false)) ||
++          tu_blocks_leave_view(cmd, tu_image_view_fdl_view(iview, true));
++}
++
+ template <chip CHIP>
+ void
+ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+@@ -6223,25 +6232,12 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ }
+ 
+ static bool
+-tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
++tu_view_store_unaligned(struct tu_cmd_buffer *cmd, const struct fdl6_view *view)
+ {
+    struct tu_physical_device *phys_dev = cmd->device->physical_device;
+-   const struct tu_image_view *iview = cmd->state.attachments[a];
+-
+-   /* Unaligned store is incredibly rare in CTS, we have to force it to test. */
+-   if (TU_DEBUG(UNALIGNED_STORE) || tu_attachment_blocks_leave_image(cmd, a))
+-      return true;
+-
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+-   /* With subsampling, the formula below doesn't work, but we already
+-    * conditionally use A2D for the unaligned blits at the edge. Just return
+-    * false here.
+-    */
+-   if (iview->image->vk.create_flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+-      return false;
+-
+    for (unsigned i = 0; i < render_area_count; i++) {
+       const VkRect2D *render_area = &cmd->state.render_areas[i];
+       uint32_t x1 = render_area->offset.x;
+@@ -6253,10 +6249,10 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+        * have the required y padding in the layout (except for the last level)
+        */
+       bool need_y2_align =
+-         y2 != iview->view.height || iview->view.need_y2_align;
++         y2 != view->height || view->need_y2_align;
+ 
+       if (x1 % phys_dev->info->gmem_align_w ||
+-          (x2 % phys_dev->info->gmem_align_w && x2 != iview->view.width) ||
++          (x2 % phys_dev->info->gmem_align_w && x2 != view->width) ||
+           y1 % phys_dev->info->gmem_align_h ||
+           (y2 % phys_dev->info->gmem_align_h && need_y2_align))
+          return true;
+@@ -6265,6 +6261,26 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+    return false;
+ }
+ 
++static bool
++tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   const struct tu_image_view *iview = cmd->state.attachments[a];
++
++   /* Unaligned store is incredibly rare in CTS, we have to force it to test. */
++   if (TU_DEBUG(UNALIGNED_STORE) || tu_attachment_blocks_leave_image(cmd, a))
++      return true;
++
++   /* With subsampling, the formula of tu_view_store_unaligned() doesn't work,
++    * but we already conditionally use A2D for the unaligned blits at the edge.
++    * Just return false here.
++    */
++   if (iview->image->vk.create_flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
++      return false;
++
++   return tu_view_store_unaligned(cmd, tu_image_view_fdl_view(iview, false)) ||
++          tu_view_store_unaligned(cmd, tu_image_view_fdl_view(iview, true));
++}
++
+ /* The fast path cannot handle mismatched mutability. */
+ static bool
+ tu_attachment_store_mismatched_mutability(struct tu_cmd_buffer *cmd, uint32_t a,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 40af823..e32fc66 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4064,6 +4064,16 @@ tu6_tile_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    tu_cs_sanity_check(cs);
+ }
+ 
++static VkResult
++tu_allocate_transient_image(struct tu_cmd_buffer *cmd, struct tu_image *image)
++{
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++       image->mem->bo)
++      return VK_SUCCESS;
++
++   return tu_allocate_lazy_memory(cmd->device, image->mem);
++}
++
+ static VkResult
+ tu_allocate_transient_attachments(struct tu_cmd_buffer *cmd, bool sysmem)
+ {
+@@ -4072,19 +4082,20 @@ tu_allocate_transient_attachments(struct tu_cmd_buffer *cmd, bool sysmem)
+ 
+    for (unsigned i = 0; i < fb->attachment_count; i++) {
+       const struct tu_image_view *iview = cmd->state.attachments[i];
+-      if (iview && !(iview->image->vk.create_flags &
+-                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+-          !iview->image->mem->bo &&
+-          (sysmem || rp->attachments[i].load ||
+-           rp->attachments[i].load_stencil ||
+-           rp->attachments[i].store ||
+-           rp->attachments[i].store_stencil ||
+-           iview == cmd->state.lrz.image_view)) {
+-         VkResult result = tu_allocate_lazy_memory(cmd->device,
+-                                                   iview->image->mem);
+-         if (result != VK_SUCCESS)
+-            return result;
+-      }
++      if (!iview)
++         continue;
++
++      const bool in_memory = sysmem || rp->attachments[i].load ||
++                             rp->attachments[i].load_stencil ||
++                             rp->attachments[i].store ||
++                             rp->attachments[i].store_stencil;
++      VkResult result = VK_SUCCESS;
++      if (in_memory || iview == cmd->state.lrz.image_view)
++         result = tu_allocate_transient_image(cmd, iview->image);
++      if (result == VK_SUCCESS && in_memory)
++         result = tu_allocate_transient_image(cmd, iview->stencil_image);
++      if (result != VK_SUCCESS)
++         return result;
+    }
+ 
+    return VK_SUCCESS;
+@@ -7519,6 +7530,79 @@ tu_emit_rendering_attachment_locations(struct tu_cmd_buffer *cmd)
+    }
+ }
+ 
++/* One view of the depth of a view and the stencil of another, either of which
++ * may be missing. Depth's image is the one that has the LRZ buffer.
++ */
++static VkImageView
++tu_join_ds_views(struct tu_image_view *joined,
++                 VkImageView _depth,
++                 VkImageView _stencil)
++{
++   VK_FROM_HANDLE(tu_image_view, depth, _depth);
++   VK_FROM_HANDLE(tu_image_view, stencil, _stencil);
++
++   if (depth == stencil)
++      return _depth;
++
++   *joined = depth ? *depth : *stencil;
++   joined->vk.format = tu_join_ds_formats(
++      depth ? vk_format_depth_only(depth->vk.format) : VK_FORMAT_UNDEFINED,
++      stencil ? VK_FORMAT_S8_UINT : VK_FORMAT_UNDEFINED);
++   joined->view = *tu_image_view_fdl_view(depth ? depth : stencil, !depth);
++   if (depth && stencil) {
++      joined->stencil_image = stencil->image;
++      joined->view_ds_other_aspect = *tu_image_view_fdl_view(stencil, true);
++      joined->view_depth = &joined->view;
++      joined->view_stencil = &joined->view_ds_other_aspect;
++   }
++
++   return tu_image_view_to_handle(joined);
++}
++
++/* The rest of the driver knows one depth/stencil attachment, that of depth if
++ * there is one, and one image it resolves to. The hardware has an address, a
++ * pitch and a place in GMEM for each of depth and stencil, so nothing needs
++ * them to be in one image, as Vulkan asks.
++ */
++static void
++tu_join_ds_attachments(struct tu_cmd_buffer *cmd,
++                       VkRenderingInfo *info,
++                       VkRenderingAttachmentInfo *joined)
++{
++   const VkRenderingAttachmentInfo *aspects[2] = {info->pDepthAttachment,
++                                                  info->pStencilAttachment};
++   VkImageView views[2] = {}, resolves[2] = {};
++   VkResolveModeFlagBits mode = VK_RESOLVE_MODE_NONE;
++
++   for (unsigned i = 0; i < 2; i++) {
++      if (!aspects[i] || !aspects[i]->imageView)
++         continue;
++
++      views[i] = aspects[i]->imageView;
++      if (aspects[i]->resolveMode != VK_RESOLVE_MODE_NONE &&
++          aspects[i]->resolveImageView) {
++         resolves[i] = aspects[i]->resolveImageView;
++         mode = aspects[i]->resolveMode;
++      }
++   }
++
++   if (!views[0] && !views[1])
++      return;
++
++   *joined = views[0] ? *aspects[0] : *aspects[1];
++   if (views[0] && views[1])
++      joined->imageView =
++         tu_join_ds_views(&cmd->dynamic_ds_iview, views[0], views[1]);
++   joined->resolveMode = mode;
++   joined->resolveImageView = tu_join_ds_views(
++      &cmd->dynamic_ds_resolve_iview, resolves[0], resolves[1]);
++
++   if (views[0])
++      info->pDepthAttachment = joined;
++   else
++      info->pStencilAttachment = joined;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7526,6 +7610,11 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   VkRenderingInfo info = *pRenderingInfo;
++   VkRenderingAttachmentInfo ds_info;
++   tu_join_ds_attachments(cmd, &info, &ds_info);
++   pRenderingInfo = &info;
++
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index a113e43..d835ca6 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -771,6 +771,7 @@ struct tu_cmd_buffer
+    struct tu_subpass_attachment dynamic_unresolve_attachments[MAX_RTS + 1];
+    const struct tu_image_view *dynamic_attachments[3 * (MAX_RTS + 1) + 2];
+    VkClearValue dynamic_clear_values[3 * (MAX_RTS + 1)];
++   struct tu_image_view dynamic_ds_iview, dynamic_ds_resolve_iview;
+    struct tu_image_view dynamic_msrtss_iviews[MAX_RTS + 1];
+    struct tu_image dynamic_msrtss_images[MAX_RTS + 1];
+ 
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 31e118d..df563ae 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -189,6 +189,7 @@ tu_image_view_init(struct tu_device *device,
+    assert(iview->vk.format != VK_FORMAT_UNDEFINED);
+ 
+    iview->image = image;
++   iview->stencil_image = image;
+ 
+    const struct fdl_layout *layouts[3];
+ 
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+index 942cdfc..2e54cf5 100644
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -85,6 +85,7 @@ struct tu_image_view
+    struct vk_image_view vk;
+ 
+    struct tu_image *image; /**< VkImageViewCreateInfo::image */
++   struct tu_image *stencil_image; /**< differs in views of two images */
+ 
+    struct fdl6_view view;
+    struct fdl6_view view_ds_other_aspect; /* for d32s8 separate depth/stencil */
+@@ -97,10 +98,22 @@ struct tu_image_view
+ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image_view, vk.base, VkImageView,
+                                VK_OBJECT_TYPE_IMAGE_VIEW);
+ 
++/* The format of an attachment made of a depth and a stencil image, either of
++ * which may be missing.
++ */
++static inline VkFormat
++tu_join_ds_formats(VkFormat depth, VkFormat stencil)
++{
++   if (stencil == VK_FORMAT_UNDEFINED || stencil == depth)
++      return depth;
++
++   return depth == VK_FORMAT_UNDEFINED ? stencil : VK_FORMAT_D32_SFLOAT_S8_UINT;
++}
++
+ static inline const struct fdl6_view *
+ tu_image_view_fdl_view(const struct tu_image_view *iview, bool stencil)
+ {
+-   if (iview->image->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT)
++   if (iview->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+       return &iview->view;
+ 
+    return stencil ? iview->view_stencil : iview->view_depth;
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 847f7d9..7af73e6 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -2010,8 +2010,7 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
+    if (depth_format != VK_FORMAT_UNDEFINED ||
+        stencil_format != VK_FORMAT_UNDEFINED) {
+       struct tu_render_pass_attachment *att = &pass->attachments[a];
+-      att->format = depth_format != VK_FORMAT_UNDEFINED ?
+-         depth_format : stencil_format;
++      att->format = tu_join_ds_formats(depth_format, stencil_format);
+       att->samples = subpass->samples;
+       subpass->depth_stencil_attachment.attachment = a++;
+       subpass->depth_used = depth_format != VK_FORMAT_UNDEFINED;

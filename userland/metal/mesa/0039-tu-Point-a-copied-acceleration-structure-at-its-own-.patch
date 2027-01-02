@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:11:29 +0800
+Subject: [PATCH] tu: Point a copied acceleration structure at its own nodes
+
+The copy took the header as it was, with the address of the original's nodes
+and of the original itself. A ray that starts in the copy walked the original,
+and so did one that reaches it through a TLAS, whose encoder takes bvh_ptr
+from there. After a compaction the original is usually gone at once.
+
+Based on a patch of AetherMetal.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/bvh/copy.comp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/freedreno/vulkan/bvh/copy.comp b/src/freedreno/vulkan/bvh/copy.comp
+--- a/src/freedreno/vulkan/bvh/copy.comp
++++ b/src/freedreno/vulkan/bvh/copy.comp
+@@ -76,6 +76,15 @@ main(void)
+       DEREF(REF(uvec4)(copy_dst_addr + offset)) =
+          DEREF(REF(uvec4)(copy_src_addr + offset));
+ 
++      /* The header points at the original and at its nodes. */
++      if (args.mode != TU_COPY_MODE_SERIALIZE) {
++         REF(tu_accel_struct_header) copied = REF(tu_accel_struct_header)(copy_dst_addr);
++         if (offset == 16) /* where bvh_ptr is, at 24 */
++            DEREF(copied).bvh_ptr = copy_dst_addr + (DEREF(header).bvh_ptr - DEREF(header).self_ptr);
++         else if (offset == 80)
++            DEREF(copied).self_ptr = copy_dst_addr;
++      }
++
+       /* Do the adjustment inline in the same invocation that copies the data so that we don't have
+        * to synchronize. */
+       if (offset < instance_end && offset >= instance_offset &&

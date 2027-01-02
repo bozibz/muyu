@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muyu <muyu@local>
+Date: Tue, 22 Dec 2026 09:31:33 +0800
+Subject: [PATCH] vfs: restore lock-free v_fmlink fast path in firmlink lookup
+
+muyu-deep-audit-fixes.patch removed the lock-free v_fmlink == NULL check
+from vnode_getfirmlink() and added unconditional vnode_lock_spin() and
+NAME_CACHE_LOCK_SHARED() calls on every lookup_handle_found_vnode() and
+'..' traversal, causing 8-core contention on the global name cache lock.
+
+Publish v_fmlink updates with release ordering under NAME_CACHE_LOCK() in
+vnode_setasfirmlink() and cache_purge_locked(), and check
+os_atomic_load(&vp->v_fmlink, relaxed) before taking NAME_CACHE_LOCK_SHARED()
+or vnode_lock_spin() on the fast path.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
+index db3d77f..90941bd 100644
+--- a/bsd/vfs/vfs_cache.c
++++ b/bsd/vfs/vfs_cache.c
+@@ -1186,7 +1186,7 @@ vnode_update_identity(vnode_t vp, vnode_t dvp, const char *name, int name_len, u
+ 			if (old_fvp) {
+ 				vnode_lock_spin(vp);
+ 				vp->v_flag &= ~VFMLINKTARGET;
+-				vp->v_fmlink = NULLVP;
++				os_atomic_store(&vp->v_fmlink, NULLVP, release);
+ 				vnode_unlock(vp);
+ 				NAME_CACHE_UNLOCK();
+ 
+@@ -1396,14 +1396,14 @@ vnode_setasfirmlink(vnode_t vp, vnode_t target_vp)
+ 		NAME_CACHE_UNLOCK();
+ 		return 0;
+ 	}
+-	vp->v_fmlink = target_vp;
++	os_atomic_store(&vp->v_fmlink, target_vp, release);
+ 
+ 	vnode_lock_spin(vp);
+ 	vp->v_flag &= ~VFMLINKTARGET;
+ 	vnode_unlock(vp);
+ 
+ 	if (target_vp) {
+-		target_vp->v_fmlink = vp;
++		os_atomic_store(&target_vp->v_fmlink, vp, release);
+ 		vnode_lock_spin(target_vp);
+ 		target_vp->v_flag |= VFMLINKTARGET;
+ 		vnode_unlock(target_vp);
+@@ -1412,7 +1412,7 @@ vnode_setasfirmlink(vnode_t vp, vnode_t target_vp)
+ 
+ 	if (old_target_vp) {
+ 		old_target_vp_v_fmlink = old_target_vp->v_fmlink;
+-		old_target_vp->v_fmlink = NULLVP;
++		os_atomic_store(&old_target_vp->v_fmlink, NULLVP, release);
+ 		vnode_lock_spin(old_target_vp);
+ 		old_target_vp->v_flag &= ~VFMLINKTARGET;
+ 		vnode_unlock(old_target_vp);
+@@ -1444,9 +1444,14 @@ vnode_getfirmlink(vnode_t vp, vnode_t *target_vp)
+ {
+ 	int error;
+ 
++	/* Lock-free fast path: writers publish v_fmlink with release under NAME_CACHE_LOCK. */
++	if (__probable(os_atomic_load(&vp->v_fmlink, relaxed) == NULLVP)) {
++		return ENODEV;
++	}
++
+ 	NAME_CACHE_LOCK_SHARED();
+ 	vnode_lock_spin(vp);
+-	vnode_t tvp = (vp->v_flag & VFMLINKTARGET) ? NULLVP : vp->v_fmlink;
++	vnode_t tvp = (vp->v_flag & VFMLINKTARGET) ? NULLVP : os_atomic_load(&vp->v_fmlink, relaxed);
+ 	vnode_unlock(vp);
+ 	if (tvp && vnode_getwithref_noblock(tvp) == 0) {
+ 
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index c99d828..137786e 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1163,16 +1163,19 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+ 	 * source is a plain directory of the read-only union root, so switch to the target as cache_lookup_path does. Not for
+ 	 * the last component of a delete or rename, which works on the name in its directory.
+ 	 */
+-	vnode_lock_spin(dp);
+-	bool directory = dp->v_type == VDIR;
+-	vnode_unlock(dp);
+-	if (directory && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
++	if (__improbable(os_atomic_load(&dp->v_fmlink, relaxed) != NULLVP) &&
++	    !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
+ 	    !((cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME))) {
+-		vnode_t target = NULLVP;
+-		if (vnode_getfirmlink(dp, &target) == 0) {
+-			vnode_put(dp);
+-			dp = ndp->ni_vp = target;
+-			ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
++		vnode_lock_spin(dp);
++		bool directory = dp->v_type == VDIR;
++		vnode_unlock(dp);
++		if (directory) {
++			vnode_t target = NULLVP;
++			if (vnode_getfirmlink(dp, &target) == 0) {
++				vnode_put(dp);
++				dp = ndp->ni_vp = target;
++				ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_FIRMLINKS */
+@@ -1600,27 +1603,30 @@ dirloop:
+ 
+ #if CONFIG_FIRMLINKS
+ 		/* ".." of a firmlink target is the source's parent (cache_lookup_path does the same on a name cache hit). */
+-		tdp = dp;
+-		/* The cache lock pins the link until the source has its own iocount. */
+-		name_cache_lock_shared();
+-		vnode_lock_spin(tdp);
+-		vnode_t source = tdp->v_type == VDIR && (tdp->v_flag & VFMLINKTARGET) &&
+-		    !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) ? tdp->v_fmlink : NULLVP;
+-		vnode_unlock(tdp);
+-		int source_error = source ? vnode_getwithref_noblock(source) : 0;
+-		name_cache_unlock();
+-		if (source) {
+-			dp = source;
+-			if (source_error) {
++		if (__improbable(os_atomic_load(&dp->v_fmlink, relaxed) != NULLVP) &&
++		    !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW)) {
++			tdp = dp;
++			/* The cache lock pins the link until the source has its own iocount. */
++			name_cache_lock_shared();
++			vnode_lock_spin(tdp);
++			vnode_t source = tdp->v_type == VDIR && (tdp->v_flag & VFMLINKTARGET) ?
++			    os_atomic_load(&tdp->v_fmlink, relaxed) : NULLVP;
++			vnode_unlock(tdp);
++			int source_error = source ? vnode_getwithref_noblock(source) : 0;
++			name_cache_unlock();
++			if (source) {
++				dp = source;
++				if (source_error) {
++					vnode_put(tdp);
++					dp = NULLVP;
++					error = ENOENT;
++					goto bad;
++				}
+ 				vnode_put(tdp);
+-				dp = NULLVP;
+-				error = ENOENT;
+-				goto bad;
++				ndp->ni_dvp = dp;
++				dp_authorized = 0;
++				ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
+ 			}
+-			vnode_put(tdp);
+-			ndp->ni_dvp = dp;
+-			dp_authorized = 0;
+-			ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
+ 		}
+ #endif /* CONFIG_FIRMLINKS */
+ 

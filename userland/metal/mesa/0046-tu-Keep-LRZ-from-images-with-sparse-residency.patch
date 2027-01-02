@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:55:00 +0800
+Subject: [PATCH] tu: Keep LRZ from images with sparse residency
+
+The LRZ buffer follows the image in its memory requirements, but none of the
+sparse memory requirements names it, so nobody binds memory there. What is not
+bound reads as zero, and depth tests against LRZ then reject what they should
+draw.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_image.cc | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -860,8 +860,12 @@ tu_image_init(struct tu_device *device,
+    /* Disable LRZ for images with externally-provided plane layouts (AHB,
+     * explicit DMA-BUF imports). The external allocator doesn't reserve space
+     * for LRZ, so appending it would overflow past the allocation.
++    *
++    * Nor does anything say that an image with sparse residency has memory to
++    * bind to LRZ. It would read as zero, which is a depth.
+     */
+-   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
++   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts &&
++       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
+        * have to overallocate it, but we have no idea how large the tiles it's
+        * used with will be. Try to calculate a maximum size of tile that would

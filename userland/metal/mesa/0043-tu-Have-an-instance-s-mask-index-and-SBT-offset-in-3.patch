@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:13:01 +0800
+Subject: [PATCH] tu: Have an instance's mask, index and SBT offset in 32 bits
+
+Metal has 32 bits where Vulkan has 8 and 24. What it gives goes into the
+padding of the instance descriptor, which a build leaves alone. The hardware
+compares eight bits of the masks that are the OR of the 32, and the traversal
+all of them for the instances that remain.
+
+A ray also gets to say which way round the front of every triangle is, with
+the flag that Vulkan has for instances. And a ray query can tell its own
+acceleration structure and that of the instance it hit, where the data of the
+primitives is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir.h                        |  2 +
+ src/compiler/nir/nir_print.c                  |  2 +
+ src/freedreno/vulkan/bvh/tu_bvh_defines.h     |  9 ++--
+ .../vulkan/tu_nir_lower_ray_query.cc          | 52 +++++++++++++++----
+ 4 files changed, 52 insertions(+), 13 deletions(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -243,6 +243,7 @@ typedef enum {
+    nir_ray_query_value_intersection_instance_custom_index,
+    nir_ray_query_value_intersection_instance_id,
+    nir_ray_query_value_intersection_instance_sbt_index,
++   nir_ray_query_value_intersection_instance_structure,
+    nir_ray_query_value_intersection_geometry_index,
+    nir_ray_query_value_intersection_primitive_index,
+    nir_ray_query_value_intersection_barycentrics,
+@@ -252,6 +253,7 @@ typedef enum {
+    nir_ray_query_value_intersection_object_to_world,
+    nir_ray_query_value_intersection_world_to_object,
+    nir_ray_query_value_intersection_candidate_aabb_opaque,
++   nir_ray_query_value_structure,
+    nir_ray_query_value_tmin,
+    nir_ray_query_value_flags,
+    nir_ray_query_value_world_ray_direction,
+diff --git a/src/compiler/nir/nir_print.c b/src/compiler/nir/nir_print.c
+--- a/src/compiler/nir/nir_print.c
++++ b/src/compiler/nir/nir_print.c
+@@ -1731,6 +1731,7 @@ print_intrinsic_instr(nir_intrinsic_instr *instr, print_state *state)
+             VAL(intersection_instance_custom_index);
+             VAL(intersection_instance_id);
+             VAL(intersection_instance_sbt_index);
++            VAL(intersection_instance_structure);
+             VAL(intersection_geometry_index);
+             VAL(intersection_primitive_index);
+             VAL(intersection_barycentrics);
+@@ -1740,6 +1741,7 @@ print_intrinsic_instr(nir_intrinsic_instr *instr, print_state *state)
+             VAL(intersection_object_to_world);
+             VAL(intersection_world_to_object);
+             VAL(intersection_candidate_aabb_opaque);
++            VAL(structure);
+             VAL(tmin);
+             VAL(flags);
+             VAL(world_ray_direction);
+diff --git a/src/freedreno/vulkan/bvh/tu_bvh_defines.h b/src/freedreno/vulkan/bvh/tu_bvh_defines.h
+--- a/src/freedreno/vulkan/bvh/tu_bvh_defines.h
++++ b/src/freedreno/vulkan/bvh/tu_bvh_defines.h
+@@ -125,10 +125,13 @@ struct tu_instance_descriptor {
+ 
+    uint32_t bvh_offset;
+ 
+-   /* Pad to make the size a power of 2 so that addressing math is
+-    * simplified.
++   /* What Vulkan has in 24 and 8 bits. A build does not write these: whoever
++    * builds has them here before. They also make the size a power of 2, so
++    * that addressing math is simplified.
+     */
+-   uint32_t reserved[3];
++   uint32_t user_index;
++   uint32_t user_mask;
++   uint32_t user_sbt_offset;
+    
+    /* Object to world matrix inverted from the initial transform. */
+    mat3x4 otw_matrix;
+diff --git a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+--- a/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
++++ b/src/freedreno/vulkan/tu_nir_lower_ray_query.cc
+@@ -18,7 +18,6 @@ enum rq_intersection_var_index {
+    rq_intersection_direction,
+    rq_intersection_instance,
+    rq_intersection_type_flags,
+-   rq_intersection_sbt_offset,
+    rq_intersection_barycentrics,
+    rq_intersection_t,
+ };
+@@ -35,7 +34,6 @@ get_rq_intersection_type(void)
+       FIELD(glsl_vec_type(3), direction)
+       FIELD(glsl_uint_type(), instance)
+       FIELD(glsl_uint_type(), type_flags)
+-      FIELD(glsl_uint_type(), sbt_offset)
+       FIELD(glsl_vec2_type(), barycentrics)
+       FIELD(glsl_float_type(), t)
+ #undef FIELD
+@@ -49,6 +47,8 @@ enum rq_var_index {
+    rq_index_root_bvh_base,
+    rq_index_bvh_base,
+    rq_index_flags,
++   rq_index_cull_mask,
++   rq_index_instance_flags,
+    rq_index_tmin,
+    rq_index_world_origin,
+    rq_index_world_direction,
+@@ -82,6 +82,8 @@ get_rq_type(void)
+       FIELD(glsl_uvec2_type(), root_bvh_base)
+       FIELD(glsl_uvec2_type(), bvh_base)
+       FIELD(glsl_uint_type(), flags)
++      FIELD(glsl_uint_type(), cull_mask)
++      FIELD(glsl_uint_type(), instance_flags)
+       FIELD(glsl_float_type(), tmin)
+       FIELD(glsl_vec_type(3), world_origin)
+       FIELD(glsl_vec_type(3), world_direction)
+@@ -355,10 +357,25 @@ lower_rq_initialize(nir_builder *b, struct hash_table *ht,
+    nir_deref_instr *closest = rq_deref(b, rq, closest);
+    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
+ 
++   /* The mask has 32 bits here and 8 in the hardware, which gets the OR of
++    * each fourth bit. So it leaves out no instance that has to be visited.
++    */
++   rq_store(b, rq, cull_mask, cull_mask, 0x1);
++   cull_mask = nir_ior(b, cull_mask, nir_ushr_imm(b, cull_mask, 16));
++   cull_mask = nir_ior(b, cull_mask, nir_ushr_imm(b, cull_mask, 8));
++   cull_mask = nir_iand_imm(b, cull_mask, 0xff);
++
++   /* A ray may bring flags of instances where the hardware has them, for all
++    * that it meets.
++    */
++   nir_def *instance_flags = nir_iand_imm(b, flags, 0xff000000);
++   rq_store(b, rq, instance_flags, instance_flags, 0x1);
++   flags = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, flags, 0xfff), 4), instance_flags);
++
+    rq_store(b, rq, flags,
+             /* Fill out initial fourth src of ray_intersection */
+             nir_ior_imm(b,
+-                        nir_ior(b, nir_ishl_imm(b, flags, 4),
++                        nir_ior(b, flags,
+                                 nir_ishl_imm(b, cull_mask, 16)),
+                         0b1111), 0x1);
+ 
+@@ -474,12 +491,20 @@ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+       return rqi_load(b, intersection, geometry_id);
+    case nir_ray_query_value_intersection_instance_custom_index: {
+       nir_def *instance = rqi_load(b, intersection, instance);
+-      return load_instance(b, tlas, uav_index, access, instance, custom_instance_index, 1);
++      return load_instance(b, tlas, uav_index, access, instance, user_index, 1);
+    }
+    case nir_ray_query_value_intersection_instance_id:
+       return rqi_load(b, intersection, instance);
+-   case nir_ray_query_value_intersection_instance_sbt_index:
+-      return rqi_load(b, intersection, sbt_offset);
++   case nir_ray_query_value_intersection_instance_sbt_index: {
++      nir_def *instance = rqi_load(b, intersection, instance);
++      return load_instance(b, tlas, uav_index, access, instance, user_sbt_offset, 1);
++   }
++   case nir_ray_query_value_intersection_instance_structure: {
++      nir_def *instance = rqi_load(b, intersection, instance);
++      nir_def *bvh = load_instance(b, tlas, uav_index, access, instance, bvh_ptr, 2);
++      nir_def *offset = load_instance(b, tlas, uav_index, access, instance, bvh_offset, 1);
++      return nir_isub(b, nir_pack_64_2x32(b, bvh), nir_u2u64(b, offset));
++   }
+    case nir_ray_query_value_intersection_object_ray_direction:
+       return rqi_load(b, intersection, direction);
+    case nir_ray_query_value_intersection_object_ray_origin:
+@@ -523,6 +548,8 @@ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+       return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
+                       nir_channel(b, rows[2], column));
+    }
++   case nir_ray_query_value_structure:
++      return nir_pack_64_2x32(b, tlas);
+    case nir_ray_query_value_tmin:
+       return rq_load(b, rq, tmin);
+    case nir_ray_query_value_world_ray_direction:
+@@ -746,6 +773,14 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+                                       TU_INTERSECTION_TYPE_TLAS));
+          {
+             /* instance */
++            nir_def *mask = load_instance(b, tlas, uav_index, access,
++                                          intersection_id, user_mask, 1);
++            nir_push_if(b, nir_ieq_imm(b, nir_iand(b, mask, rq_load(b, rq, cull_mask)), 0));
++            {
++               nir_jump(b, nir_jump_continue);
++            }
++            nir_pop_if(b, NULL);
++
+             rqi_store(b, candidate, instance, intersection_id, 1);
+ 
+             nir_def *wto_matrix[3];
+@@ -765,15 +800,12 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
+ 
+             nir_def *instance_flags = nir_iand_imm(b, sbt_offset_and_flags,
+                                                    0xff000000);
+-            nir_def *sbt_offset = nir_iand_imm(b, sbt_offset_and_flags,
+-                                               0x00ffffff);
++            instance_flags = nir_ior(b, instance_flags, rq_load(b, rq, instance_flags));
+             nir_def *flags = rq_load(b, rq, flags);
+             flags = nir_ior(b, nir_iand_imm(b, flags, 0x00ffffff),
+                             instance_flags);
+             rq_store(b, rq, flags, flags, 1);
+ 
+-            rqi_store(b, candidate, sbt_offset, sbt_offset, 1);
+-
+             rq_store(b, rq, top_stack, rq_load(b, rq, stack_ptr), 1);
+             rq_store(b, rq, bvh_base, blas_bvh, 3);
+ 

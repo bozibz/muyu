@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Tue, 29 Dec 2026 14:15:00 +0800
+Subject: [PATCH] ir3: cap FP16 THREAD128 promotion to preserve >= 4 waves/SP on A735
+
+On Adreno 735 (reg_size_vec4 = 96, wave_granularity = 2), upstream
+ir3_should_double_threadsize() promotes FP16-heavy shaders
+(uses_significant_16bit_alu) to THREAD128 up to regs_count * 2 <= 96
+(regs_count <= 48), leaving only 1 pair = 2 waves/SP for shaders using
+25..48 vec4 registers. That starves wave-switching latency hiding on
+texture/UCHE-heavy Liquid Glass and compositor FP16 fragment shaders.
+
+Cap default FP16 THREAD128 promotion to regs_count * 2 <= reg_size_vec4 / 2
+(regs_count <= 24 on A735, keeping >= 4 waves/SP in THREAD128 and 4..6
+waves/SP in THREAD64 for 25..48 vec4 shaders), while preserving explicit
+real_wavesize overrides, IR3_SHADER_DEBUG=thread64, and providing the
+TURNIP_METAL_FP16_WIDE_WAVES=1 escape hatch to restore the full-regfile
+FP16 THREAD128 threshold.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -192,6 +192,8 @@
+  * Thus, the performance impact of doubling threadsize is quite complicated, and
+  * we use heuristics when the choice is available to us.
+  */
++DEBUG_GET_ONCE_BOOL_OPTION(fp16_wide_waves, "TURNIP_METAL_FP16_WIDE_WAVES", false)
++
+ bool
+ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+ {
+@@ -231,8 +233,14 @@
+        * rate made it worth it regardless.
+        */
+       if (!v->ir || uses_significant_16bit_alu(v)) {
+-         /* Check that doubling the threadsize wouldn't exceed the regfile size */
+-         return regs_count * 2 <= compiler->reg_size_vec4;
++         /* Keep >= 4 waves/SP (2 * wave_granularity on A735's 96-vec4 RF) for
++          * latency hiding instead of promoting 25..48-vec4 FP16 shaders to
++          * THREAD128 with only 2 waves/SP. Set TURNIP_METAL_FP16_WIDE_WAVES=1
++          * to restore the full-regfile FP16 THREAD128 threshold.
++          */
++         if (debug_get_option_fp16_wide_waves())
++            return regs_count * 2 <= compiler->reg_size_vec4;
++         return regs_count * 2 <= compiler->reg_size_vec4 / 2;
+       } else {
+          return regs_count * 2 <= compiler->reg_size_vec4 / 4;
+       }

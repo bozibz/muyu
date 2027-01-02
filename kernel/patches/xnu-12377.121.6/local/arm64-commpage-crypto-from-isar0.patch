@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:37:35 +0800
+Subject: [PATCH] arm64: report AES, PMULL, SHA1 and SHA256 from
+ ID_AA64ISAR0_EL1
+
+commpage_init_arm_optional_features_isar0() sets FEAT_AES, FEAT_PMULL,
+FEAT_SHA1, FEAT_SHA256 and kHasARMv8Crypto only under
+__ARM_V8_CRYPTO_EXTENSIONS__, which apple_arm64_common.h defines for
+Apple cores and the BCM2837 board config does not. On Oryon these four
+hw.optional.arm.FEAT_* sysctls read 0 and the commpage lacks
+kHasARMv8Crypto, although the cores implement the ARMv8 Cryptographic
+Extension (Linux on SM8750 lists aes, pmull, sha1 and sha2, from the
+same ID_AA64ISAR0_EL1 fields), so user code that dispatches on these
+bits takes its portable paths.
+
+Without the board define, read the AES, SHA1 and SHA2 fields of
+ID_AA64ISAR0_EL1, as the function already does for SHA512 and SHA3.
+kHasARMv8Crypto doubles as kHasFeatAES, kHasFeatPMULL, kHasFeatSHA1 and
+kHasFeatSHA256, so it is set only when all four are present.
+
+The idea comes from sqlsec/Snapdragon-Hackintosh (X1E).
+
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0033-x1e-commpage-crypto-from-isar0.patch
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 1f672e9..802a6bf 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -454,6 +454,15 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	gARM_FEAT_AES = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN;
++	gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++	gARM_FEAT_SHA1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++	gARM_FEAT_SHA256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++	/* kHasARMv8Crypto is also kHasFeatAES, kHasFeatPMULL, kHasFeatSHA1 and kHasFeatSHA256, so it needs all four. */
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;

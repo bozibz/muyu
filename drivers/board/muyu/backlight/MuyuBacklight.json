@@ -1,0 +1,26 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors; Leo Zhang",
+  "name": "MuyuBacklight",
+  "bundle": "com.unixnu.driver.MuyuBacklight",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuBacklight/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "ErhaiBacklight": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuBacklight",
+      "IOClass": "ErhaiBacklight",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "ErhaiBacklight"
+    }
+  }
+}

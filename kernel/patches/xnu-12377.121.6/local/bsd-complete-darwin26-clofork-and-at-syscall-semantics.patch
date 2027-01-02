@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:01:38 +0800
+Subject: [PATCH] bsd: complete darwin26 clofork and at syscall semantics
+
+Match macOS 27.3 fcntl(F_SETFD) FD_CLOFORK, fcntl(F_DUPFD_CLOFORK=115), fchflagsat flag mask (rejecting AT_UNIQUE), and fsctlat FSOPT_RESOLVE_BENEATH.
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+
+diff --git a/bsd/kern/k27_fd_clofork.h b/bsd/kern/k27_fd_clofork.h
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/bsd/kern/k27_fd_clofork.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef _BSD_KERN_K27_FD_CLOFORK_H_
++#define _BSD_KERN_K27_FD_CLOFORK_H_
++
++static inline int
++k27_fd_clofork_enforced(unsigned int guard_attrs, int dtype)
++{
++	/*
++	 * xnu-12377 fdt_fork() asserts ofp->fp_guard_attrs == 0 for every fd
++	 * inherited across fork(), and guarded_open_np() sets FP_CLOFORK even
++	 * when GUARD_CLOSE is absent. Kernel-forced non-inheritable fd types
++	 * likewise rely on FP_CLOFORK staying set across F_SETFD.
++	 */
++	if (guard_attrs != 0) {
++		return 1;
++	}
++	switch (dtype) {
++	case DTYPE_KQUEUE:
++	case DTYPE_NETPOLICY:
++	case DTYPE_CHANNEL:
++	case DTYPE_NEXUS:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static inline unsigned int
++k27_fd_apply_setfd_clofork(unsigned int fp_flags, unsigned int arg,
++    unsigned int guard_attrs, int dtype)
++{
++	if (arg & FD_CLOFORK) {
++		return fp_flags | FP_CLOFORK;
++	}
++	if (!k27_fd_clofork_enforced(guard_attrs, dtype)) {
++		return fp_flags & ~(unsigned int)FP_CLOFORK;
++	}
++	return fp_flags;
++}
++
++#endif /* !_BSD_KERN_K27_FD_CLOFORK_H_ */
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index cb038cd..84df5c5 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -107,6 +107,7 @@
+ #include <sys/spawn.h>
+ #include <sys/cprotect.h>
+ #include <sys/ubc_internal.h>
++#include "k27_fd_clofork.h"
+ 
+ #include <kern/kern_types.h>
+ #include <kern/kalloc.h>
+@@ -2936,6 +2937,7 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 	switch (cmd) {
+ 	case F_DUPFD:
+ 	case F_DUPFD_CLOEXEC:
++	case F_DUPFD_CLOFORK:
+ 		if (fp_isguarded(fp, GUARD_DUP)) {
+ 			error = fp_guard_exception(p, fd, fp, kGUARD_EXC_DUP);
+ 			goto out;
+@@ -2951,7 +2953,8 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		}
+ 		p_cred = current_cached_proc_cred(p);
+ 		error = finishdup(p, p_cred, fd, i,
+-		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC : 0, retval);
++		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC :
++		    (cmd == F_DUPFD_CLOFORK ? FP_CLOFORK : 0), retval);
+ 		goto out;
+ 
+ 	case F_GETFD:
+@@ -2962,6 +2965,9 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 
+ 	case F_SETFD:
+ 		AUDIT_ARG(value32, (uint32_t)uap->arg);
++		fp->fp_flags = (fileproc_flags_t)k27_fd_apply_setfd_clofork(
++		    fp->fp_flags, (unsigned int)uap->arg,
++		    fp->fp_guard_attrs, FILEGLOB_DTYPE(fp->fp_glob));
+ 		if (uap->arg & FD_CLOEXEC) {
+ 			fp->fp_flags |= FP_CLOEXEC;
+ 			error = 0;
+diff --git a/bsd/sys/fcntl.h b/bsd/sys/fcntl.h
+index e241490..37c7631 100644
+--- a/bsd/sys/fcntl.h
++++ b/bsd/sys/fcntl.h
+@@ -400,6 +400,7 @@
+ 
+ #if __DARWIN_C_LEVEL >= 200809L
+ #define F_DUPFD_CLOEXEC         67      /* mark the dup with FD_CLOEXEC */
++#define F_DUPFD_CLOFORK         115     /* mark the dup with FD_CLOFORK */
+ #endif
+ 
+ /* file descriptor flags (F_GETFD, F_SETFD) */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 42af987..25dad3f 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8124,7 +8124,7 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+ 	struct nameidata nd;
+ 	uint32_t wantparent = 0;
+ 
+-	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
++	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) {
+ 		return EINVAL;
+ 	}
+ 
+@@ -8143,9 +8143,6 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+ 	if (uap->flag & AT_RESOLVE_BENEATH) {
+ 		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
+ 	}
+-	if (uap->flag & AT_UNIQUE) {
+-		nd.ni_flag |= NAMEI_UNIQUE;
+-	}
+ 	error = nameiat(&nd, uap->fd);
+ 	if (error) {
+ 		return error;
+@@ -13990,6 +13987,9 @@ fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
+ 	if (options & FSOPT_NOFOLLOW_ANY) {
+ 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+ 	}
++	if (options & FSOPT_RESOLVE_BENEATH) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
++	}
+ 	if (options & FSOPT_UNIQUE) {
+ 		nd.ni_flag |= NAMEI_UNIQUE;
+ 	}

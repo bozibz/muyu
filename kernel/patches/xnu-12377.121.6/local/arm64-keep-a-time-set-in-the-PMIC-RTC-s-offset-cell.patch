@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:56:31 +0800
+Subject: [PATCH] arm64: keep a time set in the PMIC RTC's offset cell
+
+SPDX-License-Identifier: APSL-2.0
+
+The calendar is read from the PMK8550 RTC counter plus the offset that
+Linux's rtc-pm8xxx keeps in an SDAM cell, but macOS never wrote that
+cell. A tablet that only runs macOS, or whose cell Linux has not
+written, started every boot in 1970 until the network came.
+
+PESetUTCTimeOfDay now writes UTC minus the counter into the cell, as
+rtc-pm8xxx does when the RTC has no allow-set-time, and reads it back.
+It writes only through the SDAM's own channel when the apps execution
+environment owns that SDAM, only for a date in [2026, 2100), and never
+when piano-rtc-offset gives a fixed offset. The restart reason and the
+RTC reads on the same arbiter now share one lock with the write.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index c166113..1991431 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1449,6 +1449,7 @@ PESetGMTTimeOfDay(long secs)
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ /* k27 0060 (piano): the PMIC RTC, with piano-rtc=1 (osfmk/arm64/machine_routines.c) */
+ extern "C" int piano_rtc_calendar(clock_sec_t *secs);
++extern "C" int piano_rtc_set_calendar(clock_sec_t secs);
+ #endif
+ 
+ void
+@@ -1478,6 +1479,10 @@ PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs)
+ 	if (gIOPlatform) {
+ 		gIOPlatform->setUTCTimeOfDay(secs, usecs * NSEC_PER_USEC);
+ 	}
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	/* The PMIC RTC keeps it in its offset cell (osfmk/arm64/machine_routines.c), when piano-rtc=1 read it from there */
++	(void)piano_rtc_set_calendar(secs);
++#endif
+ }
+ 
+ coprocessor_type_t
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 249a9e0..614cd8d 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1109,6 +1109,9 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
+ 
++/* Commands on the SPMI channels this file uses (the restart reason, the RTC and its offset cell): one at a time. */
++static SIMPLE_LOCK_DECLARE(piano_spmi_lock, 0);
++
+ static bool
+ piano_spmi_wait(volatile uint32_t *status)
+ {
+@@ -1150,19 +1153,23 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	if (obsv_page == 0 || chnl == NULL) {
+ 		return -4;
+ 	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!piano_spmi_wait(&obsv[2])) {
++		simple_unlock(&piano_spmi_lock);
+ 		return -5;
+ 	}
+ 	uint8_t old = (uint8_t)obsv[6];
+ 	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
+ 	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+ 	if (!piano_spmi_wait(&chnl[2])) {
++		simple_unlock(&piano_spmi_lock);
+ 		return -6;
+ 	}
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+ 	(void)piano_spmi_wait(&obsv[2]);
+ 	uint8_t now = (uint8_t)obsv[6];
++	simple_unlock(&piano_spmi_lock);
+ 	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+ 	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
+ }
+@@ -1606,9 +1613,9 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
+  * through EE 0's observer channel like 0057's reads, plus an offset: piano-rtc-offset=N when given (UTC - count, measured
+  * once against a reference clock), else the 4-byte LE cell at 0x72 of the SID 0 SDAM (PPID 0x071), where Linux's
+  * rtc-pm8xxx keeps it in Ubuntu's DT (nvmem cell "offset"; the driver read as the specification only). A stopped counter,
+- * a failed read or a sum outside [2026, 2100) leaves the answer at 0, and settime.sh then still sets droidvm-utc. Read only:
+- * nothing is written to the PMIC; PESetUTCTimeOfDay stays the platform's no-op, so a time set from userland lasts until the
+- * reboot. The arithmetic is piano_rtc.h (UniXNU-piano package/PianoPower/PmicRtc.h, host-tested there).
++ * a failed read or a sum outside [2026, 2100) leaves the answer at 0, and settime.sh then still sets droidvm-utc. The counter
++ * is never written; PESetUTCTimeOfDay writes the offset cell (piano_rtc_set_calendar below). The arithmetic is piano_rtc.h
++ * (UniXNU-piano package/PianoPower/PmicRtc.h, host-tested there).
+  */
+ #include "piano_rtc.h"
+ 
+@@ -1617,6 +1624,9 @@ static volatile uint32_t *piano_rtc_obsv;  /* EE 0's observer channels, 0x20 byt
+ static int piano_rtc_apid = -1;
+ static uint32_t piano_rtc_offset;
+ static bool piano_rtc_logged;
++static int piano_rtc_sdam_apid = -1;                /* the SDAM's APID when EE 0 owns it: only the owner's channel writes */
++static volatile uint32_t *piano_rtc_sdam_chnl;      /* its read/write channel */
++static uint8_t piano_rtc_sdam_cell = PIANO_RTC_SDAM_OFFSET;
+ 
+ /* The APID of a PPID; one owned by EE 0 wins over another (observer reads need no ownership). */
+ static int
+@@ -1645,11 +1655,14 @@ piano_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+ 	if (n == 0 || n > 8) {
+ 		return -1;
+ 	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);   /* extended read */
+ 	if (!piano_spmi_wait(&ch[2])) {
++		simple_unlock(&piano_spmi_lock);
+ 		return -1;
+ 	}
+ 	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
++	simple_unlock(&piano_spmi_lock);
+ 	for (unsigned b = 0; b < n; b++) {
+ 		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
+ 	}
+@@ -1703,9 +1716,16 @@ piano_rtc_setup(void)
+ 		}
+ 		piano_rtc_offset = piano_rtc_le32(cell);
+ 		source = "the SDAM cell";
++		piano_rtc_sdam_cell = (uint8_t)sdam_off;
++		if (sdam_owner == 0) {
++			piano_rtc_sdam_chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * (uint32_t)sdam, 0x1000);
++			piano_rtc_sdam_apid = piano_rtc_sdam_chnl != NULL ? sdam : -1;
++		}
+ 	}
+ 	piano_rtc_apid = rtc;
+-	printf("piano-rtc: RTC_RW APID %d (owner EE %u), EN_CTL %#x, offset %u from %s\n", rtc, rtc_owner, en, piano_rtc_offset, source);
++	printf("piano-rtc: RTC_RW APID %d (owner EE %u), EN_CTL %#x, offset %u from %s; %s\n", rtc, rtc_owner, en, piano_rtc_offset,
++	    source, piano_rtc_sdam_apid >= 0 ? "a time set from now on is kept in the SDAM cell" :
++	    "a time set is not kept (the offset is not EE 0's SDAM cell)");
+ 	return 0;
+ }
+ 
+@@ -1746,6 +1766,51 @@ piano_rtc_calendar(clock_sec_t *secs)
+ 	*secs = utc;
+ 	return 0;
+ }
++
++int piano_rtc_set_calendar(clock_sec_t secs);
++
++/*
++ * The calendar was set (settimeofday, as timed's first step after the network comes): keep it the way Linux's rtc-pm8xxx keeps
++ * a time without allow-set-time, by writing the offset cell (UTC - count, 4 bytes LE) and leaving the counter alone. The next
++ * boot, of macOS or of Linux, then starts from this time without a network. Only with the SDAM cell as the offset's source,
++ * only when EE 0 owns that SDAM (its channel is the one that writes), only a date in [2026, 2100); the cell is read back.
++ */
++int
++piano_rtc_set_calendar(clock_sec_t secs)
++{
++	if (piano_rtc_state == 0) {
++		piano_rtc_state = piano_rtc_setup() == 0 ? 1 : -1;
++	}
++	if (piano_rtc_state != 1 || piano_rtc_sdam_apid < 0 || secs >= PIANO_RTC_UTC_MAX || !piano_rtc_plausible((uint32_t)secs)) {
++		return -1;
++	}
++	uint32_t count = 0;
++	if (piano_rtc_read_count(piano_rtc_spmi_read, (void *)(uintptr_t)piano_rtc_apid, &count) != 0) {
++		printf("piano-rtc: the time set is not kept: the RDATA read failed\n");
++		return -1;
++	}
++	const uint32_t offset = (uint32_t)secs - count, was = piano_rtc_offset;
++	if (offset == was) {
++		return 0;
++	}
++	uint8_t back[4] = {0};
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	piano_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
++	piano_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)piano_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
++	const bool written = piano_spmi_wait(&piano_rtc_sdam_chnl[2]);
++	simple_unlock(&piano_spmi_lock);
++	const bool read = written && piano_rtc_spmi_read((void *)(uintptr_t)piano_rtc_sdam_apid, piano_rtc_sdam_cell, back, 4) == 0;
++	const bool kept = read && piano_rtc_le32(back) == offset;
++	if (kept) {
++		piano_rtc_offset = offset;
++	}
++	struct piano_rtc_date d;
++	piano_rtc_civil((uint32_t)secs, &d);
++	printf("piano-rtc: the calendar set to %04u-%02u-%02u %02u:%02u:%02u UTC: offset %u -> %u in the SDAM cell %#x (APID %d): %s\n",
++	    d.year, d.month, d.day, d.hour, d.minute, d.second, was, offset, piano_rtc_sdam_cell, piano_rtc_sdam_apid,
++	    kept ? "kept" : !written ? "the write failed" : !read ? "the read-back failed" : "the read-back differs");
++	return kept ? 0 : -1;
++}
+ #endif /* defined(XNU_VM_GUEST) */
+ 
+ /*

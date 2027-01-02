@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TurnipMetal Z73 <muyu@localhost>
+Date: Mon, 28 Dec 2026 13:20:00 +0800
+Subject: [PATCH] tu: scope dispatch CP_WAIT_FOR_ME to WFI-emitting flushes
+
+0027-tu-wait-for-me-preemption.patch adds TU_CMD_FLAG_WAIT_FOR_ME in
+tu_dispatch() to keep the CP PFP from reading ahead past a CP_WAIT_FOR_IDLE
+and delaying preemption. Checking all flush_bits also stalls back-to-back
+dispatches that only carry non-WFI cache or descriptor invalidations.
+Scope the preemption WAIT_FOR_ME to flush masks that actually emit a WFI
+(TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CCHE_INVALIDATE), while keeping
+tu_init_hw()'s CB-start WAIT_FOR_ME intact.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10785,7 +10785,8 @@
+     * for, takes about ten dispatches behind it for started and leaves only
+     * when they are all done.
+     */
+-   if (cmd->state.cache.flush_bits)
++   if (cmd->state.cache.flush_bits &
++       (TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CCHE_INVALIDATE))
+       cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
+ 
+    /* TODO: We could probably flush less if we add a compute_flush_bits

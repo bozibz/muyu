@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E7=BB=AB=E7=8C=AB?=
+ <75155966+NEORUAA@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:19:38 +0800
+Subject: [PATCH] vm: preserve transient shared-cache page faults
+
+On a 4 KiB kernel, gathering a 16 KiB shared-cache slide page can fault
+neighbouring source pages. Let the VM distinguish an interrupted or
+busy neighbour fault from a genuine memory error after releasing the
+slide buffer, just as it does for the primary source page. Recreate
+the neighbour fault bounds after each shadow walk.
+
+Origin: https://github.com/GuangYiDing/UniXNU/commit/67d811218f8a00908b60cd2ec7c14b3cbdbcc68e
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 0bafe6f..e567037 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -508,34 +508,39 @@ shared_region_pager_read_backing_page(
+ 	shared_region_pager_t pager,
+ 	vm_object_offset_t backing_offset,
+ 	void *buffer,
+-	struct vm_object_fault_info *fault_info)
++	const struct vm_object_fault_info *fault_info)
+ {
+ 	vm_object_t     src_top_object = pager->srp_backing_object;
+ 	vm_page_t       src_page, top_page;
+ 	vm_prot_t       prot;
+ 	kern_return_t   kr;
+ 	kern_return_t   error_code;
++	struct vm_object_fault_info local_fault;
+ 
+ retry:
++	/* A shadow walk can change the bounds even when the fault retries. */
++	local_fault = *fault_info;
+ 	vm_object_lock(src_top_object);
+ 	vm_object_paging_begin(src_top_object);
+ 	error_code = 0;
+ 	prot = VM_PROT_READ;
+ 	src_page = VM_PAGE_NULL;
+ 	kr = vm_fault_page(src_top_object, backing_offset, VM_PROT_READ, FALSE, FALSE,
+-	    &prot, &src_page, &top_page, NULL, &error_code, FALSE, fault_info, NULL);
++	    &prot, &src_page, &top_page, NULL, &error_code, FALSE, &local_fault, NULL);
+ 	switch (kr) {
+ 	case VM_FAULT_SUCCESS:
+ 		break;
+ 	case VM_FAULT_RETRY:
+ 		goto retry;
+ 	case VM_FAULT_MEMORY_SHORTAGE:
+-		if (vm_page_wait(fault_info->interruptible)) {
++		if (vm_page_wait(local_fault.interruptible)) {
+ 			goto retry;
+ 		}
+-		return MACH_SEND_INTERRUPTED;
++		OS_FALLTHROUGH;
+ 	case VM_FAULT_INTERRUPTED:
+ 		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(src_top_object);
+ 		vm_object_unlock(src_top_object);
+@@ -782,6 +787,7 @@ retry_src_fault:
+ 			vm_object_offset_t in_range, window;
+ 			vm_offset_t k;
+ 			void *window_buffer;
++			struct vm_object_fault_info window_fault = fault_info;
+ 
+ 			if (page_backing < pager->srp_slide_info->si_start ||
+ 			    page_backing >= pager->srp_slide_info->si_end) {
+@@ -801,6 +807,9 @@ retry_src_fault:
+ 				shared_region_pager_source_done(src_top_object, src_page, top_page);
+ 				src_page = VM_PAGE_NULL;
+ 				top_page = VM_PAGE_NULL;
++				/* The rest of the slide page in one read, where it is not resident. */
++				window_fault.lo_offset = pager->srp_slide_info->si_start + window;
++				window_fault.hi_offset = window_fault.lo_offset + slide_info_page_size;
+ 				kr = KERN_SUCCESS;
+ 				for (k = 0; k < slide_info_page_size && kr == KERN_SUCCESS; k += PAGE_SIZE) {
+ 					vm_object_offset_t want = pager->srp_slide_info->si_start + window + k;
+@@ -809,7 +818,7 @@ retry_src_fault:
+ 					} else if (want >= pager->srp_slide_info->si_end) {
+ 						bzero((char *)window_buffer + k, PAGE_SIZE);
+ 					} else {
+-						kr = shared_region_pager_read_backing_page(pager, want, (char *)window_buffer + k, &fault_info);
++						kr = shared_region_pager_read_backing_page(pager, want, (char *)window_buffer + k, &window_fault);
+ 					}
+ 				}
+ 				if (kr == KERN_SUCCESS) {
+@@ -829,6 +838,10 @@ retry_src_fault:
+ 					shared_region_pager_slid++;
+ 				}
+ 				kfree_data(window_buffer, slide_info_page_size);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					shared_region_pager_slid_error++;
+ 					retval = KERN_MEMORY_ERROR;

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:09:47 +0800
+Subject: [PATCH] ir3: Keep the end block of a shader that never ends
+
+ir3_remove_unreachable() empties the end block when nothing leads to it and
+means to keep it, but its caller unlinked it nevertheless.  Passes that follow
+then found no end, and the compile failed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_remove_unreachable.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_remove_unreachable.c b/src/freedreno/ir3/ir3_remove_unreachable.c
+index 0ca35c0..fe55776 100644
+--- a/src/freedreno/ir3/ir3_remove_unreachable.c
++++ b/src/freedreno/ir3/ir3_remove_unreachable.c
+@@ -11,7 +11,7 @@
+  * and reroutes the physical edge past it.
+  */
+ 
+-static void
++static bool
+ delete_block(struct ir3 *ir, struct ir3_block *block)
+ {
+    struct ir3_instruction *end = NULL;
+@@ -34,7 +34,7 @@ delete_block(struct ir3 *ir, struct ir3_block *block)
+             list_delinit(&instr->node);
+       }
+       end->srcs_count = 0;
+-      return;
++      return false;
+    }
+ 
+    for (unsigned i = 0; i < 2; i++) {
+@@ -63,6 +63,9 @@ delete_block(struct ir3 *ir, struct ir3_block *block)
+       }
+       succ->predecessors_count--;
+    }
++
++   list_del(&block->node);
++   return true;
+ }
+ 
+ bool
+@@ -70,11 +73,8 @@ ir3_remove_unreachable(struct ir3 *ir)
+ {
+    bool progress = false;
+    foreach_block_safe (block, &ir->block_list) {
+-      if (block != ir3_start_block(ir) && block->predecessors_count == 0) {
+-         delete_block(ir, block);
+-         list_del(&block->node);
+-         progress = true;
+-      }
++      if (block != ir3_start_block(ir) && block->predecessors_count == 0)
++         progress |= delete_block(ir, block);
+    }
+ 
+    return progress;

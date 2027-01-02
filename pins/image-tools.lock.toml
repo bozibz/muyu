@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+# Desktop recipe provenance only (no checkout):
+# https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af
+
+[linux-apfs-rw]
+git = "https://github.com/linux-apfs/linux-apfs-rw"
+commit = "9b5630a00531b96db73a3fee9dcae1011ed24ff6"
+archive_sha256 = "55c7cdb7ac2e4dea560f50089ef5fb983f3a50d780001d81705a5c8b95430d7a"
+archive_env = "LINUX_APFS_RW_ARCHIVE"
+patches = ["patches/linux-apfs-rw-user-data-block-counters.patch", "patches/linux-apfs-rw-archive-flags.patch"]
+patch_sha256 = { "patches/linux-apfs-rw-user-data-block-counters.patch" = "ee27dd9df90a22920d68b1d94d90465978e4537100561fa0e7f2ff28c95774da", "patches/linux-apfs-rw-archive-flags.patch" = "288aed78457b25d60d39824744ce2c56da4236ebddc8e6b9cf6ee69332a5b414" }
+
+[apfsprogs]
+git = "https://github.com/linux-apfs/apfsprogs"
+commit = "b9c4cb404f88ffab6c4f260bbab29a8fb4784907"
+archive_sha256 = "eb6800794dfb850aa014ab440967fa65b41ac766d4bb7424dc0e7ad24804d755"
+archive_env = "APFSPROGS_ARCHIVE"
+patches = ["patches/apfsprogs-root-owner.patch", "patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch"]
+patch_sha256 = { "patches/apfsprogs-root-owner.patch" = "7bd5119e94fda2dc9525a48df9ffa892993d79e2e1406c18cebcf2458b78af50", "patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch" = "8b05e52228a5e0dbacd5a3a9771c4b28294aaa4f37a4d156ce7e62b8f1b72072" }
+
+[guest]
+release = "6.14.0-29-generic"
+package = "linux-image-6.14.0-29-generic"
+version = "6.14.0-29.29~24.04.1"
+url = "https://launchpad.net/ubuntu/+source/linux-signed-hwe-6.14/6.14.0-29.29~24.04.1"
+
+[[guest.debs]]
+filename = "linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-signed-hwe-6.14/linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+mirror = "https://launchpadlibrarian.net/811381994/linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+sha256 = "c93f66b8e84ba9bc71bc5eb5d3d4cc191b400a69855a7e72058d58dc0460c032"
+
+[[guest.debs]]
+filename = "linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+mirror = "https://launchpadlibrarian.net/811178250/linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+sha256 = "116ab8f92824f585791715feda9da3d889b391c17d147a8b3a3917f98fc29146"
+
+[[guest.debs]]
+filename = "linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+mirror = "https://launchpadlibrarian.net/811178248/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+sha256 = "b495d267b3f9054349dc0ffaf71b783b09880188f124cb9f8e25ce1b00e8f520"

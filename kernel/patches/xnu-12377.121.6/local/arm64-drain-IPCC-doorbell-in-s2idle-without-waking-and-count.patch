@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:46:34 +0800
+Subject: [PATCH] arm64: drain IPCC doorbell in s2idle without waking and count
+ it
+
+SPI 229 (INTID 261, SM8750 APPS IPCC mailbox@406000) is an ADSP/AOP
+doorbell, not a system wakeup source. In piano_s2idle_loop, acknowledge
+INTID 261, clear pending signals via RECV_ID -> RECV_SIGNAL_CLEAR
+(Linux drivers/mailbox/qcom-ipcc.c qcom_ipcc_irq_fn), EOI the level
+line, increment piano_sleep_last_ipcc, and remain in s2idle. Report
+the IPCC count on the sleep-end log line.
+
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+
+diff --git a/osfmk/arm64/piano_ipcc.h b/osfmk/arm64/piano_ipcc.h
+new file mode 100644
+index 0000000..8fc80ef
+--- /dev/null
++++ b/osfmk/arm64/piano_ipcc.h
+@@ -0,0 +1,58 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * SM8750 IPCC doorbell draining for s2idle (SPI 229 / GIC INTID 261).
++ * Hardware spec: Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000,
++ * interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>) and drivers/mailbox/qcom-ipcc.c.
++ */
++#ifndef _ARM64_PIANO_IPCC_H_
++#define _ARM64_PIANO_IPCC_H_
++
++#include <stdint.h>
++
++/* Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000) */
++#define PIANO_IPCC_PHYS                 0x00406000ULL
++#define PIANO_IPCC_SIZE                 0x1000u
++#define PIANO_IPCC_INTID                (32u + 229u)    /* GIC_SPI 229 */
++
++/* Linux drivers/mailbox/qcom-ipcc.c */
++#define PIANO_IPCC_RECV_ID              0x10u
++#define PIANO_IPCC_RECV_SIGNAL_CLEAR    0x1cu
++#define PIANO_IPCC_NO_PENDING_IRQ       (~0u)
++#define PIANO_IPCC_DRAIN_MAX            64u
++
++#if defined(__aarch64__) && defined(KERNEL)
++static inline void
++piano_ipcc_dsb(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++}
++#else
++static inline void
++piano_ipcc_dsb(void)
++{
++}
++#endif
++
++/*
++ * Drain pending APPS IPCC signals using the read-ID, clear-signal sequence from
++ * Linux drivers/mailbox/qcom-ipcc.c (qcom_ipcc_irq_fn). Returns the number of
++ * signals cleared (bounded by PIANO_IPCC_DRAIN_MAX).
++ */
++static inline uint32_t
++piano_ipcc_drain_signals(uint32_t (*rd)(void *, uint32_t), void (*wr)(void *, uint32_t, uint32_t), void *ctx)
++{
++	uint32_t cleared = 0u;
++	for (uint32_t i = 0u; i < PIANO_IPCC_DRAIN_MAX; i++) {
++		uint32_t hwirq = rd(ctx, PIANO_IPCC_RECV_ID);
++		if (hwirq == PIANO_IPCC_NO_PENDING_IRQ) {
++			break;
++		}
++		wr(ctx, PIANO_IPCC_RECV_SIGNAL_CLEAR, hwirq);
++		piano_ipcc_dsb();
++		cleared++;
++	}
++	return cleared;
++}
++
++#endif /* _ARM64_PIANO_IPCC_H_ */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index d7352d1..541ee5d 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -64,6 +64,7 @@
+ #include <console/serial_protos.h>
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_pdc.h>
++#include <arm64/piano_ipcc.h>
+ 
+ _Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+     "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
+@@ -1460,7 +1461,7 @@ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
+ static uint32_t piano_gpio_hall = PIANO_GPIO_HALL, piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+ 
+ static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv;
+-static volatile uint32_t *piano_spmi_intr, *piano_pon_chnl, *piano_rtc_alarm_chnl;
++static volatile uint32_t *piano_spmi_intr, *piano_pon_chnl, *piano_rtc_alarm_chnl, *piano_ipcc;
+ static volatile uint8_t *piano_pdc_base;
+ static volatile uint32_t *piano_pdc_spicfg;
+ static uint32_t piano_spmi_count;
+@@ -1509,7 +1510,7 @@ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
+ static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
+ static int piano_sleep_last_reason;
+ static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_polls, piano_sleep_last_spurious,
+-    piano_sleep_last_ipis;
++    piano_sleep_last_ipis, piano_sleep_last_ipcc;
+ static uint64_t piano_sleep_reasons[10];
+ static uint64_t piano_slept_abs;                  /* for the calendar at wake */
+ static bool piano_slept_pending;
+@@ -1788,6 +1789,7 @@ piano_sleep_hw_setup(void)
+ 	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
+ 	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
+ 	piano_spmi_intr = (volatile uint32_t *)ml_io_map(PIANO_SPMI_INTR_PA, 0x1000);
++	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);
+ 	if (piano_pdc_base != NULL) {
+ 		piano_pdc_version = piano_pdc_rd32(PIANO_PDC_VERSION_REG);
+ 		piano_pdc_ok = piano_pdc_version != 0xffffffffu && piano_pdc_version >= PIANO_PDC_MIN_VERSION &&
+@@ -2193,7 +2195,8 @@ piano_take_pending(bool *ipi)
+ {
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
+ 	const bool pdc_spi = (id == PIANO_PDC_HALL_INTID && piano_pdc_hall_armed) ||
+-	    (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed));
++	    (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed)) ||
++	    (id == PIANO_IPCC_INTID && piano_ipcc != NULL);
+ 	if (id >= 1020 || (id != PIANO_INTID_VTIMER && !piano_intid_ipi(id) && !pdc_spi)) {
+ 		return id;
+ 	}
+@@ -2205,8 +2208,8 @@ piano_take_pending(bool *ipi)
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
+ 		__builtin_arm_isb(ISB_SY);
+ 	}
+-	if (id != PIANO_PDC_SPMI_INTID) {
+-		/* SPMI (level) is EOI'd only after owned latches clear or the line is disabled. */
++	if (id != PIANO_PDC_SPMI_INTID && !(id == PIANO_IPCC_INTID && piano_ipcc != NULL)) {
++		/* Level-triggered SPMI and IPCC SPIs are EOI'd only after their latches clear. */
+ 		__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
+ 		__builtin_arm_isb(ISB_SY);
+ 	}
+@@ -2217,6 +2220,35 @@ piano_take_pending(bool *ipi)
+ 	return id;
+ }
+ 
++static uint32_t
++piano_ipcc_mmio_rd(void *ctx, uint32_t off)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	return base[off >> 2];
++}
++
++static void
++piano_ipcc_mmio_wr(void *ctx, uint32_t off, uint32_t val)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	base[off >> 2] = val;
++}
++
++/*
++ * IPCC SPI 229 (INTID 261) is not a system wakeup source: clear pending doorbell
++ * signals in place following Linux drivers/mailbox/qcom-ipcc.c (qcom_ipcc_irq_fn),
++ * count them, and return to s2idle. ErhaiAdsp drains the GLINK FIFO unconditionally
++ * on wake so no messages are lost.
++ */
++static void
++piano_handle_ipcc_irq(void)
++{
++	uint32_t cleared = piano_ipcc_drain_signals(piano_ipcc_mmio_rd, piano_ipcc_mmio_wr, (void *)(uintptr_t)piano_ipcc);
++	piano_sleep_last_ipcc += cleared ? cleared : 1u;
++	__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_IPCC_INTID);
++	__builtin_arm_isb(ISB_SY);
++}
++
+ static int
+ piano_handle_hall_irq(void)
+ {
+@@ -2372,7 +2404,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	piano_rpmh_read_counts(rpmh0);
+ 	uint64_t pinged = start;
+ 	int reason = 0;
+-	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
++	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = piano_sleep_last_ipcc = 0;
+ 	piano_sdam2_write_forensics(0u, 0u, 0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
+ 	for (;;) {
+ 		int r = piano_wake_poll(b);
+@@ -2424,6 +2456,8 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			}
+ 			reason = wr;
+ 			break;
++		} else if (id == PIANO_IPCC_INTID && piano_ipcc != NULL) {
++			piano_handle_ipcc_irq();
+ 		} else {
+ 			piano_sleep_last_irq = id;
+ 			reason = PIANO_WAKE_IRQ;
+@@ -2805,15 +2839,15 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	piano_sleep_last_reason = reason;
+ 	piano_sleep_reasons[reason]++;
+ 	if (reason == PIANO_WAKE_IRQ) {
+-		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious; "
++		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+ 		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000, piano_sleep_last_irq,
+-		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious,
++		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious, piano_sleep_last_ipcc,
+ 		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 	} else {
+-		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious; "
++		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+ 		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000,
+ 		    piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis,
+-		    piano_sleep_last_spurious, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
++		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 	}
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);

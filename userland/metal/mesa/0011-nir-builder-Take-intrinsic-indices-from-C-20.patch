@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:45:00 +0800
+Subject: [PATCH] nir/builder: Take intrinsic indices from C++20
+
+The macros mix a positional initializer with the caller's designated ones,
+which C++20 does not allow. Name the first member too, and the indices the
+inline functions pass by place.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir_builder.h            | 16 ++++++++++------
+ src/compiler/nir/nir_builder_opcodes_h.py |  2 +-
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/compiler/nir/nir_builder.h b/src/compiler/nir/nir_builder.h
+index a3c3b33..5a733fe 100644
+--- a/src/compiler/nir/nir_builder.h
++++ b/src/compiler/nir/nir_builder.h
+@@ -2017,7 +2017,7 @@ nir_load_deref_with_access(nir_builder *build, nir_deref_instr *deref,
+ {
+    return nir_build_load_deref(build, glsl_get_vector_elements(deref->type),
+                                glsl_get_bit_size(deref->type), &deref->def,
+-                               access);
++                               .access = access);
+ }
+ 
+ #undef nir_load_deref
+@@ -2033,7 +2033,8 @@ nir_store_deref_with_access(nir_builder *build, nir_deref_instr *deref,
+                             enum gl_access_qualifier access)
+ {
+    writemask &= (1u << value->num_components) - 1u;
+-   nir_build_store_deref(build, &deref->def, value, writemask, access);
++   nir_build_store_deref(build, &deref->def, value,
++                         .write_mask = writemask, .access = access);
+ }
+ 
+ #undef nir_store_deref
+@@ -2051,7 +2052,7 @@ nir_atomic_deref(nir_builder *build, unsigned bit_size,
+                  nir_def *value, nir_atomic_op op)
+ {
+    return nir_deref_atomic(build, bit_size, &deref->def, value,
+-                           (enum gl_access_qualifier)0, op);
++                           .atomic_op = op);
+ }
+ 
+ static inline void
+@@ -2107,7 +2108,8 @@ nir_memcpy_deref_with_access(nir_builder *build, nir_deref_instr *dest,
+                              enum gl_access_qualifier src_access)
+ {
+    nir_build_memcpy_deref(build, &dest->def, &src->def,
+-                          size, dest_access, src_access);
++                          size, .dst_access = dest_access,
++                          .src_access = src_access);
+ }
+ 
+ #undef nir_memcpy_deref
+@@ -2194,7 +2196,8 @@ nir_load_param(nir_builder *build, uint32_t param_idx)
+ {
+    assert(param_idx < build->impl->function->num_params);
+    nir_parameter *param = &build->impl->function->params[param_idx];
+-   return nir_build_load_param(build, param->num_components, param->bit_size, param_idx);
++   return nir_build_load_param(build, param->num_components, param->bit_size,
++                               .param_idx = param_idx);
+ }
+ 
+ #undef nir_decl_reg
+@@ -2497,7 +2500,8 @@ nir_scoped_memory_barrier(nir_builder *b,
+                           nir_memory_semantics semantics,
+                           nir_variable_mode modes)
+ {
+-   nir_barrier(b, SCOPE_NONE, scope, semantics, modes);
++   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = scope,
++               .memory_semantics = semantics, .memory_modes = modes);
+ }
+ 
+ nir_def *
+diff --git a/src/compiler/nir/nir_builder_opcodes_h.py b/src/compiler/nir/nir_builder_opcodes_h.py
+index 6501fa7..a3254fd 100644
+--- a/src/compiler/nir/nir_builder_opcodes_h.py
++++ b/src/compiler/nir/nir_builder_opcodes_h.py
+@@ -184,7 +184,7 @@ _nir_build_${name}(nir_builder *build${intrinsic_decl_list(opcode)})
+ % if opcode.indices:
+ #ifdef __cplusplus
+ #define ${intrinsic_prefix(name)}_${name}(build${intrinsic_macro_list(opcode)}, ...) ${'\\\\'}
+-_nir_build_${name}(build${intrinsic_macro_list(opcode)}, _nir_${name}_indices{0, __VA_ARGS__})
++_nir_build_${name}(build${intrinsic_macro_list(opcode)}, _nir_${name}_indices{._ = 0, __VA_ARGS__})
+ #else
+ #define ${intrinsic_prefix(name)}_${name}(build${intrinsic_macro_list(opcode)}, ...) ${'\\\\'}
+ _nir_build_${name}(build${intrinsic_macro_list(opcode)}, (struct _nir_${name}_indices){0, __VA_ARGS__})

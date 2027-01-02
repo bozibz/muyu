@@ -1,0 +1,6 @@
+ARMPlatformStandIn.cpp: macOS-DroidVM (github.com/Droid-VM/macOS-DroidVM) 11ac316 (branch el1/native-variant),
+overlay/kext/ARMPlatformStandIn.cpp, unchanged (BSD-2-Clause-Patent, UniXNU-droidvm contributors). Natively it is still needed: the
+vma2 collection's IOMobileGraphicsFamily (NativeGopDisplay's family) and the kexts it needs link against AppleARMPlatform's classes.
+UsbCableKeys.cpp: UniXNU-piano's own (BSD-2-Clause-Patent), compiled in only with PIANO_USBHOST_STACK=1 (tooling/k27/build-native-standin.sh):
+AppleARMPlatform's eleven gAppleARMUSBCable* keys, which Apple's USB host stack refers to; names from the KC link report, values inferred
+. The default build is unchanged (ARMPlatformStandIn.cpp untouched, the same objects).

@@ -1,0 +1,1444 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index 4b1e737..65ec1d9 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -19,15 +19,23 @@ RunAction (
+   switch (Entry->Action) {
+     case UniXNUActionReset:
+       UniXNULog ("action: reset");
++      ErhaiMenuNoteHealthyExit ();
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+       break;
+     case UniXNUActionShutdown:
+       UniXNULog ("action: shutdown");
++      ErhaiMenuNoteHealthyExit ();
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+       break;
+     case UniXNUActionExit:
+       UniXNULog ("action: exit");
+       return EFI_SUCCESS;
++    case UniXNUActionAndroid:
++      UniXNULog ("action: android");
++      return ErhaiBootActionAndroid ();
++    case UniXNUActionFastboot:
++      UniXNULog ("action: fastboot");
++      return ErhaiBootActionFastboot ();
+     default:
+       break;
+   }
+@@ -113,6 +121,8 @@ UniXNUBootEntry (
+   EFI_LOADED_IMAGE_PROTOCOL  *Loaded;
+   UINTN                      ExitDataSize;
+   CHAR16                     *ExitData;
++  CHAR16                     *LoadedArgs;
++  CONST CHAR16               *Options;
+   VOID                       *FirmwareFdt;
+ 
+   UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
+@@ -131,6 +141,7 @@ UniXNUBootEntry (
+   Initrd       = NULL;
+   InitrdSize   = 0;
+   InitrdHandle = NULL;
++  LoadedArgs   = NULL;
+ 
+   UniXNUSetEntryVariables (Entry);
+ 
+@@ -161,6 +172,14 @@ UniXNUBootEntry (
+     }
+   }
+ 
++  if ((Entry->Type != UniXNUEntryXnu) && (Entry->ArgsFile != NULL)) {
++    Status = ErhaiLoadEntryArgs (Entry->Volume, Entry->ArgsFile, Entry->Args, &LoadedArgs);
++    if (EFI_ERROR (Status)) {
++      UniXNULog ("boot: cannot read args_file %s: %r", Entry->ArgsFile, Status);
++      goto Done;
++    }
++  }
++
+   if (Entry->Type == UniXNUEntryXnu) {
+     Status = RunXnu (Config, Entry, Fdt, FdtSize, Initrd, InitrdSize);
+     goto Done;
+@@ -189,14 +208,17 @@ UniXNUBootEntry (
+     goto Done;
+   }
+ 
+-  if ((Entry->Args != NULL) &&
++  Options = (LoadedArgs != NULL) ? LoadedArgs : Entry->Args;
++  if ((Options != NULL) &&
+       !EFI_ERROR (gBS->HandleProtocol (Image, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded)))
+   {
+-    Loaded->LoadOptions     = Entry->Args;
+-    Loaded->LoadOptionsSize = (UINT32)StrSize (Entry->Args);
++    Loaded->LoadOptions     = (VOID *)Options;
++    Loaded->LoadOptionsSize = (UINT32)StrSize (Options);
+   }
+ 
+   UniXNULog ("boot: starting %s", Entry->Path);
++  ErhaiBeforeStartEntry (Entry->Id);
++  ErhaiMenuWatchdogKick ();
+   ExitData     = NULL;
+   ExitDataSize = 0;
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
+@@ -215,6 +237,10 @@ Done:
+   }
+ 
+   UniXNUUninstallInitrd (InitrdHandle);
++  if (LoadedArgs != NULL) {
++    FreePool (LoadedArgs);
++  }
++
+   if (Initrd != NULL) {
+     FreePool (Initrd);
+   }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 59db487..6f19d9a 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -20,6 +20,9 @@
+ 
+ #define UNIXNU_ARCH_NAME        "AARCH64"
+ #define UNIXNU_FALLBACK_LOADER  L"\\EFI\\BOOT\\BOOTAA64.EFI"
++#define UNIXNU_DARWIN_BUNDLE       L"\\EFI\\DARWIN\\BOOT.BIN"
++#define UNIXNU_DARWIN_PREV_BUNDLE  L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
++#define UNIXNU_RAM_BUNDLE          L"\\ram:bundle"
+ 
+ #define UNIXNU_CONFIG_DIR  L"\\EFI\\UniXNU"
+ #define UNIXNU_KITS_DIR    "Kits"
+@@ -35,15 +38,15 @@
+ STATIC CONST CHAR8  mBuiltinConfig[] =
+   "version = 1\n"
+   "[boot]\n"
+-  "timeout = 10\n"
+-  "rotate = 2\n"
++  "timeout = 3\n"
++  "fallback_timeout = 15\n"
+   "[ui]\n"
+-  "title = \"UniXNU\"\n"
++  "title = \"OnePlus Pad 2 Pro\"\n"
+   "[[entry]]\n"
+-  "id = \"exit\"\n"
+-  "title = \"Return to firmware\"\n"
++  "id = \"android\"\n"
++  "title = \"Android\"\n"
+   "type = \"action\"\n"
+-  "action = \"exit\"\n"
++  "action = \"android\"\n"
+   "[[entry]]\n"
+   "id = \"reset\"\n"
+   "title = \"Restart\"\n"
+@@ -55,10 +58,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
+   "type = \"action\"\n"
+   "action = \"shutdown\"\n"
+   "[[entry]]\n"
+-  "id = \"tools\"\n"
+-  "title = \"Tools\"\n"
++  "id = \"fastboot\"\n"
++  "title = \"Fastboot\"\n"
+   "type = \"action\"\n"
+-  "action = \"tools\"\n";
++  "action = \"fastboot\"\n";
+ 
+ STATIC
+ VOID
+@@ -1131,6 +1134,12 @@ AddEntry (
+   Entry->Title  = UniXNUAsciiToUnicode (TomlGetString (Table, "title", TomlGetString (Table, "id", "Untitled")));
+   Entry->Volume = Config->Volume;
+   AsciiSPrint (Origin, sizeof (Origin), "entry %a", (Entry->Id != NULL) ? Entry->Id : "?");
++  if (TomlGetString (Table, "volume", NULL) != NULL) {
++    Entry->Volume = ErhaiFindPartitionByName (TomlGetString (Table, "volume", NULL));
++    if (Entry->Volume == NULL) {
++      ConfigError (Config, "%a: volume '%a' not found", Origin, TomlGetString (Table, "volume", NULL));
++    }
++  }
+ 
+   Type = TomlGetString (Table, "type", "efi");
+   if (AsciiStrCmp (Type, "efi") == 0) {
+@@ -1148,6 +1157,10 @@ AddEntry (
+       Entry->Action = UniXNUActionShutdown;
+     } else if (AsciiStrCmp (Action, "exit") == 0) {
+       Entry->Action = UniXNUActionExit;
++    } else if (AsciiStrCmp (Action, "android") == 0) {
++      Entry->Action = UniXNUActionAndroid;
++    } else if (AsciiStrCmp (Action, "fastboot") == 0) {
++      Entry->Action = UniXNUActionFastboot;
+     } else if (AsciiStrCmp (Action, "tools") == 0) {
+       Entry->Action = UniXNUActionTools;
+     } else {
+@@ -1163,7 +1176,8 @@ AddEntry (
+   }
+ 
+   Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
+-  Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
++  Entry->Args     = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
++  Entry->ArgsFile = MakePath (UNIXNU_CONFIG_DIR, TomlGetString (Table, "args_file", NULL));
+   Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
+   {
+     TOML_NODE  *Titles = TomlGet (Table, "confirm_titles");
+@@ -1289,7 +1303,7 @@ AddFallbackLoaders (
+   EFI_LOADED_IMAGE_PROTOCOL  *Self;
+   CHAR16                     *SelfPath;
+   UNIXNU_ENTRY                   *Entry;
+-  UNIXNU_ENTRY                   Saved[3];
++  UNIXNU_ENTRY                   Saved[4];
+   UINTN                      Actions;
+   UINTN                      Found;
+   CHAR16                     Title[48];
+@@ -1316,6 +1330,37 @@ AddFallbackLoaders (
+   Config->EntryCount -= Actions;
+ 
+   Found = 0;
++  if (ErhaiHasEmbeddedDarwinBundle ()) {
++    Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
++    if (Entry != NULL) {
++      Found++;
++      Entry->Id     = AsciiDup ("macos");
++      Entry->Title  = AllocateCopyPool (sizeof (L"macOS"), L"macOS");
++      Entry->Type   = UniXNUEntryXnu;
++      Entry->Volume = NULL;
++      Entry->Path   = AllocateCopyPool (sizeof (UNIXNU_RAM_BUNDLE), UNIXNU_RAM_BUNDLE);
++      Config->Timeout = 0;
++    }
++  } else {
++    for (Index = 0; Index < Count; Index++) {
++      if (!UniXNUFileExists (Handles[Index], UNIXNU_DARWIN_BUNDLE) &&
++          !UniXNUFileExists (Handles[Index], UNIXNU_DARWIN_PREV_BUNDLE))
++      {
++        continue;
++      }
++      Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
++      if (Entry != NULL) {
++        Found++;
++        Entry->Id     = AsciiDup ("macos");
++        Entry->Title  = AllocateCopyPool (sizeof (L"macOS"), L"macOS");
++        Entry->Type   = UniXNUEntryXnu;
++        Entry->Volume = Handles[Index];
++        Entry->Path   = AllocateCopyPool (sizeof (UNIXNU_DARWIN_BUNDLE), UNIXNU_DARWIN_BUNDLE);
++        Config->Timeout = 0;
++      }
++      break;
++    }
++  }
+   for (Index = 0; Index < Count; Index++) {
+     if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
+       continue;
+@@ -1419,14 +1464,27 @@ ApplyRoot (
+     Config->Console = UniXNUConsoleAuto;
+   }
+ 
+-  Theme = TomlGetString (Ui, "theme", "default");
+-  if (AsciiStriCmp (Theme, "default") == 0) {
++  Theme = TomlGetString (Ui, "theme", "picker");
++  if (AsciiStriCmp (Theme, "picker") == 0) {
++    Config->Theme = UniXNUThemePicker;
++  } else if (AsciiStriCmp (Theme, "default") == 0) {
+     Config->Theme = UniXNUThemeDefault;
+   } else if (AsciiStriCmp (Theme, "oc-like") == 0) {
+     Config->Theme = UniXNUThemeOcLike;
+   } else {
+-    Config->Theme = UniXNUThemeDefault;
+-    ConfigError (Config, "[ui] theme '%a' is not default or oc-like", Theme);
++    Config->Theme = UniXNUThemePicker;
++    ConfigError (Config, "[ui] theme '%a' is not picker, default or oc-like", Theme);
++  }
++  {
++    CONST CHAR8  *Lang = TomlGetString (Ui, "lang", "en");
++    if (AsciiStriCmp (Lang, "zh") == 0) {
++      Config->Lang = 1;
++    } else {
++      Config->Lang = 0;
++      if (AsciiStriCmp (Lang, "en") != 0) {
++        ConfigError (Config, "[ui] lang '%a' is not en or zh", Lang);
++      }
++    }
+   }
+ 
+   List = TomlGet (Root, "driver");
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
+index 08f07b8..b56b407 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Inject.c
+@@ -417,6 +417,10 @@ UniXNUPrepareDeviceTree (
+     FreePool (Base);
+   }
+ 
++  if (!EFI_ERROR (Status) && (Entry->Type == UniXNUEntryLinux)) {
++    Status = ErhaiTransplantLinuxFdt (Tree);
++  }
++
+   if (!EFI_ERROR (Status)) {
+     //
+     // Global (config + kits) first, then the entry's own, /chosen last.
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..f20cd5e 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -20,6 +20,7 @@
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/AbsolutePointer.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/UniXNUMenuPlugin.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -203,7 +204,9 @@ typedef enum {
+   UniXNUActionReset,
+   UniXNUActionShutdown,
+   UniXNUActionExit,
+-  UniXNUActionTools
++  UniXNUActionTools,
++  UniXNUActionAndroid,
++  UniXNUActionFastboot
+ } UNIXNU_ACTION;
+ 
+ typedef struct {
+@@ -214,6 +217,7 @@ typedef struct {
+   EFI_HANDLE       Volume;      ///< Volume for Path/Dtb/Initrd.
+   CHAR16           *Path;       ///< "\\EFI\\x.efi" or "fv:<GUID>".
+   CHAR16           *Args;
++  CHAR16           *ArgsFile;
+   CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
+   CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
+   CHAR16           **ConfirmArgs;
+@@ -253,7 +257,8 @@ typedef enum {
+ //
+ typedef enum {
+   UniXNUThemeDefault,
+-  UniXNUThemeOcLike
++  UniXNUThemeOcLike,
++  UniXNUThemePicker
+ } UNIXNU_THEME;
+ 
+ #define UNIXNU_PORTRAIT_BELOW_DEFAULT  800   ///< width/height in thousandths.
+@@ -277,6 +282,7 @@ typedef struct {
+   UNIXNU_LAYOUT      Layout;
+   UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
+   UNIXNU_THEME       Theme;
++  UINT8              Lang;         ///< 0 = English, 1 = Simplified Chinese.
+   //
+   // Injection, after kits are merged in.
+   //
+@@ -314,6 +320,92 @@ UniXNUConfigLoad (
+   OUT UNIXNU_CONFIG   *Config
+   );
+ 
++EFI_STATUS
++ErhaiBootActionAndroid (
++  VOID
++  );
++
++EFI_STATUS
++ErhaiBootActionFastboot (
++  VOID
++  );
++
++VOID
++ErhaiApplyStage0Handoff (
++  IN OUT UNIXNU_CONFIG  *Config
++  );
++
++UINT32
++ErhaiGetInstalledOs (
++  VOID
++  );
++
++VOID
++ErhaiMenuWatchdogKick (
++  VOID
++  );
++
++BOOLEAN
++ErhaiHasEmbeddedDarwinBundle (
++  VOID
++  );
++
++VOID
++ErhaiMenuNoteHealthyExit (
++  VOID
++  );
++
++VOID
++ErhaiBeforeStartEntry (
++  IN CONST CHAR8  *EntryId OPTIONAL
++  );
++
++VOID
++ErhaiAfterEntryReturned (
++  IN CONST CHAR8  *EntryId OPTIONAL
++  );
++
++VOID
++ErhaiHandleEntryFailed (
++  IN CONST UNIXNU_CONFIG  *Config,
++  IN UINTN                FailedIndex,
++  IN CONST UNIXNU_ENTRY   *Entry
++  );
++
++BOOLEAN
++ErhaiSelectAutoTarget (
++  IN  CONST UNIXNU_CONFIG  *Config,
++  OUT UINTN                *OutIndex
++  );
++
++UINTN
++ErhaiGetResumeCountdownSec (
++  IN CONST UNIXNU_CONFIG  *Config
++  );
++
++VOID
++ErhaiEnterTerminal (
++  VOID
++  );
++
++EFI_HANDLE
++ErhaiFindPartitionByName (
++  IN CONST CHAR8  *Name
++  );
++
++EFI_STATUS
++ErhaiTransplantLinuxFdt (
++  IN OUT VOID  *Tree
++  );
++
++EFI_STATUS
++ErhaiLoadEntryArgs (
++  IN  EFI_HANDLE    Volume,
++  IN  CONST CHAR16  *ArgsFile,
++  IN  CONST CHAR16  *ExtraArgs OPTIONAL,
++  OUT CHAR16        **OutOptions
++  );
++
+ // ---------------------------------------------------------------------------
+ // Volumes and files (Volume.c)
+ // ---------------------------------------------------------------------------
+@@ -617,6 +709,66 @@ UniXNUUiOcLikeDrawStatus (
+   IN CONST CHAR16   *Text
+   );
+ 
++VOID
++UniXNUUiPickerInit (
++  IN  UNIXNU_CONFIG  *Config,
++  OUT UNIXNU_UI      *Ui
++  );
++
++BOOLEAN
++UniXNUUiPickerIsActive (
++  IN CONST UNIXNU_UI  *Ui
++  );
++
++VOID
++UniXNUUiPickerDrawFrame (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  );
++
++VOID
++UniXNUUiPickerDrawEntry (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config,
++  IN UINTN          Index,
++  IN BOOLEAN        Selected
++  );
++
++VOID
++UniXNUUiPickerDrawStatus (
++  IN UNIXNU_UI      *Ui,
++  IN UINTN          Line,
++  IN CONST CHAR16   *Text
++  );
++
++VOID
++UniXNUUiPickerToggleLang (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config,
++  IN UINTN          Selected
++  );
++
++INTN
++UniXNUUiPickerHitTest (
++  IN UINT32  X,
++  IN UINT32  Y
++  );
++
++VOID
++UniXNUUiPickerDrawCountdown (
++  IN UNIXNU_UI            *Ui,
++  IN CONST UNIXNU_CONFIG  *Config,
++  IN UINTN                TargetIdx,
++  IN BOOLEAN              Terminal,
++  IN BOOLEAN              HasInput,
++  IN INTN                 RemMs
++  );
++
++CONST CHAR16 *
++UniXNUUiPickerCancelStr (
++  VOID
++  );
++
+ VOID
+ UniXNULogoRender (
+   OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
+@@ -628,22 +780,28 @@ UniXNULogoRender (
+ // Menu (Menu.c)
+ // ---------------------------------------------------------------------------
+ 
++typedef enum {
++  UniXNUMenuDefault,
++  UniXNUMenuWait,
++  UniXNUMenuAfterFailure
++} UNIXNU_MENU_MODE;
++
+ /**
+   Show the menu and return the chosen entry index.
+ 
+-  @param[in] Countdown  FALSE disables the timeout (after a failed boot).
++  @param[in] Mode  Initial countdown/wait policy for this menu pass.
+ **/
+ UINTN
+ UniXNUMenuRun (
+-  IN UNIXNU_UI      *Ui,
+-  IN UNIXNU_CONFIG  *Config,
+-  IN BOOLEAN    Countdown
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode
+   );
+ 
+ /**
+   Show the Tools menu, run the selected plugin, and return when the user
+-  chooses Back. Tools are discovered through the menu plugin protocol, so no
+-  tool is hardcoded here.
++  chooses Back or when the idle timeout expires. Tools are discovered through
++  the menu plugin protocol, so no tool is hardcoded here.
+ **/
+ VOID
+ UniXNUMenuRunTools (
+@@ -654,16 +812,17 @@ UniXNUMenuRunTools (
+ /**
+   Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
+   hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
+-  Enter picks the shown one. No input device at all cancels. Keys pressed before the question appeared are discarded.
++  Enter picks the shown one. No input device or idle timeout cancels. Keys pressed before the question appeared are discarded.
+ 
+   @retval TRUE   Confirmed.
+   @retval FALSE  Cancelled.
+ **/
+ BOOLEAN
+ UniXNUMenuConfirm (
+-  IN  UNIXNU_UI      *Ui,
+-  IN  UNIXNU_ENTRY   *Entry,
+-  OUT UINTN      *Choice
++  IN  UNIXNU_UI     *Ui,
++  IN  UNIXNU_ENTRY  *Entry,
++  IN  UINTN         FallbackTimeoutSec,
++  OUT UINTN         *Choice
+   );
+ 
+ #endif
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..6df1e8f 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -57,10 +57,10 @@ UniXNURun (
+   UNIXNU_CONFIG        Config;
+   UNIXNU_UI            Ui;
+   UNIXNU_INJECT_STATS  Stats;
+-  UINTN            Index;
+-  BOOLEAN          Countdown;
+-  UNIXNU_ENTRY         *Entry;
+-  UNIXNU_ENTRY         BootCopy;
++  UINTN              Index;
++  UNIXNU_MENU_MODE   MenuMode;
++  UNIXNU_ENTRY       *Entry;
++  UNIXNU_ENTRY       BootCopy;
+ 
+   //
+   // A boot manager waits for people; the 5 minute BDS watchdog does not.
+@@ -104,6 +104,8 @@ UniXNURun (
+   ZeroMem (&Stats, sizeof (Stats));
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
++
++  ErhaiApplyStage0Handoff (&Config);
+ 
+   UniXNUUiInit (&Config, &Ui);
+ 
+@@ -118,18 +120,18 @@ UniXNURun (
+     (UINT32)Stats.AcpiInstalled
+     );
+ 
+-  Countdown = TRUE;
++  MenuMode = UniXNUMenuDefault;
+   for ( ; ;) {
+-    Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
+-    Entry  = &Config.Entries[Index];
++    Index    = UniXNUMenuRun (&Ui, &Config, MenuMode);
++    Entry    = &Config.Entries[Index];
+     BootCopy = *Entry;
+     if (Entry->Confirm != NULL) {
+       UINTN  Choice;
+ 
+-      if (!UniXNUMenuConfirm (&Ui, Entry, &Choice)) {
++      if (!UniXNUMenuConfirm (&Ui, Entry, Config.FallbackTimeout, &Choice)) {
+         UniXNULog ("menu: entry %u not confirmed", (UINT32)Index);
+         UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' cancelled", Entry->Title);
+-        Countdown = FALSE;
++        MenuMode = UniXNUMenuWait;
+         continue;
+       }
+ 
+@@ -150,7 +150,7 @@ UniXNURun (
+ 
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionTools)) {
+       UniXNUMenuRunTools (&Ui, &Config);
+-      Countdown = FALSE;
++      MenuMode = UniXNUMenuWait;
+       continue;
+     }
+ 
+@@ -160,12 +160,13 @@ UniXNURun (
+     }
+ 
+     //
+-    // The payload returned or failed: back to the menu, without the
+-    // countdown so a broken default cannot loop on a machine with input.
++    // The payload returned or failed: default failures reset (up to the
++    // pause limit); non-default failures fall back to a bounded countdown.
+     //
+     UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
+     UniXNULog ("menu: entry %u returned %r", (UINT32)Index, Status);
++    ErhaiHandleEntryFailed (&Config, Index, Entry);
+     gBS->SetWatchdogTimer (0, 0, 0, NULL);
+-    Countdown = FALSE;
++    MenuMode = UniXNUMenuAfterFailure;
+   }
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index e3e4619..fd3fc80 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -12,6 +12,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "PickerLogic.h"
+ 
+ #define TICK_MS             100
+ #define DEFAULT_ROTATE_SEC  2
+@@ -20,6 +21,24 @@
+ #define SCAN_SUSPEND  0x0102
+ #endif
+ 
++//
++// Every menu, submenu and dialog waits for input here and nowhere else, so none
++// can sit idle without feeding the Gunyah watchdog (30 s bark, 32 s bite; Linux
++// drivers/watchdog/gunyah_wdt.c). Events[0] is the caller's periodic TICK_MS
++// timer, which bounds each wait.
++//
++STATIC
++EFI_STATUS
++MenuWait (
++  IN  UINTN      EventCount,
++  IN  EFI_EVENT  *Events,
++  OUT UINTN      *Signaled
++  )
++{
++  ErhaiMenuWatchdogKick ();
++  return gBS->WaitForEvent (EventCount, Events, Signaled);
++}
++
+ //
+ // Physical input = a SimpleTextIn instance that sits on a device path; the
+ // ConSplitter's virtual handle has none.
+@@ -27,33 +46,34 @@
+ STATIC
+ UINTN
+ CountInputDevices (
+-  VOID
++  IN BOOLEAN  IncludeTouch
+   )
+ {
+-  EFI_STATUS  Status;
+   EFI_HANDLE  *Handles;
+   UINTN       Count;
+   UINTN       Index;
+   UINTN       Physical;
+   VOID        *Path;
+ 
+-  if (gST->ConIn == NULL) {
+-    return 0;
+-  }
+-
+-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);
+-  if (EFI_ERROR (Status)) {
+-    return 0;
+-  }
+-
+   Physical = 0;
+-  for (Index = 0; Index < Count; Index++) {
+-    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
+-      Physical++;
++  if (gST->ConIn != NULL &&
++      !EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles))) {
++    for (Index = 0; Index < Count; Index++) {
++      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
++        Physical++;
++      }
+     }
++    FreePool (Handles);
++  }
++  if (IncludeTouch &&
++      !EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {
++    for (Index = 0; Index < Count; Index++) {
++      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
++        Physical++;
++      }
++    }
++    FreePool (Handles);
+   }
+-
+-  FreePool (Handles);
+   return Physical;
+ }
+ 
+@@ -62,20 +82,36 @@ VOID
+ DrawCountdown (
+   IN UNIXNU_UI      *Ui,
+   IN UNIXNU_CONFIG  *Config,
+-  IN INTN       RemainingMs,
+-  IN BOOLEAN    HasInput
++  IN UINTN          TargetIndex,
++  IN BOOLEAN        Terminal,
++  IN BOOLEAN        HasInput,
++  IN INTN           RemainingMs
+   )
+ {
+   CHAR16  Line[128];
+ 
++  if (UniXNUUiPickerIsActive (Ui)) {
++    UniXNUUiPickerDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
++    return;
++  }
++
+   if (RemainingMs >= 0) {
+-    UnicodeSPrint (
+-      Line,
+-      sizeof (Line),
+-      L"Booting %s in %u s",
+-      Config->Entries[Config->DefaultIndex].Title,
+-      (UINT32)((RemainingMs + 999) / 1000)
+-      );
++    if (Terminal) {
++      UnicodeSPrint (
++        Line,
++        sizeof (Line),
++        L"Entering recovery in %u s",
++        (UINT32)((RemainingMs + 999) / 1000)
++        );
++    } else {
++      UnicodeSPrint (
++        Line,
++        sizeof (Line),
++        L"Booting %s in %u s",
++        Config->Entries[TargetIndex].Title,
++        (UINT32)((RemainingMs + 999) / 1000)
++        );
++    }
+   } else {
+     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
+   }
+@@ -83,40 +119,100 @@ DrawCountdown (
+   UniXNUUiDrawStatus (Ui, 0, Line);
+ }
+ 
++STATIC
+ UINTN
+-UniXNUMenuRun (
+-  IN UNIXNU_UI      *Ui,
+-  IN UNIXNU_CONFIG  *Config,
+-  IN BOOLEAN    Countdown
++MenuRunInternal (
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode,
++  IN BOOLEAN           IsTools
+   )
+ {
+-  EFI_STATUS     Status;
+-  EFI_EVENT      Timer;
+-  EFI_EVENT      Events[2];
+-  UINTN          EventCount;
+-  UINTN          Signaled;
+-  EFI_INPUT_KEY  Key;
+-  UINTN          Selected;
++  EFI_STATUS                     Status;
++  EFI_EVENT                      Timer;
++  EFI_EVENT                      Events[3];
++  UINTN                          EventCount;
++  UINTN                          KeyEvent;
++  UINTN                          TouchEvent;
++  UINTN                          Signaled;
++  EFI_INPUT_KEY                  Key;
++  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
++  BOOLEAN                        TouchDown;
++  BOOLEAN                        Picker;
++  UINTN                          FocusCount;
++  UINTN                          Selected;
+   UINTN          Previous;
+   UINTN          Index;
+   BOOLEAN        HasInput;
+   BOOLEAN        UserActive;
++  BOOLEAN        CountdownTerminal;
++  UINTN          CountdownTarget;
++  UINTN          AutoIndex;
+   INTN           RemainingMs;
++  UINTN          IdleMs;
++  UINTN          IdleLimitMs;
+   UINTN          RotateMs;
+   UINTN          RotateAccum;
+   INTN           LastShownSecond;
+   UINTN          Count;
+ 
+-  Count    = Config->EntryCount;
+-  Selected = Config->DefaultIndex;
+-  HasInput = (CountInputDevices () > 0);
+-
+-  if (!Countdown) {
+-    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
+-  } else if (Config->Timeout < 0) {
+-    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
++  Count             = Config->EntryCount;
++  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
++  FocusCount        = Picker ? (Count + 1) : Count;
++  Selected          = Config->DefaultIndex;
++  Touch             = NULL;
++  TouchEvent        = 0;
++  KeyEvent          = 0;
++  TouchDown         = FALSE;
++  HasInput          = (CountInputDevices (Picker) > 0);
++  CountdownTarget   = Config->DefaultIndex;
++  CountdownTerminal = FALSE;
++  IdleLimitMs       = ((Config->FallbackTimeout > 0) ? Config->FallbackTimeout : 1) * 1000;
++  IdleMs            = 0;
++
++  if (IsTools) {
++    RemainingMs = -1;
++  } else if (Mode == UniXNUMenuAfterFailure) {
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      CountdownTarget   = AutoIndex;
++      CountdownTerminal = FALSE;
++    } else {
++      CountdownTerminal = TRUE;
++    }
++    RemainingMs = (INTN)IdleLimitMs;
++  } else if ((Mode == UniXNUMenuWait) || (Config->Timeout < 0)) {
++    if (HasInput) {
++      RemainingMs = -1;
++    } else {
++      if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++        CountdownTarget   = AutoIndex;
++        CountdownTerminal = FALSE;
++      } else {
++        CountdownTerminal = TRUE;
++      }
++      RemainingMs = (INTN)IdleLimitMs;
++    }
++  } else if (Config->Timeout == 0) {
++    if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      UniXNULog ("menu: timeout 0, no bootable system, entering terminal state");
++      ErhaiEnterTerminal ();
++      return Config->DefaultIndex;
++    }
++    UniXNULog (
++      "menu: timeout 0, booting %u '%a'",
++      (UINT32)AutoIndex,
++      (Config->Entries[AutoIndex].Id != NULL) ? Config->Entries[AutoIndex].Id : "?"
++      );
++    return AutoIndex;
+   } else {
+-    RemainingMs = Config->Timeout * 1000;
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      CountdownTarget   = AutoIndex;
++      CountdownTerminal = FALSE;
++      RemainingMs       = Config->Timeout * 1000;
++    } else {
++      CountdownTerminal = TRUE;
++      RemainingMs       = (INTN)IdleLimitMs;
++    }
+   }
+ 
+   RotateMs = Config->RotateSeconds * 1000;
+@@ -124,17 +220,23 @@ UniXNUMenuRun (
+     RotateMs = DEFAULT_ROTATE_SEC * 1000;
+   }
+ 
++  if (Picker && (RemainingMs > 0) && !CountdownTerminal) {
++    Selected = CountdownTarget;
++  }
++
+   UniXNUUiDrawFrame (Ui, Config);
+-  for (Index = 0; Index < Count; Index++) {
++  for (Index = 0; Index < FocusCount; Index++) {
+     UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
+   }
+ 
+-  UniXNUUiDrawStatus (
+-    Ui,
+-    1,
+-    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
+-             : L"No input device: the default entry boots when the timer ends"
+-    );
++  if (!Picker) {
++    UniXNUUiDrawStatus (
++      Ui,
++      1,
++      HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
++               : L"No input device: the default entry boots when the timer ends"
++      );
++  }
+   if (Ui->Notice[0] != L'\0') {
+     UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
+   }
+@@ -149,23 +251,35 @@ UniXNUMenuRun (
+     (UINT32)RotateMs
+     );
+ 
+-  if (RemainingMs == 0) {
+-    UniXNULog ("menu: timeout 0, booting default");
+-    return Config->DefaultIndex;
+-  }
+-
+   Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
+   if (EFI_ERROR (Status)) {
++    if (IsTools) {
++      return 0;
++    }
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      return AutoIndex;
++    }
++    ErhaiEnterTerminal ();
+     return Config->DefaultIndex;
+   }
+ 
+   gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
+ 
+-  EventCount = 0;
++  EventCount           = 0;
+   Events[EventCount++] = Timer;
+   if (gST->ConIn != NULL) {
++    KeyEvent             = EventCount;
+     Events[EventCount++] = gST->ConIn->WaitForKey;
+   }
++  if (Picker && !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
++      (Touch != NULL) && (Touch->Mode != NULL)) {
++    EFI_ABSOLUTE_POINTER_STATE  Drain;
++    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
++    }
++    TouchEvent           = EventCount;
++    Events[EventCount++] = Touch->WaitForInput;
++  }
+ 
+   UserActive      = FALSE;
+   RotateAccum     = 0;
+@@ -174,11 +288,11 @@ UniXNUMenuRun (
+     INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
+ 
+     if (Second != LastShownSecond) {
+-      DrawCountdown (Ui, Config, RemainingMs, HasInput);
++      DrawCountdown (Ui, Config, CountdownTarget, CountdownTerminal, HasInput, RemainingMs);
+       LastShownSecond = Second;
+     }
+ 
+-    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
++    Status = MenuWait (EventCount, Events, &Signaled);
+     if (EFI_ERROR (Status)) {
+       break;
+     }
+@@ -188,10 +302,47 @@ UniXNUMenuRun (
+       if (RemainingMs > 0) {
+         RemainingMs -= TICK_MS;
+         if (RemainingMs <= 0) {
+-          UniXNULog ("menu: timeout, booting default %u", (UINT32)Config->DefaultIndex);
+-          Selected = Config->DefaultIndex;
++          if (CountdownTerminal) {
++            UniXNULog ("menu: timeout, no bootable system, entering terminal state");
++            gBS->SetTimer (Timer, TimerCancel, 0);
++            gBS->CloseEvent (Timer);
++            ErhaiEnterTerminal ();
++            return Config->DefaultIndex;
++          }
++          UniXNULog ("menu: timeout, booting %u", (UINT32)CountdownTarget);
++          Selected = CountdownTarget;
+           break;
+         }
++      } else {
++        IdleMs += TICK_MS;
++        if (IdleMs >= IdleLimitMs) {
++          IdleMs = 0;
++          if (IsTools) {
++            UniXNULog ("tools: idle timeout, returning to menu");
++            Selected = 0;
++            break;
++          }
++          if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++            UniXNULog ("menu: idle timeout, no bootable system, entering terminal state");
++            gBS->SetTimer (Timer, TimerCancel, 0);
++            gBS->CloseEvent (Timer);
++            ErhaiEnterTerminal ();
++            return Config->DefaultIndex;
++          }
++          UINTN  ResumeSec = ErhaiGetResumeCountdownSec (Config);
++          if (ResumeSec == 0) {
++            UniXNULog ("menu: idle timeout, booting %u", (UINT32)AutoIndex);
++            Selected = AutoIndex;
++            break;
++          }
++          UserActive        = FALSE;
++          CountdownTarget   = AutoIndex;
++          CountdownTerminal = FALSE;
++          Selected          = CountdownTarget;
++          RemainingMs       = (INTN)ResumeSec * 1000;
++          LastShownSecond   = -2;
++          UniXNULog ("menu: idle timeout, resuming %u s countdown to %u", (UINT32)ResumeSec, (UINT32)CountdownTarget);
++        }
+       }
+ 
+       if (!UserActive && (RotateMs > 0) && (Count > 1)) {
+@@ -201,29 +352,66 @@ UniXNUMenuRun (
+           Selected    = (Selected + 1) % Count;
+         }
+       }
+-    } else {
++    } else if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
++      EFI_ABSOLUTE_POINTER_STATE  Pt;
++      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
++        continue;
++      }
++      BOOLEAN  Pressed = (Pt.ActiveButtons & EFI_ABSP_TouchActive) != 0;
++      if (!Pressed || TouchDown) {
++        TouchDown = Pressed;
++        continue;
++      }
++      TouchDown = TRUE;
++      UINT32  Sx  = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Ui->Width);
++      UINT32  Sy  = picker_scale_coord (Pt.CurrentY, Touch->Mode->AbsoluteMinY, Touch->Mode->AbsoluteMaxY, Ui->Height);
++      INTN    Hit = UniXNUUiPickerHitTest (Sx, Sy);
++      enum picker_tap_act  Act = picker_resolve_tap ((pkr_u32)Selected, (int)Hit, (pkr_u32)Count);
++      if (Act == PICKER_TAP_NONE) {
++        continue;
++      }
++      IdleMs            = 0;
++      UserActive        = TRUE;
++      RemainingMs       = -1;
++      CountdownTerminal = FALSE;
++      if (Act == PICKER_TAP_LANG) {
++        UniXNUUiPickerToggleLang (Ui, Config, Selected);
++        LastShownSecond = -2;
++        continue;
++      }
++      if (Act == PICKER_TAP_ACTIVATE) {
++        UniXNULog ("menu: touch, booting %u", (UINT32)Selected);
++        break;
++      }
++      Selected = (UINTN)Hit;
++    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
+       if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+         continue;
+       }
+ 
++      IdleMs = 0;
+       if (!UserActive) {
+         //
+-        // The first key takes over: no more countdown or rotation, and the
+-        // highlight returns to the default before the key applies.
++        // The first key pauses the countdown; for picker keep the highlighted
++        // countdown target so key and touch confirm the same entry.
+         //
+-        UserActive  = TRUE;
+-        RemainingMs = -1;
+-        Selected    = Config->DefaultIndex;
++        UserActive        = TRUE;
++        RemainingMs       = -1;
++        Selected          = (Picker && !CountdownTerminal && (RotateMs == 0)) ? CountdownTarget : Config->DefaultIndex;
++        CountdownTerminal = FALSE;
++      } else if (RemainingMs >= 0) {
++        RemainingMs       = -1;
++        CountdownTerminal = FALSE;
+       }
+ 
+       if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
+-        Selected = (Selected + Count - 1) % Count;
++        Selected = (Selected + FocusCount - 1) % FocusCount;
+       } else if ((Key.ScanCode == SCAN_DOWN) || (Key.UnicodeChar == L'j')) {
+-        Selected = (Selected + 1) % Count;
++        Selected = (Selected + 1) % FocusCount;
+       } else if (Key.ScanCode == SCAN_HOME) {
+         Selected = 0;
+       } else if (Key.ScanCode == SCAN_END) {
+-        Selected = Count - 1;
++        Selected = FocusCount - 1;
+       } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
+         Selected = Key.UnicodeChar - L'1';
+         UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
+@@ -231,6 +419,11 @@ UniXNUMenuRun (
+       } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
+                  (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
+       {
++        if (Picker && (Selected == Count)) {
++          UniXNUUiPickerToggleLang (Ui, Config, Selected);
++          LastShownSecond = -2;
++          continue;
++        }
+         UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
+         break;
+       }
+@@ -244,9 +437,22 @@ UniXNUMenuRun (
+ 
+   gBS->SetTimer (Timer, TimerCancel, 0);
+   gBS->CloseEvent (Timer);
++  if (Selected >= Count) {
++    Selected = Config->DefaultIndex;
++  }
+   return Selected;
+ }
+ 
++UINTN
++UniXNUMenuRun (
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode
++  )
++{
++  return MenuRunInternal (Ui, Config, Mode, FALSE);
++}
++
+ //
+ // The Tools submenu reuses the ordinary menu loop against a temporary config
+ // whose entries are the installed menu plugins plus a leading Back entry. The
+@@ -365,7 +571,7 @@ UniXNUMenuRunTools (
+   CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
+   Ui->Notice[0] = L'\0';
+   for ( ; ;) {
+-    Selected = UniXNUMenuRun (Ui, &Tools, FALSE);
++    Selected = MenuRunInternal (Ui, &Tools, UniXNUMenuWait, TRUE);
+     if ((Selected == 0) || (Selected > PluginCount)) {
+       break;
+     }
+@@ -403,19 +609,39 @@ Done:
+ 
+ BOOLEAN
+ UniXNUMenuConfirm (
+-  IN  UNIXNU_UI      *Ui,
+-  IN  UNIXNU_ENTRY   *Entry,
+-  OUT UINTN      *Choice
++  IN  UNIXNU_UI     *Ui,
++  IN  UNIXNU_ENTRY  *Entry,
++  IN  UINTN         FallbackTimeoutSec,
++  OUT UINTN         *Choice
+   )
+ {
+-  EFI_INPUT_KEY  Key;
+-  UINTN          Index;
+-  UINTN          Shown;
+-  UINTN          Items;
+-  CHAR16         Line[160];
+-
+-  *Choice = 0;
+-  if ((gST->ConIn == NULL) || (CountInputDevices () == 0)) {
++  EFI_STATUS                     Status;
++  EFI_EVENT                      Timer;
++  EFI_EVENT                      Events[3];
++  UINTN                          EventCount;
++  UINTN                          KeyEvent;
++  UINTN                          TouchEvent;
++  EFI_INPUT_KEY                  Key;
++  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
++  BOOLEAN                        TouchDown;
++  UINTN                          Signaled;
++  UINTN                          Shown;
++  UINTN                          Items;
++  UINTN                          IdleMs;
++  UINTN                          IdleLimitMs;
++  BOOLEAN                        Confirmed;
++  BOOLEAN                        NeedsRedraw;
++  CHAR16                         Line[160];
++
++  *Choice   = 0;
++  Touch     = NULL;
++  TouchDown = FALSE;
++  if (UniXNUUiPickerIsActive (Ui) &&
++      !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
++      ((Touch == NULL) || (Touch->Mode == NULL))) {
++    Touch = NULL;
++  }
++  if (((gST->ConIn == NULL) && (Touch == NULL)) || (CountInputDevices (Touch != NULL) == 0)) {
+     UniXNULog ("menu: confirmation needs an input device, cancelled");
+     return FALSE;
+   }
+@@ -428,39 +654,121 @@ UniXNUMenuConfirm (
+ 
+   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
+   UniXNUUiDrawStatus (Ui, 0, Line);
+-  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm" : L"Power key = confirm     any other key = cancel");
++  if (Touch != NULL) {
++    UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol / L-R Tap: choose     Power / Mid Tap: confirm"
++                                         : L"Power / Mid Tap = confirm     other = cancel");
++  } else {
++    UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm"
++                                         : L"Power key = confirm     any other key = cancel");
++  }
+ 
+   //
+   // The press that chose the entry, and anything typed since, must not answer the question.
+   //
+   gBS->Stall (500000);
+-  while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++  if (gST->ConIn != NULL) {
++    while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++    }
++  }
++  if (Touch != NULL) {
++    EFI_ABSOLUTE_POINTER_STATE  Drain;
++    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
++    }
+   }
+ 
++  Timer  = NULL;
++  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
++  if (EFI_ERROR (Status)) {
++    return FALSE;
++  }
++  Status = gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
++  if (EFI_ERROR (Status)) {
++    gBS->CloseEvent (Timer);
++    return FALSE;
++  }
++
++  EventCount = 0;
++  KeyEvent   = 0;
++  TouchEvent = 0;
++  Events[EventCount++] = Timer;
++  if (gST->ConIn != NULL) {
++    KeyEvent             = EventCount;
++    Events[EventCount++] = gST->ConIn->WaitForKey;
++  }
++  if (Touch != NULL) {
++    TouchEvent           = EventCount;
++    Events[EventCount++] = Touch->WaitForInput;
++  }
++  IdleLimitMs = ((FallbackTimeoutSec > 0) ? FallbackTimeoutSec : 1) * 1000;
++  IdleMs      = 0;
++  Confirmed   = FALSE;
++  NeedsRedraw = TRUE;
++
+   for ( ; ;) {
+-    if (Items > 0) {
+-      UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
+-      UniXNUUiDrawStatus (Ui, 1, Line);
+-    } else {
+-      UniXNUUiDrawStatus (Ui, 1, L"");
++    if (NeedsRedraw) {
++      if (Items > 0) {
++        CONST CHAR16  *CancelStr = UniXNUUiPickerIsActive (Ui) ? UniXNUUiPickerCancelStr () : L"Cancel";
++        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? CancelStr : Entry->ConfirmTitles[Shown]);
++        UniXNUUiDrawStatus (Ui, 1, Line);
++      } else {
++        UniXNUUiDrawStatus (Ui, 1, L"");
++      }
++      NeedsRedraw = FALSE;
+     }
+ 
+-    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
+-      return FALSE;
++    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
++      break;
+     }
+ 
+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++    if (Signaled == 0) {
++      IdleMs += TICK_MS;
++      if (IdleMs >= IdleLimitMs) {
++        UniXNULog ("menu: confirmation timed out, cancelled");
++        break;
++      }
+       continue;
+     }
+ 
++    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
++      EFI_ABSOLUTE_POINTER_STATE  Pt;
++      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
++        continue;
++      }
++      BOOLEAN  Pressed = (Pt.ActiveButtons & EFI_ABSP_TouchActive) != 0;
++      if (!Pressed || TouchDown) {
++        TouchDown = Pressed;
++        continue;
++      }
++      TouchDown = TRUE;
++      UINT32               Sx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Ui->Width);
++      enum picker_cfm_act  Za = picker_confirm_zone (Sx, Ui->Width, Items > 0);
++      ZeroMem (&Key, sizeof (Key));
++      if (Za == PICKER_CFM_PREV) {
++        Key.ScanCode = SCAN_UP;
++      } else if (Za == PICKER_CFM_NEXT) {
++        Key.ScanCode = SCAN_DOWN;
++      } else if (Za == PICKER_CFM_OK) {
++        Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
++      } else {
++        Key.ScanCode = SCAN_ESC;
++      }
++    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++      continue;
++    }
++
++    IdleMs = 0;
++
+     if (Items > 0) {
+       if (Key.ScanCode == SCAN_UP) {
+-        Shown = (Shown + Items - 1) % Items;
++        Shown       = (Shown + Items - 1) % Items;
++        NeedsRedraw = TRUE;
+         continue;
+       }
+ 
+       if (Key.ScanCode == SCAN_DOWN) {
+-        Shown = (Shown + 1) % Items;
++        Shown       = (Shown + 1) % Items;
++        NeedsRedraw = TRUE;
+         continue;
+       }
+     }
+@@ -468,16 +776,21 @@ UniXNUMenuConfirm (
+     if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+-          return FALSE;
++          break;
+         }
+ 
+         *Choice = Shown;
+       }
+ 
+       UniXNULog ("menu: confirmed '%a' choice %u", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)*Choice);
+-      return TRUE;
++      Confirmed = TRUE;
++      break;
+     }
+ 
+-    return FALSE;
++    break;
+   }
++
++  gBS->SetTimer (Timer, TimerCancel, 0);
++  gBS->CloseEvent (Timer);
++  return Confirmed;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+index 30cbb96..ef206f2 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -671,7 +671,15 @@ UniXNUUiInit (
+       Ui->Width  = Ui->Gop->Mode->Info->HorizontalResolution;
+       Ui->Height = Ui->Gop->Mode->Info->VerticalResolution;
+       Ui->Portrait = UniXNUUiChoosePortrait (Config->Layout, Config->PortraitBelow, Ui->Width, Ui->Height);
+-      if (Ui->Theme == UniXNUThemeOcLike) {
++      if (Ui->Theme == UniXNUThemePicker) {
++        UniXNUUiPickerInit (Config, Ui);
++        if (!UniXNUUiPickerIsActive (Ui)) {
++          Ui->Theme = UniXNUThemeDefault;
++        }
++      }
++      if (Ui->Theme == UniXNUThemePicker) {
++        Ui->Scale = 1;
++      } else if (Ui->Theme == UniXNUThemeOcLike) {
+         UniXNUUiOcLikeInit (Config, Ui);
+       } else if (Ui->Portrait) {
+         //
+@@ -699,7 +707,7 @@ UniXNUUiInit (
+       Ui->Height,
+       (UINT32)Ui->Scale,
+       Ui->Portrait ? "portrait" : "landscape",
+-      (Ui->Theme == UniXNUThemeOcLike) ? "oc-like" : "default"
++      (Ui->Theme == UniXNUThemePicker) ? "picker" : ((Ui->Theme == UniXNUThemeOcLike) ? "oc-like" : "default")
+       );
+   } else if (Ui->Mode == UniXNUUiText) {
+     UniXNULog ("ui: text console %ux%u", (UINT32)Ui->TextColumns, (UINT32)Ui->TextRows);
+@@ -752,6 +760,11 @@ UniXNUUiDrawFrame (
+     return;
+   }
+ 
++  if (UniXNUUiPickerIsActive (Ui)) {
++    UniXNUUiPickerDrawFrame (Ui, Config);
++    return;
++  }
++
+   if (Ui->Theme == UniXNUThemeOcLike) {
+     UniXNUUiOcLikeDrawFrame (Ui, Config);
+     return;
+@@ -845,6 +858,11 @@ UniXNUUiDrawEntry (
+   CONST CHAR16                   *Tag;
+   CHAR16                         Line[160];
+ 
++  if (UniXNUUiPickerIsActive (Ui)) {
++    UniXNUUiPickerDrawEntry (Ui, Config, Index, Selected);
++    return;
++  }
++
+   if (Index >= Ui->VisibleRows) {
+     return;
+   }
+@@ -926,6 +944,11 @@ UniXNUUiDrawStatus (
+     return;
+   }
+ 
++  if (UniXNUUiPickerIsActive (Ui)) {
++    UniXNUUiPickerDrawStatus (Ui, Line, Text);
++    return;
++  }
++
+   if (Ui->Theme == UniXNUThemeOcLike) {
+     UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
+     return;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 2128590..6d0504e 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -28,18 +28,25 @@
+   Toml.c
+   Ui.c
+   UiOcLike.c
++  UiPicker.c
+   Volume.c
++  ErhaiBootBridge.c
+ 
+ [Packages]
++  ArmPkg/ArmPkg.dec
+   MdePkg/MdePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
++  ArmSmcLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib
+   DevicePathLib
+   FdtLib
++  HobLib
++  IoLib
+   MemoryAllocationLib
+   PcdLib
+   PrintLib
+@@ -51,9 +58,11 @@
+   gEfiFileInfoGuid                ## CONSUMES
+   gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
+   gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
++  gSiliciumEntryArgHobGuid        ## SOMETIMES_CONSUMES
+   gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
+ 
+ [Protocols]
++  gEfiAbsolutePointerProtocolGuid   ## SOMETIMES_CONSUMES
+   gEfiAcpiTableProtocolGuid         ## SOMETIMES_CONSUMES
+   gEfiBlockIoProtocolGuid           ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
+   gEfiPartitionInfoProtocolGuid     ## SOMETIMES_CONSUMES

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <noreply@example.invalid>
+Date: Sun, 27 Dec 2026 10:20:00 +0800
+Subject: [PATCH] tu: Allocate patchpoints_ctx lazily only when FDM writes a patchpoint
+
+WindowServer and non-FDM render passes never emit FDM bin patchpoints, yet
+tu_BeginCommandBuffer (secondary) and tu_CmdBeginRenderPass2 eagerly allocated
+a ralloc_context(NULL) on every pass and freed it at render pass end.
+
+Allocate cmd->patchpoints_ctx on demand inside _tu_create_fdm_bin_patchpoint()
+and skip ralloc_free(NULL) calls on the common non-FDM path.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 8 ++++----
+ src/freedreno/vulkan/tu_cmd_buffer.h  | 2 ++
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4416,8 +4416,10 @@
+ 
+    /* Patchpoints have been executed */
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
++   if (cmd_buffer->patchpoints_ctx) {
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
+ 
+    /* Discard RP trace contents */
+    u_trace_disable_event_range(cmd_buffer->trace_renderpass_start,
+@@ -4807,8 +4809,6 @@
+          vk_cmd_set_cb_attachment_count(&cmd_buffer->vk,
+                                         cmd_buffer->state.subpass->color_count);
+          cmd_buffer->state.dirty |= TU_CMD_DIRTY_SUBPASS;
+-
+-         cmd_buffer->patchpoints_ctx = ralloc_context(NULL);
+ 
+          /* We can't set the gmem layout here, because the state.pass only has
+           * to be compatible (same formats/sample counts) with the primary's
+@@ -7484,8 +7484,6 @@
+                              &cmd->state.vk_mv,
+                              pass, cmd->state.subpass);
+    tu_renderpass_begin(cmd);
+-
+-   cmd->patchpoints_ctx = ralloc_context(NULL);
+ 
+    tu_emit_subpass_begin<CHIP>(cmd);
+ }
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1043,6 +1043,8 @@
+                               void *state,
+                               unsigned state_size)
+ {
++   if (!cmd->patchpoints_ctx)
++      cmd->patchpoints_ctx = ralloc_context(NULL);
+    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
+    memcpy(data, state, state_size);
+    assert(cs->writeable);

@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Tue, 29 Dec 2026 17:02:58 +0800
+Subject: [PATCH] perf(pm4-a740): gate A735 sysmem clear-sync on actual dirty
+ domains
+
+Port uke-NativeMetal f7ef7a4 + cc42cc1 + 4598e64 + ec2d4d2 dirty-domain
+sysmem clear-sync gating onto patch 0022's A735 clear sync:
+- Gate CCU_RESOLVE_CLEAN on NM_DIRTY_BLIT_CACHE, CCU_CLEAN_DEPTH on
+  ds_cleared || NM_DIRTY_CCU_DEPTH, and CACHE_CLEAN/CACHE_FLUSH7 on
+  has_dirty_uche() (using CACHE_FLUSH7 + CP_WAIT_FOR_ME only when
+  NM_DIRTY_CP_MEM_WRITE is dirty, preventing concurrent GPU frontend
+  stalls on WindowServer + Turnip workloads).
+- Gate CCU_INVALIDATE_DEPTH / CCU_INVALIDATE_COLOR on actual cleared or
+  dirty domains and emit CP_WAIT_MEM_WRITES when !split_clr_sync.
+- Mark barrier_uche_invalidated_ = true and barrier_cche_invalidated_ =
+  true after A735 CACHE_INVALIDATE7 so the following barrier elides a
+  redundant L2 invalidation.
+- Preserve NATIVE_METAL_DISABLE_A735_CLEAR_CACHE_SYNC kill-switch and
+  add 1q-a732 / 1q-a732-cp unit tests in pm4_a740_test.cpp.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+---
+ cpp/pm4-a740/src/ib_writer.cpp       | 67 +++++++++++++++++++-------
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 72 ++++++++++++++++++++++++++++
+ 2 files changed, 122 insertions(+), 17 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 854ddff..9531223 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1323,64 +1323,97 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+         const char *e = getenv("NATIVE_METAL_DISABLE_A735_CLEAR_CACHE_SYNC");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    const bool a735_full_clear_sync = is_a735() && !sDisableA735ClearCacheSync;
++    const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
++    const bool a735_inv_uche = is_a735() && !sDisableA735ClearCacheSync;
++    const bool clean_depth = ds_cleared || (a735_inv_uche && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
++    const bool dirty_color = (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u;
++    const bool cp_mem_dirty = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
++    const bool clean_uche = a735_inv_uche && has_dirty_uche();
++    const bool inv_depth = clean_depth;
++    const bool inv_color = color_cleared || (a735_inv_uche && dirty_color);
+     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
+     if (st != NM_EMIT_OK) return st;
+-    if (ds_cleared) {
++    if (clean_depth) {
+         st = emit_ev(CCU_CLEAN_DEPTH);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (a735_full_clear_sync) {
+-        // PR #91 (Adreno 735 / 0x43030b00): flush blit/resolve + L2 UCHE before invalidating.
++    if (clean_blit) {
+         st = emit_ev(CCU_RESOLVE_CLEAN);
+         if (st != NM_EMIT_OK) return st;
+-        st = emit_ev(CACHE_CLEAN);
++    }
++    if (clean_uche) {
++        st = emit_ev(cp_mem_dirty ? CACHE_FLUSH7 : CACHE_CLEAN);
+         if (st != NM_EMIT_OK) return st;
+     }
+     static const bool sSplitAllBarriersClr = []() {
+         const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750_or_a735();
++    const bool split_clr_sync = sSplitAllBarriersClr || is_a750_or_a735() || clean_uche;
+     if (split_clr_sync) {
+         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (ds_cleared) {
++    if (inv_depth) {
+         st = emit_ev(CCU_INVALIDATE_DEPTH);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (color_cleared) {
++    if (inv_color) {
+         st = emit_ev(CCU_INVALIDATE_COLOR);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (a735_full_clear_sync) {
++    if (a735_inv_uche) {
++        // Adreno 732/735 (Edge/Skia Graphite UBWC 4.0): invalidate UCHE after SYSMEM A2D
++        // clear while keeping FastClearSync dirty-gating intact (skip CACHE_CLEAN when UCHE
++        // is clean, skip CCU_RESOLVE_CLEAN when blit is clean, and emit CACHE_FLUSH7 +
++        // CP_WAIT_FOR_ME only when NM_DIRTY_CP_MEM_WRITE is dirty).
+         st = emit_ev(CACHE_INVALIDATE7);
+         if (st != NM_EMIT_OK) return st;
+     }
++    if (!split_clr_sync) {
++        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
++    if (a735_inv_uche && cp_mem_dirty) {
++        st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++    }
+     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+-    if (a735_full_clear_sync) {
+-        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE | NM_DIRTY_CP_MEM_WRITE);
++    ccu_color_multi_mrt_or_layered_ = false;
++    barrier_color_ccu_flushed_ = true;
++    if (clean_uche) {
++        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+         barrier_uche_flushed_ = true;
+     }
+-    ccu_color_multi_mrt_or_layered_ = false;
+-    if (ds_cleared) {
++    if (a735_inv_uche) {
++        dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
++    }
++    if (clean_depth) {
+         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
++    }
++    if ((dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) == 0u) {
++        barrier_ccu_flushed_ = true;
++    }
++    if (inv_depth) {
+         barrier_depth_ccu_invalidated_ = true;
+     }
+-    if (color_cleared) {
++    if (inv_color) {
+         barrier_color_ccu_invalidated_ = true;
+     }
+     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
+         barrier_ccu_invalidated_ = true;
+     }
+-    // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
+-    // still invalidates stale UCHE lines on the next read barrier.
+-    barrier_uche_invalidated_ = false;
++    // On A732/A735, CACHE_INVALIDATE7 just invalidated UCHE and CCHE (saving a redundant
++    // invalidate on the next barrier). Elsewhere keep barrier_uche_invalidated_ = false so a
++    // subsequent TPL1 read still invalidates stale UCHE lines on the next read barrier.
++    barrier_uche_invalidated_ = a735_inv_uche;
++    if (a735_inv_uche) {
++        barrier_cche_invalidated_ = true;
++    }
+     barrier_wfi_done_ = true;
+     return NM_EMIT_OK;
+ }
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index fb22d5e..6a99b75 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -14722,12 +14722,19 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+             const uint32_t blit_op = 0u;
+             assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
++            const size_t clr_start_w = w.word_count();
+             assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
+             const size_t start_w = w.word_count();
+             assert(w.emit_a740_barrier_ex(true, true, true,
+                                           NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
+             nm::pm4::SegmentedBatch b{};
+             assert(w.finish(b) == NM_EMIT_OK);
++            auto clr_words = slice_words(b.words, clr_start_w);
++            clr_words.resize(start_w - clr_start_w);
++            assert(count_events(clr_words, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == 1u);
++            assert(count_pkt7(clr_words, CP_WAIT_MEM_WRITES) == 1u);
++            assert(count_events(clr_words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
++            assert(count_events(clr_words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+             auto tail = slice_words(b.words, start_w);
+             assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+@@ -14735,6 +14742,71 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+         }
+ 
++        // 1q-a732. A735/A732 SYSMEM clear sync matches dirty cache domains (including dirty
++        //          CCU_DEPTH, CACHE_INVALIDATE7 for UBWC4 UCHE coherency, and eliding redundant
++        //          next invalidate) while keeping CP_WAIT_FOR_ME / CACHE_FLUSH7 strictly gated on
++        //          NM_DIRTY_CP_MEM_WRITE so concurrent GPU queues never suffer frontend stalls.
++        {
++            auto lim732 = lim;
++            lim732.chip_id = NM_ADRENO732_CHIP_ID;
++            nm::pm4::IbWriter w(lim732);
++            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
++            const uint32_t blit_op = 0u;
++            assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
++            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
++                         nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
++            const size_t clr_start = w.word_count();
++            assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
++            const size_t next_start = w.word_count();
++            assert(w.emit_a740_barrier_ex(true, true, true,
++                                          NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
++            nm::pm4::SegmentedBatch b{};
++            assert(w.finish(b) == NM_EMIT_OK);
++            auto clr = slice_words(b.words, clr_start);
++            clr.resize(next_start - clr_start);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_CLEAN)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
++            assert(count_pkt7(clr, CP_WAIT_MEM_WRITES) == 1u);
++            assert(count_pkt7(clr, CP_WAIT_FOR_IDLE) == 2u);
++            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 0u);
++            auto next_b = slice_words(b.words, next_start);
++            assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
++            assert(count_events(next_b, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
++        }
++        // 1q-a732-cp. A735/A732 SYSMEM clear sync emits CACHE_FLUSH7 + CP_WAIT_FOR_ME when
++        //             CP_MEM_WRITE is dirty, and skips unneeded CCU_INVALIDATE_DEPTH/COLOR when clean.
++        {
++            auto lim732 = lim;
++            lim732.chip_id = NM_ADRENO732_CHIP_ID;
++            nm::pm4::IbWriter w(lim732);
++            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
++            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
++                         nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
++            const size_t clr_start = w.word_count();
++            assert(w.emit_a740_sysmem_clear_sync(false, false) == NM_EMIT_OK);
++            const size_t next_start = w.word_count();
++            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
++            nm::pm4::SegmentedBatch b{};
++            assert(w.finish(b) == NM_EMIT_OK);
++            auto clr = slice_words(b.words, clr_start);
++            clr.resize(next_start - clr_start);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_CLEAN)) == 0u);
++            assert(count_events(clr, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 0u);
++            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 0u);
++            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 1u);
++            auto next_b = slice_words(b.words, next_start);
++            assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
++        }
++
+         // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
+         //     Pass 2 LoadAction::Clear MUST emit CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR strictly
+         //     between Pass 1's CP_DRAW_INDX_OFFSET and Pass 2's A2D CP_BLIT clear!
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-3-Clause
+url = "https://github.com/xiph/rnnoise"
+commit = "6cbfd53eb348a8d394e0757b4025c6ded34eb2b6"
+tag = "v0.1.1"
+license = "BSD-3-Clause"
+component = "RNNoise"
+source_path = "include/, src/"
+target_path = "userland/audio-mic-ns/third_party/rnnoise"
+notes = "Vendored via UniXNU-xiaomipad8pro package/PianoMicNS/third_party/rnnoise (see UPSTREAM and COPYING). Includes allocation-failure propagation and allocation-free rnnoise_reset."

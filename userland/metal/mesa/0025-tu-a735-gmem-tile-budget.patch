@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Sat, 26 Dec 2026 09:00:00 +0800
+Subject: [PATCH] tu/autotune: Account for high tile counts on <= 2 MiB GMEM GPUs
+
+On Adreno 735 (1.5 MiB GMEM), desktop RGBA8 passes at 3200x2136 fit in
+~22 tiles and stay unchanged, while heavy 3D 4xMSAA + D32S8 or multi-MRT
+RGBA16F passes split into 190-220 tiles where fixed 11/10 GMEM weighting
+underestimates per-tile binning/state setup overhead and unconditionally
+forcing unstored MSAA to GMEM triggers a binning storm on 1-3 draw passes.
+
+Gate on physical_device->gmem_size <= 2 MiB:
+- Keep <= 48 tiles identical (gmem_mult = 11).
+- Scale gmem_mult smoothly above 48 tiles:
+  11 + MIN2((tiles - 48) / 24, 12) in both bandwidth_algo and the small-RP
+  may_prefer_gmem check.
+- Always preserve forced GMEM for transient (MTLStorageModeMemoryless,
+  VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) unstored MSAA attachments so
+  high-res 4xMSAA memoryless passes never drop to SYSMEM lazy-backing
+  zero-fill (109-219 MiB); relax forced GMEM above 96 tiles with < 4 draws
+  only for non-transient attachments.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+ src/freedreno/vulkan/tu_autotune.cc | 69 ++++++++++++++++++++++++----
+ 1 file changed, 60 insertions(+), 9 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index b54425a..3be4b50 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1061,7 +1061,8 @@ struct tu_autotune::rp_history {
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+-                                   const struct tu_render_pass_state *rp_state)
++                                   const struct tu_render_pass_state *rp_state,
++                                   uint32_t gmem_mult = 11)
+       {
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+@@ -1095,9 +1096,10 @@ struct tu_autotune::rp_history {
+          sysmem_bandwidth += total_draw_call_bandwidth;
+ 
+          /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
+-          * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
++          * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen, and small-GMEM
++          * parts scale gmem_mult smoothly above 48 tiles to account for per-tile binning/state overhead.
+           */
+-         gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++         gmem_bandwidth = (gmem_bandwidth * gmem_mult + total_draw_call_bandwidth) / 10;
+ 
+          bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+@@ -1827,6 +1829,38 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
+    return key;
+ }
+ 
++static uint32_t
++tu_autotune_tile_count(const struct tu_cmd_state *cmd_state,
++                       const struct tu_render_pass *pass)
++{
++   const struct tu_tiling_config *tiling = cmd_state->tiling;
++   if (!tiling || !tiling->possible || !tiling->tile0.width || !tiling->tile0.height)
++      return 0;
++
++   auto area_tiles = [&](const VkRect2D &area) -> uint32_t {
++      if (!area.extent.width || !area.extent.height)
++         return 0;
++      const uint64_t x0 = static_cast<uint64_t>(MAX2(area.offset.x, 0));
++      const uint64_t y0 = static_cast<uint64_t>(MAX2(area.offset.y, 0));
++      const uint64_t x1 = x0 + area.extent.width - 1;
++      const uint64_t y1 = y0 + area.extent.height - 1;
++      const uint64_t tx = x1 / tiling->tile0.width - x0 / tiling->tile0.width + 1;
++      const uint64_t ty = y1 / tiling->tile0.height - y0 / tiling->tile0.height + 1;
++      return static_cast<uint32_t>(MIN2(tx * ty, static_cast<uint64_t>(UINT32_MAX)));
++   };
++
++   const uint32_t full = tiling->vsc.tile_count.width * tiling->vsc.tile_count.height;
++   if (cmd_state->per_layer_render_area) {
++      uint32_t max_tiles = 0;
++      for (unsigned i = 0; i < pass->num_views; i++)
++         max_tiles = MAX2(max_tiles, area_tiles(cmd_state->render_areas[i]));
++      return max_tiles ? MIN2(max_tiles, full) : full;
++   }
++
++   const uint32_t active = area_tiles(cmd_state->render_areas[0]);
++   return active ? MIN2(active, full) : full;
++}
++
+ tu_autotune::render_mode
+ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt)
+ {
+@@ -1836,6 +1870,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    const struct tu_render_pass_state *rp_state = &cmd_state->rp;
+    cmd_buf_ctx &cb_ctx = cmd_buffer->autotune_ctx;
+    config_t config = active_config.load();
++   const bool small_gmem = device->physical_device->gmem_size <= 2 * 1024 * 1024;
++   const uint32_t tiles = small_gmem ? tu_autotune_tile_count(cmd_state, pass) : 0;
++   const uint32_t gmem_mult =
++      small_gmem && tiles > 48 ? 11 + MIN2((tiles - 48) / 24, 12u) : 11;
+ 
+    /* Just to ensure a segfault for accesses, in case we don't set it. */
+    *rp_ctx = nullptr;
+@@ -1871,11 +1909,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+ 
+    /* A multisampled attachment that is resolved but not stored never leaves GMEM, while SYSMEM writes every sample and
+     * reads them back. On A840 at 2048x2732 with 4 samples a pass of one draw took 2.0 ms against 4.5-5.0 ms.
++    * On small-GMEM parts (<= 2 MiB, e.g. A735 1.5 MiB), a high-res non-transient 4xMSAA pass can split into > 96 tiles
++    * where per-tile binning/state overhead outweighs GMEM savings for 1-3 draws; keep forced GMEM for non-transient
++    * attachments only when tiles <= 96 or drawcall_count >= 4, while ALWAYS keeping forced GMEM for transient
++    * (Memoryless) attachments so SYSMEM never triggers 109-219 MiB lazy DRAM allocation and zero-fill.
+     */
+    for (uint32_t i = 0; i < pass->attachment_count; i++) {
+       const struct tu_render_pass_attachment *att = &pass->attachments[i];
+-      if (att->samples > 1 && !att->store && !att->store_stencil)
+-         return forced("Multisampled attachment without a store", render_mode::GMEM);
++      if (att->samples > 1 && !att->store && !att->store_stencil) {
++         const struct tu_image_view *iview =
++            cmd_state->attachments ? cmd_state->attachments[i] : nullptr;
++         const bool transient =
++            iview && iview->image &&
++            (iview->image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
++         const bool allow_small_gmem_sysmem =
++            small_gmem && !transient && tiles > 96 && rp_state->drawcall_count < 4;
++         if (!allow_small_gmem_sysmem)
++            return forced("Multisampled attachment without a store", render_mode::GMEM);
++      }
+    }
+ 
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+@@ -1910,7 +1961,7 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
+    const bool may_prefer_gmem = rp_state->drawcall_count > 0 &&
+                                 (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
+-                                   uint64_t(pass->gmem_bandwidth_per_pixel) * 11 + draw_bandwidth;
++                                   uint64_t(pass->gmem_bandwidth_per_pixel) * gmem_mult + draw_bandwidth;
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 && !may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+@@ -1999,7 +2050,7 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return history.profiled.get_optimal_mode(history);
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state, gmem_mult);
+ 
+    return default_mode;
+ }

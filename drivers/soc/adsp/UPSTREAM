@@ -1,0 +1,18 @@
+Local source before the split: xiaomipad7pro-macos f21509b, drivers/soc/usb/host/adsp/
+and drivers/soc/usb/host/PianoUsbHost/{Ucsi.h,UcsiClient.h}. Hardware constants, firmware
+loader and GLINK framing are unchanged. MuyuAdspGlink delegates the PMIC endpoint to
+MuyuPower, and the audio provider binding can arrive after the transport starts.
+
+Shared sources referenced by ../video/PianoVideo/UPSTREAM (original text below).
+The additional per-copy provenance comments in PianoVideo and PianoWifi are no
+longer needed. LICENSE is the matching BSD and MIT notice from PianoVideo.
+
+  package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h
+    (sha256 7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45) -> FatVolume.c / FatVolume.h (BSD-2-Clause-Patent;
+    PianoPower took them unchanged from UniXNU-sheng, its UPSTREAM): the ESP's FAT32 for the shared firmware loader.
+  package/PianoPower/QcomMdt.c (sha256 706f4a86624d119282683287bf408ae679275368f9bcc28d6f4ba652d3ad377a) and QcomMdt.h
+    (sha256 22d8e567b285e254becf1af41f8ba0c9c1cfcc5295f6246b4b9d09e5fef88477) -> QcomMdt.c / QcomMdt.h (BSD-2-Clause-Patent; the
+    same origin): the signed image's headers, metadata, span and segment places.
+  package/PianoPower/Sm8750Scm.c (sha256 6e2c36fc87b68e684223988973ad27ca0b591b3119838abf0d2553ed9c79cc2e) and Sm8750Scm.h
+    (sha256 0715cbd4e24162ab2b20dcc3c600d8a5d6a7a3f254814afc1983c2deaee1ac7b) -> Sm8750Scm.c / Sm8750Scm.h: Adreno830's SCM client
+    (unixnu-research/Adreno830 main 1a1321056ffc5428ae925f4680093718b46ca7c2, platform/sm8750), MIT; the notice is in LICENSE.

@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:37:24 +0800
+Subject: [PATCH] vfs: enable CONFIG_VOLFS and traverse union mounts in volfs
+
+MASTER.arm64.bcm2837 started from MASTER.arm64.iPhoneOS and omits
+config_volfs from FILESYS_BASE, whereas MASTER.arm64.MacOSX (and
+MASTER.x86_64) includes config_volfs so that bsd/vfs/vfs_lookup.c
+compiles CONFIG_VOLFS support (vfs_getrealpath_with_vp() and /.vol/
+path resolution in namei()).
+
+While vnode_getfromid() (backing fsgetpath() and openbyid_np()) is
+compiled unconditionally in bsd/vfs/vfs_syscalls.c, namei() skips
+/.vol/<fsid>/<inode> translation when CONFIG_VOLFS is not defined and
+returns ENOENT. Spotlight's mds resolves parent OIDs via
+getattrlist("/.vol/<fsid>/<oid>", ...) after stat(), so every indexed
+object on /System/Volumes/Data fails in _oidParentForOid with
+"stat succeeded, getattrlist returned error 2" and the Spotlight index
+stays empty.
+
+In addition, unlike vnode_getfromid() in bsd/vfs/vfs_syscalls.c,
+vfs_getrealpath_with_vp() does not fall back to the covered mount when
+VFS_VGET() returns ENOENT on a MNT_UNION mount. With union-hide-lower=1
+reporting the upper SystemOS mount's fsid for files on the lower sealed
+OS volume (e.g. /System/Applications/Calculator.app), /.vol/<fsid>/<ino>
+still returned ENOENT. Mirror vnode_getfromid()'s CONFIG_UNION_MOUNTS
+fallback in vfs_getrealpath_with_vp() while preserving its EINVAL return
+on unknown volfs IDs and mock-safe behavior when error == 0.
+
+Enable config_volfs in config/MASTER.arm64.bcm2837 and add the
+CONFIG_UNION_MOUNTS fallback to vfs_getrealpath_with_vp().
+
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index da50e08..1576e83 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2593,6 +2593,9 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 		ino = strtouq(str, &str, 10);
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++unionget:
++#endif /* CONFIG_UNION_MOUNTS */
+ 	/* Get the target vnode. */
+ 	if (ino == 2) {
+ 		struct vfs_attr vfsattr;
+@@ -2616,7 +2619,26 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 	} else {
+ 		error = VFS_VGET(mp, ino, &vp, ctx);
+ 	}
++#if CONFIG_UNION_MOUNTS
++	if (error == ENOENT && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP) {
++		/*
++		 * Match vnode_getfromid() (bsd/vfs/vfs_syscalls.c): if the fileid
++		 * is not on a union mount, check the mounted-on volume (needed
++		 * when union-hide-lower=1 reports the upper mount's fsid for files
++		 * on the covered lower root volume).
++		 */
++		struct mount *tmp = mp;
++		mp = vnode_mount(tmp->mnt_vnodecovered);
++		vfs_unbusy(tmp);
++		if (mp != NULL && vfs_busy(mp, LK_NOWAIT) == 0) {
++			goto unionget;
++		}
++	} else {
++		vfs_unbusy(mp);
++	}
++#else
+ 	vfs_unbusy(mp);
++#endif /* CONFIG_UNION_MOUNTS */
+ 	if (error) {
+ 		goto out;
+ 	}
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 42e3f02..7055fe2 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -34,7 +34,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]

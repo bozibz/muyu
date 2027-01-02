@@ -1,0 +1,2 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Applies to package/UniXNUPkg from https://github.com/UniXNU/UniXNU.git at the commit pinned in pins/firmware.lock.toml.

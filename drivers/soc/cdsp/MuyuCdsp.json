@@ -1,0 +1,46 @@
+{
+  "copyright": "Copyright © 2026 Project Muyu contributors; UniXNU contributors",
+  "name": "MuyuCdsp",
+  "bundle": "com.unixnu.driver.MuyuCdsp",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuCdsp/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOSurface": "1.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.unixnu.driver.NativeUfs": "1.0.0",
+    "com.unixnu.driver.MuyuAdspCore": "1.0.0"
+  },
+  "personalities": {
+    "MuyuCdsp": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuCdsp",
+      "IOClass": "MuyuCdsp",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 50,
+      "IOMatchCategory": "MuyuCdsp"
+    },
+    "ANEDriver": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuCdsp",
+      "IOClass": "ANEDriver",
+      "IOProviderClass": "MuyuCdsp",
+      "IOPropertyMatch": {"muyu-cdsp-enabled": true},
+      "IOProbeScore": 20,
+      "IOMatchCategory": "ANEDriver"
+    },
+    "H11ANEIn": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuCdsp",
+      "IOClass": "H11ANEIn",
+      "IOProviderClass": "MuyuCdsp",
+      "IOPropertyMatch": {"muyu-cdsp-enabled": true},
+      "IOProbeScore": 19,
+      "IOMatchCategory": "H11ANEIn"
+    }
+  }
+}

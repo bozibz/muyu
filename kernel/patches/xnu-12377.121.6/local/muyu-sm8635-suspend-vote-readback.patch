@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: preserve last RPMh and DDR diagnostic report for read-only sysctl
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -80,6 +80,9 @@
+ 
+ /* k27 0062: piano-sleep=1. machdep.piano_sleep (string). */
+ size_t piano_sleep_format(char *buf, size_t len);
++#if defined(XNU_VM_GUEST)
++size_t piano_sleep_votes_format(char *buf, size_t len);
++#endif
+ bool piano_sleep_enabled(void);
+ /* A sleep ends at this UTC wall-clock second at the latest (0 clears/none), for kIOPMSettingAutoWakeCalendarKey. */
+ void piano_sleep_alarm(uint32_t utc);
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -952,6 +952,64 @@
+ 	printf("%s\n", line);
+ }
+ 
++/* Only publish a completed wake. No new MMIO or allocation in the suspend
++ * path. A contended reader cannot delay resume; check the suspend number. */
++static _Atomic uint32_t piano_votes_busy;
++static char piano_votes_text[16384];
++
++static void
++piano_votes_append(void *ctx, const char *line)
++{
++	size_t *used = ctx;
++	const size_t cap = sizeof(piano_votes_text);
++	const size_t n = strlen(line);
++	if (*used >= cap - 1u) {
++		return;
++	}
++	if (n + 2u > cap - *used) {
++		/* No end marker on overflow. Never present a partial line as a vote. */
++		*used = cap;
++		return;
++	}
++	memcpy(piano_votes_text + *used, line, n);
++	*used += n;
++	piano_votes_text[(*used)++] = '\n';
++	piano_votes_text[*used] = '\0';
++}
++
++size_t
++piano_sleep_votes_format(char *buf, size_t len)
++{
++	if (len == 0u) {
++		return 0;
++	}
++	if (!os_atomic_cmpxchg(&piano_votes_busy, 0u, 1u, acquire)) {
++		return piano_rpmh_append_str(buf, len, 0, "busy");
++	}
++	const char *text = piano_votes_text[0] ? piano_votes_text :
++	    (piano_sleep_vx ? "no completed suspend" : "disabled");
++	const size_t used = piano_rpmh_append_str(buf, len, 0, text);
++	os_atomic_store(&piano_votes_busy, 0u, release);
++	return used;
++}
++
++static void
++piano_votes_publish(uint32_t n)
++{
++	if (!piano_sleep_vx || !os_atomic_cmpxchg(&piano_votes_busy, 0u, 1u, acquire)) {
++		return;
++	}
++	size_t used = 0;
++	char line[96];
++	(void)snprintf(line, sizeof(line), "suspend=%u drv2=%u", n, piano_rsc_drv2 != NULL ? 1u : 0u);
++	piano_votes_append(&used, line);
++	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, n, piano_votes_append, &used);
++	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, n, piano_votes_append, &used);
++	(void)piano_sys_pm_vx_emit_log(&piano_sys_pm_vx_snap, "wake", piano_votes_append, &used);
++	piano_votes_append(&used, "end");
++	os_atomic_store(&piano_votes_busy, 0u, release);
++}
++
+ static void
+ piano_rpmh_log_tcs_snap(uint32_t n)
+ {
+@@ -960,6 +1018,7 @@
+ 	piano_ddr_stats_capture(piano_rpmh_stats, &piano_ddr_stats_wake);
+ 	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, n, piano_rpmh_emit_printf, NULL);
+ 	piano_sys_pm_vx_capture_and_log("wake", true);
++	piano_votes_publish(n);
+ }
+ 
+ static inline void
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -334,6 +334,30 @@
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_piano_sleep, "A",
+     "piano-sleep: suspend-to-idle state and counters");
++
++#if defined(XNU_VM_GUEST)
++extern size_t piano_sleep_votes_format(char *buf, size_t len);
++
++static int
++sysctl_piano_sleep_votes SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 16384;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = piano_sleep_votes_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_votes,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_sleep_votes, "A",
++    "Last completed suspend readback (piano-sleep-vx=1)");
++#endif
+ 
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t piano_boot_guard_format(char *buf, size_t len);

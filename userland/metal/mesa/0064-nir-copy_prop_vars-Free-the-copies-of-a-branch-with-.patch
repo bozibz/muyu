@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:56:46 -0800
+Subject: [PATCH] nir/copy_prop_vars: Free the copies of a branch with it
+
+Each branch of an if and each loop gets its own table of copies, and an array
+in it is cloned when it is first looked at.  Those arrays, and the ones that
+became empty, stayed in the memory of the pass until it ended: elements of
+the variables times branches times 168 bytes.  A shader that fills 16 arrays
+of 512 elements and then writes a buffer in 2000 branches took 2.6 GB, and
+where the system had no more the pass wrote through a null pointer.
+
+Free an array with the table that owns it.  The same shader takes 7 MB.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir_opt_copy_prop_vars.c | 32 ++++++++++++++++++++---
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index 85ee3bf..715b89f 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -375,6 +375,27 @@ get_copies_array_from_ht_entry(struct copy_prop_var_state *state,
+    return copies_array;
+ }
+ 
++/* Frees the array of the hash table entry, unless it was inherited from when
++ * the hash table was cloned.
++ */
++static void
++free_copies_array_of_ht_entry(struct copies *copies,
++                              struct hash_entry *ht_entry)
++{
++   if (copies_owns_ht_entry(copies, ht_entry)) {
++      struct copies_dynarray *copies_array = ht_entry->data;
++      util_dynarray_fini(&copies_array->arr);
++      ralloc_free(copies_array);
++   }
++}
++
++static void
++remove_copies_array(struct copies *copies, struct hash_entry *ht_entry)
++{
++   free_copies_array_of_ht_entry(copies, ht_entry);
++   _mesa_hash_table_remove(&copies->ht, ht_entry);
++}
++
+ static struct copies_dynarray *
+ copies_array_for_var(struct copy_prop_var_state *state,
+                      struct copies *copies, nir_variable *var)
+@@ -580,7 +601,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+                                                   &entry_removed);
+ 
+          if (copies_array->arr.size == 0) {
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -607,7 +628,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+                                                   &entry, &entry_removed);
+ 
+          if (cpda->arr.size == 0)
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+       }
+ 
+       /*
+@@ -627,7 +648,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+             kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
+ 
+             if (other_cpda->arr.size == 0)
+-               _mesa_hash_table_remove(&copies->ht, ht_entry);
++               remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -1010,7 +1031,7 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
+          }
+ 
+          if (copies_array->arr.size == 0) {
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -1533,6 +1554,9 @@ static void
+ clear_copies_structure(struct copy_prop_var_state *state,
+                        struct copies *copies)
+ {
++   hash_table_foreach(&copies->ht, ht_entry)
++      free_copies_array_of_ht_entry(copies, ht_entry);
++
+    list_add(&copies->node, &state->unused_copy_structs_list);
+ }
+ 

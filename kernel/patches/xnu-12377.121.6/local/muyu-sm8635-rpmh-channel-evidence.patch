@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: sample DRV2 channel events and TCS command status across CPU returns
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_sleep_trace.h b/osfmk/arm64/piano_sleep_trace.h
+--- a/osfmk/arm64/piano_sleep_trace.h
++++ b/osfmk/arm64/piano_sleep_trace.h
+@@ -107,4 +107,135 @@
+ 	}
+ 	return s;
+ }
++
++/* muyu apps_rsc DRV2 only. The v3 table in qcom_rpmh.ko gives offsets
++ * relative to the DRV, not its TCS window. Observe existing events only:
++ * never clear the sticky COMPLETE bits or switch the hardware channel. */
++enum {
++	PIANO_CH_SEQ_BUSY = 0x464, PIANO_CH_SEQ_PC = 0x468,
++	PIANO_CH_TRIGGER = 0x490, PIANO_CH_COMPLETE = 0x494,
++	PIANO_CH_UPDATE = 0x498, PIANO_CH_BUSY = 0x49c, PIANO_CH_ENABLE = 0x4a0,
++	PIANO_CH_MAX_RETURNS = 128
++};
++_Static_assert(PIANO_CH_ENABLE + 4 <= PIANO_RPMH_TCS_OFFSET, "DRV2 window");
++struct piano_channel_point {
++	uint32_t busy, pc, trigger, done, update, channel, enable, irq, active;
++};
++struct piano_channel_bank {
++	uint32_t en, changed, bad, issued, complete, new_issue, new_complete;
++	uint32_t first, last, seen, idle;
++};
++struct piano_channel_trace {
++	uint32_t id, cfg, samples, returns, over, invalid, rise, fall, seen, busy, pc_changes;
++	bool valid;
++	struct piano_channel_point entry, first, last;
++	struct piano_channel_bank bank[PIANO_TRACE_TCS];
++};
++typedef uint32_t (*piano_channel_read_t)(uint32_t);
++
++static inline void
++piano_channel_sample(struct piano_channel_trace *s, piano_channel_read_t rd, bool final)
++{
++	if (!s->valid) {
++		return;
++	}
++	if (s->samples && !final && ++s->returns > PIANO_CH_MAX_RETURNS) {
++		s->over++;
++		return;
++	}
++	struct piano_channel_point v = {
++		.busy = rd(PIANO_CH_SEQ_BUSY), .pc = rd(PIANO_CH_SEQ_PC),
++		.trigger = rd(PIANO_CH_TRIGGER), .done = rd(PIANO_CH_COMPLETE),
++		.update = rd(PIANO_CH_UPDATE), .channel = rd(PIANO_CH_BUSY),
++		.enable = rd(PIANO_CH_ENABLE), .irq = rd(PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS),
++		.active = rd(piano_rpmh_tcs_cmd_off(0, 0, PIANO_RSC_TCS_CMD_STATUS)),
++	};
++	if (v.done == UINT32_MAX || v.trigger == UINT32_MAX || v.busy == UINT32_MAX ||
++	    v.pc == UINT32_MAX || v.update == UINT32_MAX || v.channel == UINT32_MAX ||
++	    v.enable == UINT32_MAX || v.irq == UINT32_MAX) {
++		s->invalid++;
++		s->valid = false;
++		return;
++	}
++	if (!s->samples) {
++		s->entry = v;
++	} else {
++		s->rise |= v.done & ~s->last.done;
++		s->fall |= s->last.done & ~v.done;
++		s->pc_changes += v.pc != s->last.pc;
++		if (s->samples == 1u) {
++			s->first = v;
++		}
++	}
++	s->seen |= v.done;
++	s->busy |= v.busy;
++	s->last = v;
++	for (unsigned b = 0; b < PIANO_TRACE_TCS; ++b) {
++		const unsigned t = PIANO_RPMH_SLEEP_TCS_BASE + b;
++		struct piano_channel_bank *a = &s->bank[b];
++		const uint32_t en = rd(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
++		const uint32_t status = rd(piano_rpmh_tcs_off(t, PIANO_RSC_TCS_STATUS));
++		if (status == UINT32_MAX || (en >> PIANO_RPMH_MAX_NCPT)) {
++			s->invalid++;
++			s->valid = false;
++			return;
++		}
++		if (!s->samples) {
++			a->en = en;
++		}
++		a->changed |= en ^ a->en;
++		a->idle |= status;
++		uint32_t issued = 0, complete = 0;
++		for (unsigned j = 0; j < PIANO_RPMH_MAX_NCPT; ++j) {
++			const uint32_t bit = 1u << j;
++			if (!(en & bit)) {
++				continue;
++			}
++			const uint32_t st = rd(piano_rpmh_tcs_cmd_off(t, j, PIANO_RSC_TCS_CMD_STATUS));
++			if (st == UINT32_MAX) {
++				a->bad |= bit;
++				continue;
++			}
++			if (j == 0u) {
++				if (!s->samples) {
++					a->first = st;
++				}
++				a->last = st;
++			}
++			a->seen |= st;
++			if (st & (1u << 8)) {
++				issued |= bit;
++			}
++			if (st & PIANO_RSC_CMD_STATUS_COMPL) {
++				complete |= bit;
++			}
++		}
++		if (s->samples) {
++			a->new_issue |= issued & ~a->issued;
++			a->new_complete |= issued & complete & ~a->complete;
++		}
++		a->issued = issued;
++		a->complete = complete;
++	}
++	s->samples++;
++}
++
++static inline void
++piano_channel_start(struct piano_channel_trace *s, piano_channel_read_t rd)
++{
++	*s = (struct piano_channel_trace){ 0 };
++	if (!rd) {
++		return;
++	}
++	s->id = rd(0);
++	s->cfg = rd(PIANO_RSC_DRV_PRNT_CHLD_CFG);
++	/* One channel in the live FDT. The DRV count occupies six bits per
++	 * driver. Check the DRV2 field and the advertised commands per TCS. */
++	if (((s->id >> 16) & 255u) != 3u || ((s->cfg >> 12) & 63u) < PIANO_RPMH_TOTAL_TCS ||
++	    (s->cfg >> PIANO_RSC_NCPT_SHIFT) != PIANO_RPMH_MAX_NCPT) {
++		return;
++	}
++	s->valid = true;
++	piano_channel_sample(s, rd, false);
++}
+ #endif
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -432,6 +432,7 @@
+ static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static bool piano_sleep_drv_trace;            /* muyu-rpmh-trace=1, requires piano-sleep-vx=1 */
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
+ static uint32_t piano_sleep_wdt_suspend;          /* piano-sleep-wdt-suspend=0/1: opt-in Gunyah WDT pause across llcc-off (default 0) */
+ static uint32_t piano_s2idle_allow_wdt_suspend;   /* set only inside piano_s2idle_loop() when WDT is on and a PDC wake is armed */
+@@ -491,6 +492,10 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("piano-sleep-vx", &v, sizeof(v))) {
+ 		piano_sleep_vx = piano_s2idle_gate_norm(v);
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-rpmh-trace", &v, sizeof(v))) {
++		piano_sleep_drv_trace = piano_sleep_vx && v == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-vx-mon", &v, sizeof(v))) {
+@@ -1046,6 +1051,7 @@
+ 	uint32_t vx[PIANO_SYS_PM_VX_WORDS];
+ };
+ static struct piano_trace_edge piano_trace[2];
++static struct piano_channel_trace piano_drv_trace;
+ static uint32_t piano_trace_offsets[PIANO_TRACE_COUNT];
+ static uint32_t piano_trace_frequency;
+ 
+@@ -1216,6 +1222,38 @@
+ }
+ 
+ static void
++piano_channel_emit(size_t *used)
++{
++	const struct piano_channel_trace *s = &piano_drv_trace;
++	char line[240];
++	(void)snprintf(line, sizeof(line),
++	    "drv2-channel valid=%u id=%#x cfg=%#x samples=%u returns=%u over=%u invalid=%u rise=%#x fall=%#x seen=%#x busy=%#x pc-changes=%u",
++	    (unsigned)s->valid, s->id, s->cfg, s->samples, s->returns, s->over, s->invalid,
++	    s->rise, s->fall, s->seen, s->busy, s->pc_changes);
++	piano_votes_append(used, line);
++	if (!s->valid) {
++		return;
++	}
++	const struct piano_channel_point *point[] = { &s->entry, &s->first, &s->last };
++	const char *tag[] = { "entry", "first", "wake" };
++	for (unsigned j = 0; j != 3u; ++j) {
++		const struct piano_channel_point *p = point[j];
++		(void)snprintf(line, sizeof(line),
++		    "drv2-%s busy=%#x pc=%#x trigger=%#x done=%#x update=%#x channel=%#x enable=%#x irq=%#x active0=%#x",
++		    tag[j], p->busy, p->pc, p->trigger, p->done, p->update, p->channel, p->enable, p->irq, p->active);
++		piano_votes_append(used, line);
++	}
++	for (unsigned i = 0; i < PIANO_TRACE_TCS; ++i) {
++		const struct piano_channel_bank *b = &s->bank[i];
++		(void)snprintf(line, sizeof(line),
++		    "drv2-bank tcs%u en=%#x changed=%#x bad=%#x issue=%#x complete=%#x final-issue=%#x final-complete=%#x cmd0=%#x/%#x seen=%#x status=%#x",
++		    i + PIANO_RPMH_SLEEP_TCS_BASE, b->en, b->changed, b->bad, b->new_issue,
++		    b->new_complete, b->issued, b->complete, b->first, b->last, b->seen, b->idle);
++		piano_votes_append(used, line);
++	}
++}
++
++static void
+ piano_trace_emit(size_t *used)
+ {
+ 	static const char *const names[] = { "aosd", "cxsd", "ddr" };
+@@ -1272,6 +1310,9 @@
+ 	piano_votes_append(&used, piano_vote_adsp_accepted ? "adsp-at-park accepted=1" : "adsp-at-park accepted=0");
+ 	piano_votes_append(&used, piano_vote_loop);
+ 	piano_trace_emit(&used);
++	if (piano_sleep_drv_trace) {
++		piano_channel_emit(&used);
++	}
+ 	if (piano_vx_monitor) {
+ 		piano_vx_edge_emit(&used, &piano_trace[0], "entry");
+ 		piano_vx_edge_emit(&used, &piano_trace[1], "wake");
+@@ -4233,6 +4274,9 @@
+ 			/* Belt-and-suspenders: never remain suspended outside llcc-off. */
+ 			piano_watchdog_sleep_resume();
+ 		}
++		if (piano_sleep_drv_trace) {
++			piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, false);
++		}
+ 		if (came_back == 0u) {
+ 			/* SDAM2 forensics flags bit 5: the first idle in this loop returned. */
+ 			came_back = PIANO_S2IDLE_SDAM_CAME_BACK;
+@@ -4682,6 +4726,9 @@
+ 		piano_idle_cpu_setup(cdp, pc);
+ 	}
+ 	piano_trace_sample(false);
++	if (piano_sleep_drv_trace) {
++		piano_channel_start(&piano_drv_trace, piano_rsc_drv2 ? piano_rsc_rd32 : NULL);
++	}
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = piano_counter();
+@@ -4693,6 +4740,9 @@
+ 	bool ipi = false;
+ 	int reason = piano_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
+ 	const uint64_t cnt1 = piano_counter();
++	if (piano_sleep_drv_trace) {
++		piano_channel_sample(&piano_drv_trace, piano_rsc_rd32, true);
++	}
+ 	piano_trace_sample(true);
+ 	const uint64_t lvl_ent = pc->entries[level] - lvl_ent0;
+ 	const uint64_t lvl_den = pc->denied[level] - lvl_den0;

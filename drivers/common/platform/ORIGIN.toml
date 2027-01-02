@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "package/ARMPlatformStandIn/ARMPlatformStandIn.cpp",
+    "package/ARMPlatformStandIn/UsbCableKeys.cpp",
+    "package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp",
+    "package/ARMPlatformStandIn/UPSTREAM",
+    "package/PianoUsbHostStandIn/UPSTREAM",
+]
+modifications = "ARMPlatformStandIn.cpp calls weak-imported muyu_fp_publish_platform_properties() in early static init; UsbCableKeys.cpp and PianoUsbHostStandIn.cpp unmodified. Local paths and license sidecars added."
+
+[files]
+"ARMPlatformStandIn.cpp" = "package/ARMPlatformStandIn/ARMPlatformStandIn.cpp"
+"UsbCableKeys.cpp" = "package/ARMPlatformStandIn/UsbCableKeys.cpp"
+"PianoUsbHostStandIn.cpp" = "package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp"
+"ARMPlatformStandIn.UPSTREAM" = "package/ARMPlatformStandIn/UPSTREAM"
+"PianoUsbHostStandIn.UPSTREAM" = "package/PianoUsbHostStandIn/UPSTREAM"

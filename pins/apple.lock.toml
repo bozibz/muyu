@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Apple inputs of the macOS images, pinned: written by tools/fetch-inputs.py (pin: geometry from Apple's server;
+# fetch: a hash not yet pinned is recorded at the first download, a pinned one is enforced). Apple's files are
+# never part of this repository; only their names, places and digests are.
+#
+# [source.BUILD]  one restore IPSW: its URL, size and the server's whole-file SHA-256 (x-amz-meta-digest-sha256,
+#                 not checked: only members are downloaded), the BuildManifest identity the members come from.
+# [[member]]      one ZIP entry of a source: file (the local name in CACHE/BUILD/), path (the entry), header (its
+#                 local header offset), method (0 stored, 8 deflated), compressed/bytes, crc32, sha256 of the
+#                 content (inflated when deflated). sha256_also names who else recorded the same digest.
+#                 An Apple Encrypted Archive also pins the decrypted image (plain, plain_bytes, plain_sha256) and
+#                 the SHA-256 of the FCS key file its metadata URL served (fcs_key_sha256).
+
+[source."26C5035r"]
+url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+bytes = 27206093542
+server_sha256 = "1f372fa17c2a6c7e10fd135213b928028e9fbe73d54b949deb6c04bea57c93fa"
+product = "macOS 27.3"
+build = "26C5035r"
+identity = "k114cap"
+chip_id = 24656
+board_id = 4
+components = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache", "SystemVolume", "Cryptex1,SystemVolume", "Cryptex1,AppVolume", "OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"]
+extra = ["BuildManifest.plist", "Restore.plist"]
+
+[source."26A434"]
+url = "https://updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/UniversalMac_27.0.1_26A434_Restore.ipsw"
+bytes = 26637307067
+server_sha256 = "2f016638293c3e641b8b25391a76fbc16563b3711915a5551cf8aa0f5598a5c1"
+product = "macOS 27.0.1"
+build = "26A434"
+identity = "vma2macosap"
+chip_id = 65024
+board_id = 32
+components = ["KernelCache"]
+
+# Cryptex1,SystemVolume
+[[member]]
+file = "141-22145-021.dmg.aea.root_hash"
+source = "26C5035r"
+component = "Cryptex1,SystemVolume"
+path = "Firmware/141-22145-021.dmg.aea.root_hash"
+header = 25417832111
+method = 8
+compressed = 68
+bytes = 229
+crc32 = "80ea970c"
+sha256 = "678e8f6eb6a8720ffff60eca7c52ded20a09a3733b5d3a32743dd7f8d50b4d09"
+
+# Cryptex1,AppVolume
+[[member]]
+file = "141-22106-021.dmg.root_hash"
+source = "26C5035r"
+component = "Cryptex1,AppVolume"
+path = "Firmware/141-22106-021.dmg.root_hash"
+header = 25417829907
+method = 8
+compressed = 69
+bytes = 229
+crc32 = "4d5b98ac"
+sha256 = "4062a8eab4e71f373a1977c9ed6b04d75a153f895f19b6abd1c6f27cacd1180f"
+
+# SystemVolume
+[[member]]
+file = "141-22233-021.dmg.aea.root_hash"
+source = "26C5035r"
+component = "SystemVolume"
+path = "Firmware/141-22233-021.dmg.aea.root_hash"
+header = 25496993380
+method = 8
+compressed = 141
+bytes = 229
+crc32 = "9fd26103"
+sha256 = "a5b7765a61ce908c1b228109865a665e9f4699f8b1636decfd0458f3fd83c786"
+
+# Restore.plist
+[[member]]
+file = "Restore.plist"
+source = "26C5035r"
+component = "Restore.plist"
+path = "Restore.plist"
+header = 26750966632
+method = 8
+compressed = 1733
+bytes = 26470
+crc32 = "3126304d"
+sha256 = "9b81d93cb62d79c7db1e8f76f0498458ed721ed6b49089797be725a04017337f"
+
+# Cryptex1,AppTrustCache
+[[member]]
+file = "141-22106-021.dmg.trustcache"
+source = "26C5035r"
+component = "Cryptex1,AppTrustCache"
+path = "Firmware/141-22106-021.dmg.trustcache"
+header = 25417830042
+method = 8
+compressed = 2002
+bytes = 2135
+crc32 = "dbf9acc8"
+sha256 = "ec5028bf90a6341a267f37356573a007fdbb9b5a2574eb9eae019715b589523c"
+
+# Cryptex1,SystemTrustCache
+[[member]]
+file = "141-22145-021.dmg.aea.trustcache"
+source = "26C5035r"
+component = "Cryptex1,SystemTrustCache"
+path = "Firmware/141-22145-021.dmg.aea.trustcache"
+header = 25417832249
+method = 8
+compressed = 3204
+bytes = 3503
+crc32 = "82cd0ced"
+sha256 = "613d7972025f35c9b22993032fb4643fc7d9df9253778d6cd0734af9a19dff99"
+
+# DeviceTree
+[[member]]
+file = "DeviceTree.k114cap.im4p"
+source = "26C5035r"
+component = "DeviceTree"
+path = "Firmware/all_flash/DeviceTree.k114cap.im4p"
+header = 25618417450
+method = 8
+compressed = 104978
+bytes = 106603
+crc32 = "624973a0"
+sha256 = "7810505c5da4894725aed79b21ba673d651fc9fddaf04aafce58ab6f8cd65797"
+
+# StaticTrustCache
+[[member]]
+file = "141-22233-021.dmg.aea.trustcache"
+source = "26C5035r"
+component = "StaticTrustCache"
+path = "Firmware/141-22233-021.dmg.aea.trustcache"
+header = 25496993591
+method = 8
+compressed = 400098
+bytes = 445681
+crc32 = "8ffc0d47"
+sha256 = "6bc49e0dffade1c61401fd3e087636627f1ae7eca26df9b8890b1cb78ffb2963"
+
+# BuildManifest.plist
+[[member]]
+file = "BuildManifest.plist"
+source = "26C5035r"
+component = "BuildManifest.plist"
+path = "BuildManifest.plist"
+header = 25403712295
+method = 8
+compressed = 1809038
+bytes = 36512180
+crc32 = "ae2e7805"
+sha256 = "58f18ab4195aef17c4d398bc8d9275b64f245730f637cea935343b4dfc2dff4a"
+
+# KernelCache
+[[member]]
+file = "kernelcache.release.mac17j"
+source = "26C5035r"
+component = "KernelCache"
+path = "kernelcache.release.mac17j"
+header = 27086225010
+method = 8
+compressed = 32662524
+bytes = 32709948
+crc32 = "e783c9a4"
+sha256 = "66bbe2fa3edfae6fe7b479ce78a7e3935ea29ae2f155e0f4ef45cd5b03594720"
+
+# Cryptex1,AppOS
+[[member]]
+file = "141-22106-021.dmg"
+source = "26C5035r"
+component = "Cryptex1,AppOS"
+path = "141-22106-021.dmg"
+header = 1972692465
+method = 8
+compressed = 33111538
+bytes = 54525952
+crc32 = "964de463"
+sha256 = "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"
+
+# Cryptex1,SystemOS
+[[member]]
+file = "141-22145-021.dmg.aea"
+source = "26C5035r"
+component = "Cryptex1,SystemOS"
+path = "141-22145-021.dmg.aea"
+header = 2005804050
+method = 0
+compressed = 2483027968
+bytes = 2483027968
+crc32 = "ae9d2e86"
+sha256 = "00f80636bede8b709d0f6342ebefef3ec25ac43b3db03e544f4ccf692ada736d"
+plain = "141-22145-021.dmg"
+plain_bytes = 2917138432
+plain_sha256 = "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3"
+fcs_key_sha256 = "a34c0f8f955b07a43e3fe94484fd9fd9f0117aa69c483651ec9721a2e529850a"
+
+# OS
+[[member]]
+file = "141-22233-021.dmg.aea"
+source = "26C5035r"
+component = "OS"
+path = "141-22233-021.dmg.aea"
+header = 4790822028
+method = 0
+compressed = 11408506880
+bytes = 11408506880
+crc32 = "52d83cc7"
+sha256 = "b7dbb5c6c3ee18ba43fcccb2e865aee008e4388f634bcfbd611b93bf9907d434"
+plain = "141-22233-021.dmg"
+plain_bytes = 14493417472
+plain_sha256 = "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"
+fcs_key_sha256 = "a34c0f8f955b07a43e3fe94484fd9fd9f0117aa69c483651ec9721a2e529850a"
+
+# KernelCache
+[[member]]
+file = "kernelcache.release.vma2"
+source = "26A434"
+component = "KernelCache"
+path = "kernelcache.release.vma2"
+header = 26614008760
+method = 8
+compressed = 23126823
+bytes = 23159655
+crc32 = "86cffb4c"
+sha256 = "a18374a448e74e2582e643385170fe238c55d5db50502479164d099f42625b7d"

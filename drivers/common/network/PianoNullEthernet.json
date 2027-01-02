@@ -1,0 +1,5 @@
+{
+  "name": "PianoNullEthernet",
+  "bundle": "com.unixnu.driver.PianoNullEthernet",
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU-droidvm contributors"
+}

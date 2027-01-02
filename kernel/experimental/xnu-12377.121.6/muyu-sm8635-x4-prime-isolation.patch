@@ -1,0 +1,982 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 11:27:48 +0800
+Subject: [PATCH] sched_amp: SM8635 X4 Prime core isolation and foreground 1T
+ bias
+
+Build on top of muyu-sm8635-sched-amp-prime-bias.patch (keeping
+MAX_CPU_CLUSTERS=2 and reusing muyu_amp_prime_get_mask() auto-detected from
+max die_cluster_id -> cpu7 Prime X4 on SM8635 3E+4P+1X):
+
+- Gate cleanly with boot-arg muyu-x4-isolate (machdep.muyu_x4_isolate,
+  default 1; safely revertible with muyu-x4-isolate=0).
+- Add standalone clean-room policy header osfmk/kern/sched_amp_x4_isolate.h
+  (compile-time _Static_assert verified against XNU TG/pri/QoS constants).
+- Steer waking realtime threads (DisplayLink, CoreAudio, HID) in sched_rt.c
+  (pset_choose_processor_for_realtime_thread) and sched_prim.c RT fast-track
+  onto P cores (CPU 3..6) first (idle P-core, then non-RT preemptible P-core),
+  falling back to X4 Prime only when no P-core is available/preemptible, and
+  never letting muyu-amp-prime-bias=1 preempt X4 while muyu_x4_isolate != 0.
+- Keep SCHED_AMP_X4_NEUTRAL default-priority user threads (Web Workers, CLI
+  benchmarks) eligible for warm X4 idle hints (hint_ok=true) and normal idle
+  X4 selection fallback (pick_idle_cpu=-1).
+- Use exact single-PREFER detection in sched_amp_x4_should_avoid_running():
+  when pcore_set is unsaturated (busy <= 2 && runq == 0), X4 is idle, and no
+  other foreground user thread is running on pcore_set
+  (!muyu_x4_pset_has_fg_user(pset, thread)), allow a lone foreground 1T
+  PREFER thread on a P-core to migrate immediately onto idle 3.0 GHz X4 even
+  when 1 kernel/WindowServer/background thread is active on another P-core.
+  Whenever >= 2 foreground user threads run (2T-8T) or busy >= 3 or runq > 0,
+  return false for zero multi-core AST_PREEMPT bounce and zero E-core
+  starvation.
+- When pcore_set is unsaturated (<= 2 busy P/X cores and empty pset_runq):
+  - Steer unbound kernel threads (cpufreq/DCVS/IOKit workloops/timers) and
+    background/service thread groups (SYSTEM, BACKGROUND, VM, IO_STORAGE,
+    PERF_CONTROLLER, CELLULAR, EFFICIENT, BEST_EFFORT) away from CPU 7 (X4)
+    onto P cores (CPU 3..6) across idle-hint, idle selection, active preemption,
+    same-priority runq dequeue, and avoid-processor migration paths whenever
+    any P core is available/eligible.
+  - Bias foreground UI_APP / GAME_MODE and lone runnable user-space high-QoS
+    1T threads onto CPU 7 (X4 3.0 GHz).
+  - Let WindowServer (THREAD_GROUP_FLAGS_CRITICAL) prefer idle X4 when free
+    (falling back to P cores when X4 is busy), while yielding X4 to P cores
+    when another foreground user thread competes for X4.
+- When pcore_set is saturated (>= 3 busy P/X cores or queued pset_runq work,
+  typical of 4T-8T multi-core):
+  - Disable sched_amp_x4_should_avoid_running() to prevent simultaneous
+    AST_PREEMPT thrashing across CPU 3..6 and transient PROCESSOR_IDLE bubbles
+    that starve E-core spill/steal (CPU 0..2).
+  - Preserve warm P-core idle hints for PREFER threads (sched_amp_x4_hint_ok).
+  - Disable P-core PREFER runq skipping in sched_amp_choose_thread() and cache
+    muyu_x4_pset_has_fg_user(pset, THREAD_NULL) once before the dequeue loop.
+  - Disable active_map X4 stripping in choose_processor() so preemptions do
+    not concentrate artificially onto CPU 3..6 under multi-core load.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c            |   6 +
+ osfmk/kern/sched_amp.c            |  74 +++++
+ osfmk/kern/sched_amp_x4_isolate.h | 489 ++++++++++++++++++++++++++++++
+ osfmk/kern/sched_prim.c           | 185 +++++++++++-
+ osfmk/kern/sched_rt.c             |  11 +-
+ 5 files changed, 759 insertions(+), 6 deletions(-)
+ create mode 100644 osfmk/kern/sched_amp_x4_isolate.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index b5ccbb4..9760eed 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -154,6 +154,7 @@ SYSCTL_UINT(_machdep, OID_AUTO, muyu_kfeat_mask,
+ /* Opt-in sched_amp idle Prime-core bias (osfmk/kern/sched_prim.c, default 0). */
+ extern uint32_t muyu_amp_prime_bias;
+ extern uint64_t muyu_amp_prime_mask;
++extern uint32_t muyu_x4_isolate;
+ 
+ SYSCTL_UINT(_machdep, OID_AUTO, muyu_amp_prime_bias,
+     CTLFLAG_RW | CTLFLAG_LOCKED,
+@@ -165,6 +166,11 @@ SYSCTL_QUAD(_machdep, OID_AUTO, muyu_amp_prime_mask,
+     &muyu_amp_prime_mask,
+     "Override prime CPU bitmask for muyu-amp-prime-bias (0 = auto from die_cluster_id)");
+ 
++SYSCTL_UINT(_machdep, OID_AUTO, muyu_x4_isolate,
++    CTLFLAG_RW | CTLFLAG_LOCKED,
++    &muyu_x4_isolate, 0,
++    "SM8635 X4 Prime core isolation policy (default 1; 0 disables)");
++
+ #if defined(XNU_VM_GUEST)
+ /* piano (k27 0061): the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
+ extern size_t piano_cpuidle_format(char *buf, size_t len);
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index a279990..c3a6c32 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -47,6 +47,8 @@
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
+ #include <kern/sched_amp_common.h>
++#include <kern/sched_amp_prime_bias.h>
++#include <kern/sched_amp_x4_isolate.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -276,6 +278,57 @@ sched_amp_choose_thread(
+ 		chosen_runq = main_runq;
+ 	}
+ 
++	if (chosen_runq == main_runq && pset == pcore_set && muyu_x4_isolate != 0u &&
++	    main_runq->count > 1 && main_runq->highq >= 0 && main_runq->highq < NRQS) {
++		uint64_t prime_mask = muyu_amp_prime_get_mask();
++		if (prime_mask != 0ULL && (pset->cpu_bitmask & ~prime_mask) != 0ULL) {
++			circle_queue_t queue = &main_runq->queues[main_runq->highq];
++			thread_t candidate;
++			thread_t picked = THREAD_NULL;
++			bool on_x4 = sched_amp_x4_is_prime_cpu(processor->cpu_id, prime_mask);
++			bool x4_avail = (((pset->cpu_state_map[PROCESSOR_IDLE] |
++			    pset->cpu_state_map[PROCESSOR_DISPATCHING]) & prime_mask) != 0ULL);
++			int excess_runq = sched_amp_x4_excess_runq_count(main_runq->count,
++			    pset->cpu_state_map[PROCESSOR_DISPATCHING] & pset->cpu_bitmask);
++			bool pset_saturated = sched_amp_x4_pset_is_saturated(
++			    muyu_x4_pset_busy_mask(pset), excess_runq);
++			bool pcore_skip = !on_x4 &&
++			    sched_amp_x4_pcore_should_skip_prefer(x4_avail, pset_saturated);
++
++			if (on_x4 || pcore_skip) {
++				bool fg_wants = muyu_x4_pset_has_fg_user(pset, THREAD_NULL);
++				if (on_x4) {
++					thread_t non_avoid = THREAD_NULL;
++					cqe_foreach_element(candidate, queue, runq_links) {
++						sched_amp_x4_class_t cls = muyu_x4_classify_thread(pset, candidate, fg_wants);
++						if (cls == SCHED_AMP_X4_PREFER) {
++							picked = candidate;
++							break;
++						}
++						if (non_avoid == THREAD_NULL && cls != SCHED_AMP_X4_AVOID) {
++							non_avoid = candidate;
++						}
++					}
++					if (picked == THREAD_NULL) {
++						picked = non_avoid;
++					}
++				} else {
++					cqe_foreach_element(candidate, queue, runq_links) {
++						sched_amp_x4_class_t cls = muyu_x4_classify_thread(pset, candidate, fg_wants);
++						if (cls != SCHED_AMP_X4_PREFER) {
++							picked = candidate;
++							break;
++						}
++					}
++				}
++			}
++			if (picked != THREAD_NULL) {
++				run_queue_remove(main_runq, picked);
++				return picked;
++			}
++		}
++	}
++
+ 	return run_queue_dequeue(chosen_runq, SCHED_HEADQ);
+ }
+ 
+@@ -658,6 +711,27 @@ sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unuse
+ 		if (!pcores_recommended(thread)) {
+ 			return true;
+ 		}
++		if (muyu_x4_isolate != 0u &&
++		    thread->bound_processor == PROCESSOR_NULL &&
++		    thread->sched_pri < BASEPRI_RTQUEUES &&
++		    (thread->state & TH_IDLE) == 0) {
++			processor_set_t pset = processor->processor_set;
++			uint64_t prime_mask = muyu_amp_prime_get_mask();
++			if (prime_mask != 0ULL && (pset->cpu_bitmask & ~prime_mask) != 0ULL) {
++				uint64_t busy_mask = muyu_x4_pset_busy_mask(pset);
++				int runq_count = pset->pset_runq.count;
++				bool pset_saturated = sched_amp_x4_pset_is_saturated(busy_mask, runq_count);
++				uint64_t idle_map = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
++				if (!pset_saturated && idle_map != 0ULL) {
++					bool other_fg = muyu_x4_pset_has_fg_user(pset, thread);
++					sched_amp_x4_class_t cls = muyu_x4_classify_thread(pset, thread, other_fg);
++					if (sched_amp_x4_should_avoid_running(processor->cpu_id, idle_map,
++					    prime_mask, cls, other_fg, busy_mask, runq_count)) {
++						return true;
++					}
++				}
++			}
++		}
+ 	}
+ 
+ 	return false;
+diff --git a/osfmk/kern/sched_amp_x4_isolate.h b/osfmk/kern/sched_amp_x4_isolate.h
+new file mode 100644
+index 0000000..6342209
+--- /dev/null
++++ b/osfmk/kern/sched_amp_x4_isolate.h
+@@ -0,0 +1,489 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Clean-room SM8635 X4 Prime-core isolation helpers for sched_amp (MAX_CPU_CLUSTERS=2).
++ * Standalone header without kernel dependencies so host unit tests compile it.
++ *
++ * On SM8635 (3E + 4P + 1X under sched_amp: ecore_set = CPU 0..2, pcore_set = CPU 3..7
++ * where CPU 3..6 are A720 P cores and CPU 7 is X4 Prime 3.0 GHz):
++ * - Enabled by default via boot-arg/sysctl muyu-x4-isolate=1 (revertible with =0).
++ * - When pcore_set is unsaturated (<= 2 busy P/X cores and empty pset_runq, typical
++ *   of 1T-2T foreground bursts): steers unbound kernel threads and background/service
++ *   thread groups (SYSTEM, BACKGROUND, VM, IO_STORAGE, PERF_CONTROLLER, CELLULAR,
++ *   EFFICIENT, BEST_EFFORT) off X4 onto fast P cores (CPU 3..6); biases foreground
++ *   UI_APP / GAME_MODE and lone runnable user-space high-QoS 1T threads onto X4;
++ *   lets WindowServer (THREAD_GROUP_FLAGS_CRITICAL) prefer idle X4 when free
++ *   (falling back to P cores when X4 is busy or foreground user work competes);
++ *   lets NEUTRAL default-priority user threads keep warm X4 hints and use idle X4.
++ * - Steers waking realtime threads (DisplayLink, CoreAudio, HID) onto P cores
++ *   (CPU 3..6) first (idle P-core, then non-RT preemptible P-core), falling back to
++ *   X4 Prime only when no P-core is available/preemptible, and blocks RT fast-track
++ *   preemption of X4 when a non-RT P-core is available.
++ * - Uses exact single-PREFER detection in sched_amp_x4_should_avoid_running():
++ *   when pcore_set is unsaturated (busy <= 2 && runq == 0), X4 is idle, and
++ *   no other foreground user thread is running on pcore_set (!other_fg_active),
++ *   a lone foreground 1T PREFER thread on a P-core migrates immediately onto
++ *   3.0 GHz X4 even if 1 kernel/WindowServer/background thread is active on
++ *   another P-core; whenever >= 2 foreground user threads run (2T-8T) or
++ *   pcore_set is saturated (busy >= 3 || runq > 0), returns false for zero
++ *   AST_PREEMPT P-core L1/L2 cache thrashing.
++ * - When pcore_set is saturated (>= 3 busy P/X cores or queued pset_runq work,
++ *   typical of 4T-8T multi-core): disables avoid-processor bouncing, preserves
++ *   warm P-core idle hints for PREFER threads, disables P-core PREFER dequeue skip,
++ *   and stops stripping X4 from active_map preemption so P-core cache locality and
++ *   E-core spill/steal utilization never regress.
++ */
++
++#ifndef _KERN_SCHED_AMP_X4_ISOLATE_H_
++#define _KERN_SCHED_AMP_X4_ISOLATE_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define SCHED_AMP_X4_MAX_CPUS             64u
++#define SCHED_AMP_X4_SATURATED_BUSY_MIN   3
++
++/* Mirrors osfmk/kern/thread_group.h well-known thread group IDs */
++#define SCHED_AMP_X4_TGID_SYSTEM          0ULL
++#define SCHED_AMP_X4_TGID_BACKGROUND      1ULL
++#define SCHED_AMP_X4_TGID_VM              3ULL
++#define SCHED_AMP_X4_TGID_IO_STORAGE      4ULL
++#define SCHED_AMP_X4_TGID_PERF_CONTROLLER 5ULL
++#define SCHED_AMP_X4_TGID_CELLULAR        6ULL
++
++/* Mirrors osfmk/kern/thread_group.h flags */
++#define SCHED_AMP_X4_TG_EFFICIENT         0x001u
++#define SCHED_AMP_X4_TG_APPLICATION       0x002u
++#define SCHED_AMP_X4_TG_CRITICAL          0x004u
++#define SCHED_AMP_X4_TG_BEST_EFFORT       0x008u
++#define SCHED_AMP_X4_TG_UI_APP            0x100u
++#define SCHED_AMP_X4_TG_GAME_MODE         0x800u
++
++/* Mirrors osfmk/kern/sched.h priorities and osfmk/mach/thread_policy_private.h QoS */
++#define SCHED_AMP_X4_PRI_DEFAULT          31
++#define SCHED_AMP_X4_PRI_USER_INITIATED   37
++#define SCHED_AMP_X4_QOS_USER_INITIATED   5u
++
++typedef enum {
++	SCHED_AMP_X4_NEUTRAL  = 0,
++	SCHED_AMP_X4_AVOID    = 1,
++	SCHED_AMP_X4_CRITICAL = 2,
++	SCHED_AMP_X4_PREFER   = 3,
++} sched_amp_x4_class_t;
++
++static inline bool
++sched_amp_x4_is_prime_cpu(int cpuid, uint64_t prime_mask)
++{
++	return cpuid >= 0 && cpuid < (int)SCHED_AMP_X4_MAX_CPUS &&
++	       (((1ULL << (uint32_t)cpuid) & prime_mask) != 0ULL);
++}
++
++/*
++ * Returns true when pcore_set is saturated with multi-core load:
++ * 3+ active (RUNNING|DISPATCHING) CPUs in pcore_set, or any thread queued
++ * on pcore_set->pset_runq.
++ *
++ * Unsaturated (busy <= 2 && runq_count == 0) corresponds to 1T-2T foreground
++ * bursts where full X4 Prime isolation & pinning maximizes single-core speed.
++ */
++static inline bool
++sched_amp_x4_pset_is_saturated(uint64_t pcore_busy_mask, int runq_count)
++{
++	return (runq_count > 0) ||
++	       (__builtin_popcountll(pcore_busy_mask) >= SCHED_AMP_X4_SATURATED_BUSY_MIN);
++}
++
++/*
++ * Returns true when a running foreground PREFER thread is the ONLY foreground
++ * user thread on an unsaturated pcore_set:
++ * - pcore_set is unsaturated (busy_count <= 2 && runq_count == 0), AND
++ * - no other foreground user thread is active on pcore_set (!other_fg_active).
++ *
++ * Allows a lone 1T foreground thread on a P-core to migrate onto idle X4 even
++ * when 1 kernel/WindowServer/background thread is active on another P-core
++ * (busy_count == 2), while keeping 2T-8T multi-core foreground workloads
++ * (other_fg_active == true, busy_count >= 3, or runq_count > 0) bounce-free.
++ */
++static inline bool
++sched_amp_x4_is_lone_fg_1t(
++	uint64_t pcore_busy_mask,
++	int runq_count,
++	bool other_fg_active)
++{
++	return (runq_count == 0) &&
++	       !other_fg_active &&
++	       !sched_amp_x4_pset_is_saturated(pcore_busy_mask, runq_count);
++}
++
++/*
++ * Excess runq count beyond CPUs currently in PROCESSOR_DISPATCHING that are
++ * already waking to consume head threads from pcore_set->pset_runq.
++ */
++static inline int
++sched_amp_x4_excess_runq_count(int runq_count, uint64_t dispatching_mask)
++{
++	const int dispatching = __builtin_popcountll(dispatching_mask);
++	return (runq_count > dispatching) ? (runq_count - dispatching) : 0;
++}
++
++/*
++ * Decide whether a P-core (non-prime CPU) dequeuing from pcore_set->pset_runq
++ * should skip SCHED_AMP_X4_PREFER threads for an available X4.
++ * Disabled when pcore_set is saturated so P-cores never delay/skip workers.
++ */
++static inline bool
++sched_amp_x4_pcore_should_skip_prefer(bool x4_avail, bool pset_saturated)
++{
++	return x4_avail && !pset_saturated;
++}
++
++/*
++ * Decide whether choose_processor() active_map preemption search should
++ * exclude X4 Prime when a preemptible P-core exists.
++ * Disabled when pcore_set is saturated so preemptions do not concentrate
++ * artificially onto CPU 3..6 during multi-core workloads.
++ */
++static inline bool
++sched_amp_x4_should_strip_prime_active(
++	sched_amp_x4_class_t x4_class,
++	bool fg_wants_x4,
++	bool pset_saturated)
++{
++	if (pset_saturated) {
++		return false;
++	}
++	return (x4_class == SCHED_AMP_X4_AVOID) ||
++	       (x4_class == SCHED_AMP_X4_CRITICAL && fg_wants_x4);
++}
++
++static inline int
++sched_amp_x4_lsb_next_or_first(uint64_t map, int last_chosen)
++{
++	if (map == 0ULL) {
++		return -1;
++	}
++	if (last_chosen >= 0 && last_chosen < 63) {
++		const uint64_t above = map & (~0ULL << (uint32_t)(last_chosen + 1));
++		if (above != 0ULL) {
++			return __builtin_ctzll(above);
++		}
++	}
++	return __builtin_ctzll(map);
++}
++
++/*
++ * Returns true if the thread group represents a foreground user workload
++ * (UI_APP, GAME_MODE, or non-system user coalition) that benefits from X4.
++ */
++static inline bool
++sched_amp_x4_tg_is_fg_user(uint64_t tg_id, uint32_t tg_flags)
++{
++	if ((tg_flags & (SCHED_AMP_X4_TG_UI_APP | SCHED_AMP_X4_TG_GAME_MODE)) != 0u) {
++		return true;
++	}
++	if ((tg_flags & (SCHED_AMP_X4_TG_CRITICAL | SCHED_AMP_X4_TG_EFFICIENT |
++	    SCHED_AMP_X4_TG_BEST_EFFORT)) != 0u) {
++		return false;
++	}
++	return tg_id > SCHED_AMP_X4_TGID_CELLULAR;
++}
++
++/*
++ * Classify a runnable thread for X4 Prime core placement within pcore_set.
++ */
++static inline sched_amp_x4_class_t
++sched_amp_x4_classify(
++	bool is_kernel_task,
++	uint64_t tg_id,
++	uint32_t tg_flags,
++	int base_pri,
++	uint32_t effective_qos,
++	bool is_lone_user)
++{
++	/* Unbound kernel threads (cpufreq/DCVS/IOKit/VM/storage/CLPC): steer off X4. */
++	if (is_kernel_task) {
++		return SCHED_AMP_X4_AVOID;
++	}
++
++	/* Foreground UI_APP / GAME_MODE threads at normal+ priority: prefer X4. */
++	if ((tg_flags & (SCHED_AMP_X4_TG_UI_APP | SCHED_AMP_X4_TG_GAME_MODE)) != 0u) {
++		if (base_pri >= SCHED_AMP_X4_PRI_DEFAULT) {
++			return SCHED_AMP_X4_PREFER;
++		}
++		return SCHED_AMP_X4_AVOID;
++	}
++
++	/* WindowServer / CRITICAL thread groups: prefer idle X4 when free (with
++	 * P-core fallback when X4 is busy) for maximum single-thread ws_main_thread
++	 * IPC, while yielding X4 to P cores when competing FG user work is active. */
++	if ((tg_flags & SCHED_AMP_X4_TG_CRITICAL) != 0u) {
++		return SCHED_AMP_X4_CRITICAL;
++	}
++
++	/* Low-efficiency / best-effort groups: keep off X4 when P cores exist. */
++	if ((tg_flags & (SCHED_AMP_X4_TG_EFFICIENT | SCHED_AMP_X4_TG_BEST_EFFORT)) != 0u) {
++		return SCHED_AMP_X4_AVOID;
++	}
++
++	/* Well-known kernel/background service thread groups. */
++	if (tg_id == SCHED_AMP_X4_TGID_BACKGROUND ||
++	    tg_id == SCHED_AMP_X4_TGID_VM ||
++	    tg_id == SCHED_AMP_X4_TGID_IO_STORAGE ||
++	    tg_id == SCHED_AMP_X4_TGID_PERF_CONTROLLER ||
++	    tg_id == SCHED_AMP_X4_TGID_CELLULAR) {
++		return SCHED_AMP_X4_AVOID;
++	}
++
++	/* SYSTEM TG (launchd & system daemons): avoid X4 unless lone high-QoS user 1T. */
++	if (tg_id == SCHED_AMP_X4_TGID_SYSTEM) {
++		if (is_lone_user &&
++		    (effective_qos >= SCHED_AMP_X4_QOS_USER_INITIATED ||
++		     base_pri >= SCHED_AMP_X4_PRI_USER_INITIATED)) {
++			return SCHED_AMP_X4_PREFER;
++		}
++		return SCHED_AMP_X4_AVOID;
++	}
++
++	/* User-space coalition thread: high-QoS or lone runnable user 1T thread -> X4. */
++	if (effective_qos >= SCHED_AMP_X4_QOS_USER_INITIATED ||
++	    base_pri >= SCHED_AMP_X4_PRI_USER_INITIATED ||
++	    (is_lone_user && base_pri >= SCHED_AMP_X4_PRI_DEFAULT)) {
++		return SCHED_AMP_X4_PREFER;
++	}
++
++	return SCHED_AMP_X4_NEUTRAL;
++}
++
++/*
++ * Decide whether the caller may keep its idle hint CPU in pcore_set.
++ * Returns false when X4 isolation should redirect the thread to a better idle CPU.
++ * Under multi-core saturation, PREFER threads keep warm P-core hints for L1/L2 locality.
++ */
++static inline bool
++sched_amp_x4_hint_ok(
++	int hint_cpuid,
++	uint64_t idle_map,
++	uint64_t prime_mask,
++	sched_amp_x4_class_t x4_class,
++	bool fg_wants_x4,
++	bool pset_saturated)
++{
++	if (prime_mask == 0ULL || hint_cpuid < 0 || hint_cpuid >= (int)SCHED_AMP_X4_MAX_CPUS) {
++		return true;
++	}
++	const bool hint_is_x4 = sched_amp_x4_is_prime_cpu(hint_cpuid, prime_mask);
++	const uint64_t x4_idle = idle_map & prime_mask;
++	const uint64_t p_idle = idle_map & ~prime_mask;
++
++	switch (x4_class) {
++	case SCHED_AMP_X4_PREFER:
++		if (pset_saturated) {
++			return true;
++		}
++		return hint_is_x4 || (x4_idle == 0ULL);
++
++	case SCHED_AMP_X4_AVOID:
++		return !hint_is_x4 || (p_idle == 0ULL);
++
++	case SCHED_AMP_X4_CRITICAL:
++		if (fg_wants_x4) {
++			return !hint_is_x4 || (p_idle == 0ULL);
++		}
++		if (pset_saturated) {
++			return true;
++		}
++		return hint_is_x4 || (x4_idle == 0ULL);
++
++	case SCHED_AMP_X4_NEUTRAL:
++	default:
++		return true;
++	}
++}
++
++/*
++ * Pick an idle CPU in pcore_set according to X4 isolation policy.
++ * Returns a CPU index >= 0, or -1 to fall through to default selection.
++ */
++static inline int
++sched_amp_x4_pick_idle_cpu(
++	uint64_t idle_map,
++	uint64_t prime_mask,
++	int last_chosen,
++	sched_amp_x4_class_t x4_class,
++	bool fg_wants_x4)
++{
++	if (idle_map == 0ULL || prime_mask == 0ULL) {
++		return -1;
++	}
++	const uint64_t x4_idle = idle_map & prime_mask;
++	const uint64_t p_idle = idle_map & ~prime_mask;
++
++	switch (x4_class) {
++	case SCHED_AMP_X4_PREFER:
++		if (x4_idle != 0ULL) {
++			return __builtin_ctzll(x4_idle);
++		}
++		return -1;
++
++	case SCHED_AMP_X4_AVOID:
++		if (p_idle != 0ULL) {
++			return sched_amp_x4_lsb_next_or_first(p_idle, last_chosen);
++		}
++		return -1;
++
++	case SCHED_AMP_X4_NEUTRAL:
++		return -1;
++
++	case SCHED_AMP_X4_CRITICAL:
++		if (fg_wants_x4) {
++			if (p_idle != 0ULL) {
++				return sched_amp_x4_lsb_next_or_first(p_idle, last_chosen);
++			}
++			if (x4_idle != 0ULL) {
++				return __builtin_ctzll(x4_idle);
++			}
++			return -1;
++		}
++		if (x4_idle != 0ULL) {
++			return __builtin_ctzll(x4_idle);
++		}
++		if (p_idle != 0ULL) {
++			return sched_amp_x4_lsb_next_or_first(p_idle, last_chosen);
++		}
++		return -1;
++
++	default:
++		return -1;
++	}
++}
++
++/*
++ * Decide whether a running thread in pcore_set should vacate its current CPU
++ * at a quantum/AST check because a strictly better CPU is currently idle.
++ * - Completely disabled under multi-core saturation (busy >= 3 || runq > 0).
++ * - For SCHED_AMP_X4_PREFER, uses exact single-PREFER detection: fires when
++ *   pcore_set is unsaturated (busy <= 2 && runq == 0), X4 is idle, and no
++ *   other foreground user thread is running on pcore_set (!other_fg_active).
++ *   This lets a lone 1T foreground thread migrate onto idle 3.0 GHz X4 even
++ *   when 1 kernel/WindowServer/background thread is active on another P-core,
++ *   while returning false whenever >= 2 foreground user threads run (2T-8T)
++ *   or busy >= 3 or runq > 0 (zero multi-core AST_PREEMPT bounce).
++ * - For AVOID / CRITICAL (when other_fg_active), vacates X4 onto an idle
++ *   P-core when unsaturated (busy <= 2 && runq == 0).
++ */
++static inline bool
++sched_amp_x4_should_avoid_running(
++	int cpuid,
++	uint64_t idle_map,
++	uint64_t prime_mask,
++	sched_amp_x4_class_t x4_class,
++	bool other_fg_active,
++	uint64_t pcore_busy_mask,
++	int runq_count)
++{
++	if (sched_amp_x4_pset_is_saturated(pcore_busy_mask, runq_count) ||
++	    prime_mask == 0ULL || cpuid < 0 || cpuid >= (int)SCHED_AMP_X4_MAX_CPUS) {
++		return false;
++	}
++	const bool on_x4 = sched_amp_x4_is_prime_cpu(cpuid, prime_mask);
++	const uint64_t x4_idle = idle_map & prime_mask;
++	const uint64_t p_idle = idle_map & ~prime_mask;
++
++	switch (x4_class) {
++	case SCHED_AMP_X4_PREFER:
++		return !on_x4 && (x4_idle != 0ULL) &&
++		       sched_amp_x4_is_lone_fg_1t(pcore_busy_mask, runq_count, other_fg_active);
++
++	case SCHED_AMP_X4_AVOID:
++		return on_x4 && (p_idle != 0ULL);
++
++	case SCHED_AMP_X4_CRITICAL:
++		return on_x4 && other_fg_active && (p_idle != 0ULL);
++
++	case SCHED_AMP_X4_NEUTRAL:
++	default:
++		return false;
++	}
++}
++
++/*
++ * Decide whether a waking realtime thread may fast-track onto hint_cpuid
++ * in pcore_set when muyu_x4_isolate != 0.
++ * Rejects X4 Prime whenever any non-prime P-core is available in fasttrack_map.
++ */
++static inline bool
++sched_amp_x4_rt_fasttrack_ok(
++	int hint_cpuid,
++	uint64_t fasttrack_map,
++	uint64_t prime_mask)
++{
++	if (prime_mask == 0ULL || !sched_amp_x4_is_prime_cpu(hint_cpuid, prime_mask)) {
++		return true;
++	}
++	return (fasttrack_map & ~prime_mask) == 0ULL;
++}
++
++/*
++ * Pick a CPU in pcore_set for a realtime thread when muyu_x4_isolate != 0.
++ * Prefers P-cores (non-prime CPUs) over X4 Prime for both idle selection and
++ * non-RT preemption whenever a P-core is available/preemptible, falling back
++ * to X4 Prime only when no P-core is available:
++ *   1. Idle P-core      (cpu_map & ~prime_mask & idle_map)
++ *   2. Preemptible P    (cpu_map & ~prime_mask)
++ *   3. Idle X4 Prime    (cpu_map & prime_mask & idle_map)
++ *   4. Preemptible X4   (cpu_map & prime_mask)
++ * Returns -1 when cpu_map == 0 or prime_mask == 0 (caller falls back to stock).
++ */
++static inline int
++sched_amp_x4_pick_rt_cpu(
++	uint64_t cpu_map,
++	uint64_t idle_map,
++	uint64_t prime_mask)
++{
++	if (cpu_map == 0ULL || prime_mask == 0ULL) {
++		return -1;
++	}
++	const uint64_t p_cand = cpu_map & ~prime_mask;
++	if (p_cand != 0ULL) {
++		const uint64_t p_idle = p_cand & idle_map;
++		if (p_idle != 0ULL) {
++			return __builtin_ctzll(p_idle);
++		}
++		return __builtin_ctzll(p_cand);
++	}
++	const uint64_t x4_cand = cpu_map & prime_mask;
++	if (x4_cand != 0ULL) {
++		const uint64_t x4_idle = x4_cand & idle_map;
++		if (x4_idle != 0ULL) {
++			return __builtin_ctzll(x4_idle);
++		}
++		return __builtin_ctzll(x4_cand);
++	}
++	return -1;
++}
++
++#ifdef MACH_KERNEL_PRIVATE
++#if __AMP__
++extern uint32_t muyu_x4_isolate;
++extern uint64_t muyu_amp_prime_get_mask(void);
++extern bool muyu_x4_pset_has_fg_user(processor_set_t pset, thread_t self);
++extern sched_amp_x4_class_t muyu_x4_classify_thread(processor_set_t pset, thread_t thread, bool fg_wants_x4);
++
++static inline uint64_t
++muyu_x4_pset_busy_mask(processor_set_t pset)
++{
++	return (pset->cpu_state_map[PROCESSOR_RUNNING] |
++	        pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++	       pset->cpu_bitmask;
++}
++
++static inline bool
++muyu_x4_pset_is_saturated(processor_set_t pset)
++{
++	return sched_amp_x4_pset_is_saturated(muyu_x4_pset_busy_mask(pset),
++	    pset->pset_runq.count);
++}
++#endif /* __AMP__ */
++#endif /* MACH_KERNEL_PRIVATE */
++
++#endif /* _KERN_SCHED_AMP_X4_ISOLATE_H_ */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 3c8e0d9..9b0f7e6 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -132,6 +132,7 @@
+ #include <os/atomic_private.h>
+ #include <os/log.h>
+ #include <kern/sched_amp_prime_bias.h>
++#include <kern/sched_amp_x4_isolate.h>
+ 
+ static TUNABLE(uint32_t, piano_ipi_stats_en, "piano-ipi-stats", 0);
+ 
+@@ -148,6 +149,25 @@ static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
+ 
+ TUNABLE_WRITEABLE(uint32_t, muyu_amp_prime_bias, "muyu-amp-prime-bias", 0);
+ TUNABLE_WRITEABLE(uint64_t, muyu_amp_prime_mask, "muyu-amp-prime-mask", 0);
++TUNABLE_WRITEABLE(uint32_t, muyu_x4_isolate, "muyu-x4-isolate", 1);
++
++_Static_assert(SCHED_AMP_X4_PRI_DEFAULT == BASEPRI_DEFAULT, "X4 default pri mismatch");
++_Static_assert(SCHED_AMP_X4_PRI_USER_INITIATED == BASEPRI_USER_INITIATED, "X4 user_initiated pri mismatch");
++_Static_assert(SCHED_AMP_X4_QOS_USER_INITIATED == THREAD_QOS_USER_INITIATED, "X4 user_initiated qos mismatch");
++#if CONFIG_THREAD_GROUPS
++_Static_assert(SCHED_AMP_X4_TGID_SYSTEM == THREAD_GROUP_SYSTEM, "X4 TG SYSTEM mismatch");
++_Static_assert(SCHED_AMP_X4_TGID_BACKGROUND == THREAD_GROUP_BACKGROUND, "X4 TG BACKGROUND mismatch");
++_Static_assert(SCHED_AMP_X4_TGID_VM == THREAD_GROUP_VM, "X4 TG VM mismatch");
++_Static_assert(SCHED_AMP_X4_TGID_IO_STORAGE == THREAD_GROUP_IO_STORAGE, "X4 TG IO_STORAGE mismatch");
++_Static_assert(SCHED_AMP_X4_TGID_PERF_CONTROLLER == THREAD_GROUP_PERF_CONTROLLER, "X4 TG PERF_CONTROLLER mismatch");
++_Static_assert(SCHED_AMP_X4_TGID_CELLULAR == THREAD_GROUP_CELLULAR, "X4 TG CELLULAR mismatch");
++_Static_assert(SCHED_AMP_X4_TG_EFFICIENT == THREAD_GROUP_FLAGS_EFFICIENT, "X4 TG EFFICIENT mismatch");
++_Static_assert(SCHED_AMP_X4_TG_APPLICATION == THREAD_GROUP_FLAGS_APPLICATION, "X4 TG APPLICATION mismatch");
++_Static_assert(SCHED_AMP_X4_TG_CRITICAL == THREAD_GROUP_FLAGS_CRITICAL, "X4 TG CRITICAL mismatch");
++_Static_assert(SCHED_AMP_X4_TG_BEST_EFFORT == THREAD_GROUP_FLAGS_BEST_EFFORT, "X4 TG BEST_EFFORT mismatch");
++_Static_assert(SCHED_AMP_X4_TG_UI_APP == THREAD_GROUP_FLAGS_UI_APP, "X4 TG UI_APP mismatch");
++_Static_assert(SCHED_AMP_X4_TG_GAME_MODE == THREAD_GROUP_FLAGS_GAME_MODE, "X4 TG GAME_MODE mismatch");
++#endif /* CONFIG_THREAD_GROUPS */
+ 
+ #if __AMP__
+ static uint64_t muyu_amp_prime_auto_mask_cached = UINT64_MAX;
+@@ -199,6 +219,96 @@ muyu_amp_prime_pick_map(processor_set_t pset, uint64_t map, thread_t thread)
+ 	return sched_amp_prime_pick_idle_cpu(map, muyu_amp_prime_get_mask(), muyu_amp_prime_bias,
+ 	    thread->sched_pri >= BASEPRI_RTQUEUES, muyu_amp_prime_thread_is_critical(thread));
+ }
++
++static inline bool
++muyu_x4_processor_has_fg_user(processor_t processor)
++{
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = processor->current_thread_group;
++	if (tg == NULL) {
++		return false;
++	}
++	return sched_amp_x4_tg_is_fg_user(thread_group_get_id(tg), thread_group_get_flags(tg));
++#else
++	(void)processor;
++	return false;
++#endif /* CONFIG_THREAD_GROUPS */
++}
++
++/*
++ * Called with pset_lock held. Reports whether another foreground user thread
++ * is currently active on pcore_set or waiting at the head of pcore_set->pset_runq.
++ */
++bool
++muyu_x4_pset_has_fg_user(processor_set_t pset, thread_t self)
++{
++#if CONFIG_THREAD_GROUPS
++	uint64_t active = muyu_x4_pset_busy_mask(pset);
++	for (int cid = lsb_first(active); cid >= 0; cid = lsb_next(active, cid)) {
++		processor_t p = processor_array[cid];
++		if (p->active_thread != self && muyu_x4_processor_has_fg_user(p)) {
++			return true;
++		}
++	}
++	if (pset->pset_runq.count > 0 && pset->pset_runq.highq >= 0 && pset->pset_runq.highq < NRQS) {
++		circle_queue_t q = &pset->pset_runq.queues[pset->pset_runq.highq];
++		if (!circle_queue_empty(q)) {
++			thread_t head = cqe_queue_first(q, struct thread, runq_links);
++			if (head != self && get_threadtask(head) != kernel_task) {
++				struct thread_group *htg = thread_group_get(head);
++				if (htg != NULL && sched_amp_x4_tg_is_fg_user(
++				    thread_group_get_id(htg), thread_group_get_flags(htg))) {
++					return true;
++				}
++			}
++		}
++	}
++	return false;
++#else
++	(void)pset;
++	(void)self;
++	return false;
++#endif /* CONFIG_THREAD_GROUPS */
++}
++
++/*
++ * Called with pset_lock held. Classifies thread for SM8635 X4 Prime isolation.
++ */
++sched_amp_x4_class_t
++muyu_x4_classify_thread(processor_set_t pset, thread_t thread, bool fg_wants_x4)
++{
++	bool is_kernel = (get_threadtask(thread) == kernel_task);
++	uint64_t tg_id = SCHED_AMP_X4_TGID_SYSTEM;
++	uint32_t tg_flags = 0u;
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	if (tg != NULL) {
++		tg_id = thread_group_get_id(tg);
++		tg_flags = thread_group_get_flags(tg);
++	}
++#endif /* CONFIG_THREAD_GROUPS */
++	bool is_lone_user = !is_kernel && !fg_wants_x4 && (pset->pset_runq.count == 0);
++	return sched_amp_x4_classify(is_kernel, tg_id, tg_flags,
++	    thread->base_pri, (uint32_t)thread->effective_policy.thep_qos, is_lone_user);
++}
++
++static inline int
++muyu_x4_pick_map(processor_set_t pset, uint64_t map, int last_chosen, thread_t thread)
++{
++	if (pset->pset_type != PSET_AMP_P || map == 0ULL) {
++		return -1;
++	}
++	if (muyu_x4_isolate != 0u) {
++		uint64_t prime_mask = muyu_amp_prime_get_mask();
++		if (prime_mask != 0ULL && (pset->cpu_bitmask & ~prime_mask) != 0ULL) {
++			bool fg_wants = muyu_x4_pset_has_fg_user(pset, thread);
++			sched_amp_x4_class_t cls = muyu_x4_classify_thread(pset, thread, fg_wants);
++			return sched_amp_x4_pick_idle_cpu(map, prime_mask, last_chosen, cls, fg_wants);
++		}
++		return -1;
++	}
++	return muyu_amp_prime_pick_map(pset, map, thread);
++}
+ #endif /* __AMP__ */
+ 
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+@@ -5272,7 +5382,21 @@ choose_processor(
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ #if __AMP__
+-						if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P &&
++						if (muyu_x4_isolate != 0u && pset->pset_type == PSET_AMP_P) {
++							if (thread->sched_pri < BASEPRI_RTQUEUES) {
++								uint64_t x4_mask = muyu_amp_prime_get_mask();
++								if (x4_mask != 0ULL && (pset->cpu_bitmask & ~x4_mask) != 0ULL) {
++									bool pset_saturated = muyu_x4_pset_is_saturated(pset);
++									bool fg_wants = muyu_x4_pset_has_fg_user(pset, thread);
++									sched_amp_x4_class_t cls = muyu_x4_classify_thread(pset, thread, fg_wants);
++									if (!sched_amp_x4_hint_ok(processor->cpu_id, idle_map, x4_mask,
++									    cls, fg_wants, pset_saturated)) {
++										processor = PROCESSOR_NULL;
++										break;
++									}
++								}
++							}
++						} else if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P &&
+ 						    !sched_amp_prime_hint_ok(processor->cpu_id, idle_map, muyu_amp_prime_get_mask(),
+ 						    muyu_amp_prime_bias, thread->sched_pri >= BASEPRI_RTQUEUES,
+ 						    muyu_amp_prime_thread_is_critical(thread))) {
+@@ -5357,7 +5481,7 @@ choose_processor(
+ 		 */
+ 		int cpuid = -1;
+ #if __AMP__
+-		cpuid = muyu_amp_prime_pick_map(pset, preferred_idle_map, thread);
++		cpuid = muyu_x4_pick_map(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, thread);
+ #endif /* __AMP__ */
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+@@ -5377,7 +5501,7 @@ choose_processor(
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+ #if __AMP__
+-			cpuid = muyu_amp_prime_pick_map(pset, non_avoided_idle_map, thread);
++			cpuid = muyu_x4_pick_map(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, thread);
+ #endif /* __AMP__ */
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+@@ -5396,13 +5520,14 @@ choose_processor(
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+ #if __AMP__
+-		cpuid = muyu_amp_prime_pick_map(pset, idle_map, thread);
++		cpuid = muyu_x4_pick_map(pset, idle_map, pset->last_chosen, thread);
+ #endif /* __AMP__ */
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(idle_map);
+ 		}
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
++			pset->last_chosen = cpuid;
+ 			return processor;
+ 		}
+ 
+@@ -5419,12 +5544,57 @@ choose_processor(
+ 			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
+ 		}
+ 
++#if __AMP__
++		uint64_t x4_prime_mask = 0ULL;
++		sched_amp_x4_class_t x4_active_class = SCHED_AMP_X4_NEUTRAL;
++		if (muyu_x4_isolate != 0u && pset->pset_type == PSET_AMP_P &&
++		    !muyu_x4_pset_is_saturated(pset)) {
++			x4_prime_mask = muyu_amp_prime_get_mask();
++			if (x4_prime_mask != 0ULL && (pset->cpu_bitmask & ~x4_prime_mask) != 0ULL) {
++				bool x4_fg_wants = muyu_x4_pset_has_fg_user(pset, thread);
++				x4_active_class = muyu_x4_classify_thread(pset, thread, x4_fg_wants);
++				if (sched_amp_x4_should_strip_prime_active(x4_active_class, x4_fg_wants, false)) {
++					uint64_t p_active = active_map & ~x4_prime_mask;
++					bool p_preemptible = false;
++					for (int pid = lsb_first(p_active); pid >= 0; pid = lsb_next(p_active, pid)) {
++						if (processor_array[pid]->current_pri < thread->sched_pri) {
++							p_preemptible = true;
++							break;
++						}
++					}
++					if (p_preemptible) {
++						active_map = p_active;
++						if (lp_processor != PROCESSOR_NULL &&
++						    sched_amp_x4_is_prime_cpu(lp_processor->cpu_id, x4_prime_mask)) {
++							lp_processor = PROCESSOR_NULL;
++							lowest_priority = MAXPRI + 1;
++						}
++					}
++				}
++			} else {
++				x4_prime_mask = 0ULL;
++			}
++		}
++#endif /* __AMP__ */
++
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
+ 			cpuid = ((rotid + pset->last_chosen + 1) & 63);
+ 			processor = processor_array[cpuid];
+ 
+ 			integer_t cpri = processor->current_pri;
++#if __AMP__
++			if (x4_prime_mask != 0ULL && x4_active_class == SCHED_AMP_X4_PREFER &&
++			    sched_amp_x4_is_prime_cpu(cpuid, x4_prime_mask) &&
++			    cpri < thread->sched_pri &&
++			    (cpri <= lowest_priority ||
++			     (lp_processor != PROCESSOR_NULL &&
++			      !sched_amp_x4_is_prime_cpu(lp_processor->cpu_id, x4_prime_mask) &&
++			      !muyu_x4_processor_has_fg_user(processor)))) {
++				lowest_priority = cpri;
++				lp_processor = processor;
++			} else
++#endif /* __AMP__ */
+ 			if (cpri < lowest_priority) {
+ 				lowest_priority = cpri;
+ 				lp_processor = processor;
+@@ -9637,6 +9807,13 @@ processor_is_fast_track_candidate_for_realtime_thread(processor_set_t pset, proc
+ 
+ 	cpumap_t fasttrack_map = pset_available_cpumap(pset) & ~pset->pending_AST_URGENT_cpu_mask & ~pset->realtime_map;
+ 
++#if __AMP__
++	if (muyu_x4_isolate != 0u && pset->pset_type == PSET_AMP_P &&
++	    !sched_amp_x4_rt_fasttrack_ok(cpuid, fasttrack_map, muyu_amp_prime_get_mask())) {
++		return false;
++	}
++#endif /* __AMP__ */
++
+ 	return bit_test(fasttrack_map, cpuid);
+ }
+ 
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+index 0a6b3df..a73165a 100644
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -1075,6 +1075,7 @@ skip_secondaries:
+ #else /* !CONFIG_SCHED_SMT*/
+ #if __AMP__
+ #include <kern/sched_amp_prime_bias.h>
++#include <kern/sched_amp_x4_isolate.h>
+ extern uint32_t muyu_amp_prime_bias;
+ extern uint64_t muyu_amp_prime_get_mask(void);
+ #endif /* __AMP__ */
+@@ -1092,7 +1093,10 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 
+ 	int rotid = -1;
+ #if __AMP__
+-	if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
++	if (muyu_x4_isolate != 0u && pset->pset_type == PSET_AMP_P) {
++		rotid = sched_amp_x4_pick_rt_cpu(cpu_map, pset->cpu_state_map[PROCESSOR_IDLE],
++		    muyu_amp_prime_get_mask());
++	} else if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
+ 		rotid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
+ 		    muyu_amp_prime_bias, true, false);
+ 	}
+@@ -1116,7 +1120,10 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 		assert(cpu_map != 0);
+ 		int cpuid = -1;
+ #if __AMP__
+-		if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
++		if (muyu_x4_isolate != 0u && pset->pset_type == PSET_AMP_P) {
++			cpuid = sched_amp_x4_pick_rt_cpu(cpu_map, pset->cpu_state_map[PROCESSOR_IDLE],
++			    muyu_amp_prime_get_mask());
++		} else if (__improbable(muyu_amp_prime_bias != 0u) && pset->pset_type == PSET_AMP_P) {
+ 			cpuid = sched_amp_prime_pick_idle_cpu(cpu_map, muyu_amp_prime_get_mask(),
+ 			    muyu_amp_prime_bias, true, false);
+ 		}

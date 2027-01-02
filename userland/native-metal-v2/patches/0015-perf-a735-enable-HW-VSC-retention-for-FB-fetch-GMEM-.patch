@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 12:02:15 +0800
+Subject: [PATCH 15/21] perf(a735): enable HW-VSC retention for FB-fetch GMEM
+ passes
+
+Mirror A750's vsc_fb_allowed / vsc_fb_keep_gmem policy for Adreno 735
+(NM_ADRENO732_CHIP_ID, 0x43030b00) now that patch 0005 unlocked HW-VSC.
+Multi-MRT, depth-attached, and non-loaded-color [[color(0..7)]]
+framebuffer-fetch passes stay in on-chip 1.5 MiB GMEM+VSC+LRZ instead of
+pre-VSC demoting to SYSMEM and flushing CCU to DRAM per barrier.
+
+Kill-switch: NATIVE_METAL_DISABLE_A735_FB_VSC=1.
+Adds muyu_a735_fb_fetch_vsc_gmem_retained test in pm4_a740_test.cpp.
+Does not alter air-to-nir compiler output (no shader cache bump needed).
+---
+ cpp/pm4-a740/src/emitter.cpp         |  25 +++--
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 142 +++++++++++++++++++++++++++
+ 2 files changed, 157 insertions(+), 10 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 08995d7..56a8c87 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5772,6 +5772,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const char *e = getenv("NATIVE_METAL_DISABLE_A750_FB_VSC");
+                             return e && e[0] != '\0' && e[0] != '0';
+                         }();
++                        static const bool sDisableA735FbVsc = []() {
++                            const char *e = getenv("NATIVE_METAL_DISABLE_A735_FB_VSC");
++                            return e && e[0] != '\0' && e[0] != '0';
++                        }();
+                         static const bool sDisableA750IndirectVsc = []() {
+                             const char *e = getenv("NATIVE_METAL_DISABLE_A750_INDIRECT_VSC");
+                             return e && e[0] != '\0' && e[0] != '0';
+@@ -5794,7 +5798,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
+                         const bool vsc_fb_allowed =
+                             !is_fb_fetch_pass ||
+-                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
++                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID) ||
++                            (!sDisableA735FbVsc && limits.chip_id == NM_ADRENO732_CHIP_ID);
+                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
+                             !body_batch.words.empty() && vsc_fb_allowed &&
+                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
+@@ -5908,18 +5913,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     pending_fb_probe_sig = sig;
+                                 }
+                             }
+-                            // Keep A750 multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
+-                            // (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU to DRAM across
+-                            // the full surface, turning 35-79 draw passes into 35-73ms!).
+-                            const bool a750_vsc_fb_keep_gmem =
+-                                !sDisableA750FbVsc &&
+-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                            // Keep A750 / A735 multi-MRT / depth-attached / non-loaded FB-fetch passes
++                            // in GMEM+VSC+LRZ (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU
++                            // to DRAM across the full surface, turning multi-draw passes into bandwidth spikes!).
++                            const bool vsc_fb_keep_gmem =
+                                 vsc_pipes_ok &&
+                                 !has_general_midpass_barrier &&
+-                                (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
++                                (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color) &&
++                                ((!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID) ||
++                                 (!sDisableA735FbVsc && limits.chip_id == NM_ADRENO732_CHIP_ID));
+                             const bool a750_large_loaded_fb_demote =
+                                 !a750_linear_heavy_fb_keep_gmem &&
+-                                !a750_vsc_fb_keep_gmem &&
++                                !vsc_fb_keep_gmem &&
+                                 (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
+                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                 !rp.has_depth_stencil &&
+@@ -5927,7 +5932,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 (gmem_active_tiles >= 2u || fb_rp_pixels >= 500000ULL);
+                             if (!pre_vsc_fb_guard_disabled() &&
+                                 !a750_linear_heavy_fb_keep_gmem &&
+-                                !a750_vsc_fb_keep_gmem &&
++                                !vsc_fb_keep_gmem &&
+                                 (fb_persistent_1x_ok ||
+                                  a750_large_loaded_fb_demote ||
+                                  (gmem_active_tiles > 4u &&
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index f179518..88571d5 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -19039,6 +19039,148 @@ int main(int argc, char **argv) {
+         nm_pm4_a740_result_free(&res);
+         std::printf("PASS: muyu_a735_hw_vsc_gmem_retained\n");
+     }
++    {
++        // Adreno 735 (0x43030b00): multi-tile FB-fetch pass with depth attachment and HW-VSC
++        // stays in on-chip GMEM+VSC (matching A750 behavior) instead of pre-VSC demoting to SYSMEM.
++        const uint64_t as_gen = 9825u;
++        const uint32_t W = 1024u, H = 1024u;
++        NmA740Ubwc4Layout c_ubwc{};
++        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
++        NmA740Tiled63Layout d_t63{};
++        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
++        std::vector<NmResourceDescriptor> ress = {
++            make_res(9825, NM_RES_TEXTURE_2D, 0x0000000180000000ULL, c_ubwc.total_bo_bytes, as_gen,
++                     NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
++            make_res(9826, NM_RES_TEXTURE_2D, 0x0000000184000000ULL, d_t63.total_bo_bytes, as_gen,
++                     NM_FMT_DEPTH32_FLOAT, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
++            make_res(9827, NM_RES_SHADER_BINARY, 0x0000000160000000ULL, 4096u, as_gen),
++            make_res(9828, NM_RES_SHADER_BINARY, 0x0000000160010000ULL, 4096u, as_gen),
++        };
++        std::vector<uint8_t> pay;
++        auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
++            while (pay.size() % 8u != 0u) pay.push_back(0u);
++            const uint32_t off = static_cast<uint32_t>(pay.size());
++            pay.resize(off + sizeof(v));
++            std::memcpy(pay.data() + off, &v, sizeof(v));
++            return {off, static_cast<uint32_t>(sizeof(v))};
++        };
++        NmRenderPassBeginPayload rp{};
++        rp.render_width = W;
++        rp.render_height = H;
++        rp.color_count = 1u;
++        rp.has_depth_stencil = 1u;
++        rp.sample_count = 1u;
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++        rp.colors[0].va = ress[0].gpu_addr.va;
++        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
++        rp.colors[0].width = W;
++        rp.colors[0].height = H;
++        rp.colors[0].stride_bytes = c_ubwc.pixel_pitch;
++        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
++        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++        rp.depth_stencil.va = ress[1].gpu_addr.va;
++        rp.depth_stencil.size_bytes = ress[1].gpu_addr.size_bytes;
++        rp.depth_stencil.width = W;
++        rp.depth_stencil.height = H;
++        rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
++        rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
++        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
++        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
++        rp.depth_stencil.clear_value[0] = 0x3F800000u;
++        auto [rp_off, rp_sz] = push_pod(rp);
++        NmRenderPipelinePayload pso{};
++        pso.vs_va = ress[2].gpu_addr.va;
++        pso.fs_va = ress[3].gpu_addr.va;
++        pso.vs_instrlen = 2u;
++        pso.fs_instrlen = 4u;
++        pso.vs_constlen_vec4s = 8u;
++        pso.fs_constlen_vec4s = 12u;
++        pso.vs_full_regs = 4u;
++        pso.fs_full_regs = 8u;
++        pso.vpc_stride = 4u;
++        pso.pos_loc = 0u;
++        pso.psize_loc = 255u;
++        pso.vs_out_count = 1u;
++        pso.vfd_vertex_regid = 0xFCu;
++        pso.vfd_instance_regid = 0xFCu;
++        pso.ps_ij_persp_pixel_regid = 0xFCu;
++        pso.ps_output_regid = 0u;
++        pso.color_write_mask = 0xFu;
++        pso.sample_count = 1u;
++        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
++        pso.fs_flags = (1u << 8u); // [[color(0)]] framebuffer fetch
++        auto [pso_off, pso_sz] = push_pod(pso);
++        std::vector<NmCommandRecord> cmds;
++        NmCommandRecord bp{};
++        bp.opcode = NM_CMD_BEGIN_PASS;
++        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        bp.pass_id = 1u;
++        bp.resource_start = 0u;
++        bp.resource_count = 2u;
++        bp.payload_offset = rp_off;
++        bp.payload_bytes = rp_sz;
++        bp.inline_args[0] = 1u;
++        bp.inline_args[1] = 1u;
++        cmds.push_back(bp);
++        NmCommandRecord b{};
++        b.opcode = NM_CMD_BIND_RENDER_PIPELINE;
++        b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        b.pass_id = 1u;
++        b.resource_start = 2u;
++        b.resource_count = 2u;
++        b.payload_offset = pso_off;
++        b.payload_bytes = pso_sz;
++        cmds.push_back(b);
++        for (int k = 0; k < 8; ++k) {
++            NmCommandRecord bar{};
++            bar.opcode = NM_CMD_BARRIER;
++            bar.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            bar.pass_id = 1u;
++            bar.inline_args[0] = 1ULL; // fb_fetch_only
++            cmds.push_back(bar);
++            NmCommandRecord drw{};
++            drw.opcode = NM_CMD_DRAW_PRIMITIVES;
++            drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            drw.pass_id = 1u;
++            drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++            drw.inline_args[1] = (3ULL << 32u);
++            drw.inline_args[2] = 1ULL;
++            cmds.push_back(drw);
++        }
++        NmCommandRecord ep{};
++        ep.opcode = NM_CMD_END_PASS;
++        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        ep.pass_id = 1u;
++        ep.inline_args[0] = 1u;
++        cmds.push_back(ep);
++        auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
++        NmPm4LrzTracker lrz{};
++        NmPm4EmitConfig cfg{};
++        cfg.max_dwords_per_ib = 65536u;
++        cfg.max_bo_refs_per_ib = 256u;
++        cfg.max_relocs_per_ib = 1024u;
++        cfg.max_segments = 128u;
++        cfg.chip_id = NM_ADRENO732_CHIP_ID;
++        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
++        cfg.vsc_bo_va = 0x00000001C0000000ULL;
++        cfg.vsc_bo_bytes = NM_A740_VSC_MIN_BO_BYTES;
++        cfg.lrz_scratch_va = 0x00000001D0000000ULL;
++        cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
++        cfg.lrz_tracker = &lrz;
++        nm_pm4_a740_reset_pass_emit_stats();
++        NmPm4SegmentedResult res{};
++        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++        NmPm4PassEmitStats st{};
++        nm_pm4_a740_get_pass_emit_stats(&st);
++        assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
++        assert(res.ib2_patch_count >= 2u);
++        nm_pm4_a740_result_free(&res);
++        std::printf("PASS: muyu_a735_fb_fetch_vsc_gmem_retained\n");
++    }
+     {
+         // Adreno 735 (0x43030b00) Turnip 0047 BW selection:
+         // 1. Low-draw (<=4 blended) UI UBWC4 pass -> SYSMEM (Path 1 & 2)

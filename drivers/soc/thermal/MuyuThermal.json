@@ -1,0 +1,37 @@
+{
+  "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors",
+  "name": "MuyuThermal",
+  "bundle": "com.unixnu.driver.MuyuThermal",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/MuyuThermal/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "MuyuThermal": {
+      "CFBundleIdentifier": "com.unixnu.driver.MuyuThermal",
+      "IOClass": "MuyuThermal",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "MuyuThermal",
+      "IOProbeScore": 600
+    }
+  },
+  "vtable": {
+    "class": "MuyuThermalHidService",
+    "base": "IOHIDEventService",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

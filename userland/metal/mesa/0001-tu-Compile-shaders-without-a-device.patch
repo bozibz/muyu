@@ -1,0 +1,1777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:31:18 +0800
+Subject: [PATCH] tu: Compile shaders without a device
+
+Split what turns NIR into a tu_shader from what puts it on the GPU, so the
+two can run in different processes: tu_compiler holds what the compile half
+depends on and is made from the chip alone, and tu_shader_write() and
+tu_shader_read() carry the shader across.
+
+No functional change for shaders compiled in process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_compiler.h            |  52 ++
+ src/freedreno/vulkan/tu_device.cc             |  38 +-
+ src/freedreno/vulkan/tu_device.h              |  17 +-
+ .../vulkan/tu_nir_lower_multiview.cc          |   8 +-
+ src/freedreno/vulkan/tu_pipeline.cc           |  18 +-
+ src/freedreno/vulkan/tu_shader.cc             | 603 ++++++++++--------
+ src/freedreno/vulkan/tu_shader.h              |  46 +-
+ 7 files changed, 475 insertions(+), 307 deletions(-)
+ create mode 100644 src/freedreno/vulkan/tu_compiler.h
+
+diff --git a/src/freedreno/vulkan/tu_compiler.h b/src/freedreno/vulkan/tu_compiler.h
+new file mode 100644
+index 0000000..060a8ae
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_compiler.h
+@@ -0,0 +1,52 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_COMPILER_H
++#define TU_COMPILER_H
++
++#include "tu_common.h"
++
++#include "freedreno_dev_info.h"
++
++struct tu_compiler_options {
++   bool enable_texel_buffer_emulation : 1;
++   bool enable_ssbo_emulation : 1;
++   bool allow_oob_indirect_ubo_loads : 1;
++   bool no_multi_pos : 1;
++   bool compute_round_robin : 1;
++   uint32_t padding : 27;
++};
++
++/* Everything that turning NIR into a tu_shader depends on. It holds no device
++ * state, so shaders can be compiled in a process that has no GPU access and
++ * uploaded in another one, see tu_shader_write() and tu_shader_read().
++ */
++struct tu_compiler {
++   struct ir3_compiler *ir3;
++   struct tu_compiler_options options;
++   int reserved_set_idx;
++   bool double_threadsize;
++
++   const VkAllocationCallbacks *alloc;
++
++   struct nir_shader *float32_shader;
++   struct nir_shader *float64_shader;
++   mtx_t softfloat_mutex;
++};
++
++/* dev_id and info have to outlive the compiler. */
++VkResult
++tu_compiler_init(struct tu_compiler *compiler,
++                 const struct fd_dev_id *dev_id,
++                 const struct fd_dev_info *info,
++                 const struct tu_compiler_options *options,
++                 int reserved_set_idx,
++                 bool double_threadsize,
++                 uint64_t uche_trap_base,
++                 const VkAllocationCallbacks *alloc);
++
++void
++tu_compiler_finish(struct tu_compiler *compiler);
++
++#endif /* TU_COMPILER_H */
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d735338..208f1df 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2859,7 +2859,6 @@ tu_device_destroy_mutexes(struct tu_device *device)
+    mtx_destroy(&device->vis_stream_suballocator_mtx);
+    mtx_destroy(&device->mutex);
+    mtx_destroy(&device->copy_timestamp_cs_pool_mutex);
+-   mtx_destroy(&device->softfloat_mutex);
+    for (unsigned i = 0; i < ARRAY_SIZE(device->scratch_bos); i++)
+       mtx_destroy(&device->scratch_bos[i].construct_mtx);
+ 
+@@ -2981,7 +2980,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    mtx_init(&device->vis_stream_suballocator_mtx, mtx_plain);
+    mtx_init(&device->mutex, mtx_plain);
+    mtx_init(&device->copy_timestamp_cs_pool_mutex, mtx_plain);
+-   mtx_init(&device->softfloat_mutex, mtx_plain);
+ #ifdef HAVE_PERFETTO
+    tu_perfetto_init_state(&device->perfetto);
+ #endif
+@@ -3064,27 +3062,19 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_queues;
+ 
+-   {
+-      struct ir3_compiler_options ir3_options = {
+-         .push_ubo_with_preamble = true,
+-         .disable_cache = true,
+-         .bindless_fb_read_descriptor = -1,
+-         .bindless_fb_read_slot = -1,
+-         .storage_16bit = physical_device->info->props.storage_16bit,
+-         .storage_8bit = physical_device->info->props.storage_8bit,
+-         .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
+-         .uche_trap_base = physical_device->uche_trap_base,
+-         .lower_draw_id = physical_device->info->chip >= A8XX,
+-      };
+-      device->compiler = ir3_compiler_create(
+-         NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+-   }
+-   if (!device->compiler) {
+-      result = vk_startup_errorf(physical_device->instance,
+-                                 VK_ERROR_INITIALIZATION_FAILED,
+-                                 "failed to initialize ir3 compiler");
++   result = tu_compiler_init(&device->shader_compiler, &physical_device->dev_id,
++                             physical_device->info,
++                             &physical_device->compiler_options,
++                             physical_device->reserved_set_idx,
++                             physical_device->expose_double_threadsize,
++                             physical_device->uche_trap_base,
++                             &device->vk.alloc);
++   if (result != VK_SUCCESS) {
++      vk_startup_errorf(physical_device->instance, result,
++                        "failed to initialize ir3 compiler");
+       goto fail_compiler;
+    }
++   device->compiler = device->shader_compiler.ir3;
+ 
+    /* Initialize sparse array for refcounting imported BOs */
+    util_sparse_array_init(&device->bo_map, sizeof(struct tu_bo), 512);
+@@ -3366,7 +3356,7 @@ fail_global_bo:
+ fail_free_zombie_vma:
+    util_sparse_array_finish(&device->bo_map);
+    u_vector_finish(&device->zombie_vmas);
+-   ir3_compiler_destroy(device->compiler);
++   tu_compiler_finish(&device->shader_compiler);
+ fail_compiler:
+    vk_meta_device_finish(&device->vk, &device->meta);
+ fail_queues:
+@@ -3423,9 +3413,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    vk_meta_device_finish(&device->vk, &device->meta);
+ 
+-   tu_destroy_softfloat(device);
+-
+-   ir3_compiler_destroy(device->compiler);
++   tu_compiler_finish(&device->shader_compiler);
+ 
+    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0ef3a06..f6e023f 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -23,6 +23,7 @@
+ #include "common/fd6_gmem_cache.h"
+ #include "common/freedreno_rd_output.h"
+ #include "tu_autotune.h"
++#include "tu_compiler.h"
+ #include "tu_cs.h"
+ #include "tu_drirc.h"
+ #include "tu_pass.h"
+@@ -154,14 +155,7 @@ struct tu_physical_device
+    /* Whether performance counter selector registers can be written by userspace CSes. */
+    bool is_perf_cntr_selectable;
+ 
+-   struct {
+-      bool enable_texel_buffer_emulation : 1;
+-      bool enable_ssbo_emulation : 1;
+-      bool allow_oob_indirect_ubo_loads : 1;
+-      bool no_multi_pos : 1;
+-      bool compute_round_robin : 1;
+-      uint32_t padding : 27;
+-   } compiler_options;
++   struct tu_compiler_options compiler_options;
+ 
+    struct {
+       uint32_t non_lazy_type_count;
+@@ -318,17 +312,14 @@ struct tu_device
+    uint32_t device_idx;
+    int fd;
+ 
+-   struct ir3_compiler *compiler;
++   struct tu_compiler shader_compiler;
++   struct ir3_compiler *compiler; /* shader_compiler.ir3 */
+ 
+    /* Backup in-memory cache to be used if the app doesn't provide one */
+    struct vk_pipeline_cache *mem_cache;
+ 
+    struct vk_meta_device meta;
+ 
+-   struct nir_shader *float32_shader;
+-   struct nir_shader *float64_shader;
+-   mtx_t softfloat_mutex;
+-
+ #define MIN_SCRATCH_BO_SIZE_LOG2 12 /* A page */
+ 
+    /* Currently the kernel driver uses a 32-bit GPU address space, but it
+diff --git a/src/freedreno/vulkan/tu_nir_lower_multiview.cc b/src/freedreno/vulkan/tu_nir_lower_multiview.cc
+index c4a20a4..9ef5fe0 100644
+--- a/src/freedreno/vulkan/tu_nir_lower_multiview.cc
++++ b/src/freedreno/vulkan/tu_nir_lower_multiview.cc
+@@ -69,7 +69,7 @@ lower_multiview_mask(nir_shader *nir, uint32_t *mask)
+ }
+ 
+ bool
+-tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_device *dev,
++tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_compiler *tc,
+                        bool last_stage)
+ {
+    bool progress = false;
+@@ -79,7 +79,7 @@ tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_device *dev,
+          last_stage ? VARYING_BIT_POS : ~0ull,
+    };
+ 
+-   if (!dev->physical_device->info->props.supports_multiview_mask &&
++   if (!tc->ir3->info->props.supports_multiview_mask &&
+        last_stage)
+       NIR_PASS(progress, nir, lower_multiview_mask, &options.view_mask);
+ 
+@@ -90,7 +90,7 @@ tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_device *dev,
+     * tests pass on a640/a650 and fail on a630.
+     */
+    unsigned max_views_for_multipos =
+-      dev->physical_device->info->props.supports_multiview_mask ? 16 : 10;
++      tc->ir3->info->props.supports_multiview_mask ? 16 : 10;
+ 
+    /* Speculatively assign output locations so that we know num_outputs. We
+     * will assign output locations for real after this pass.
+@@ -106,7 +106,7 @@ tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_device *dev,
+    /* In addition to the generic checks done by NIR, check that we don't
+     * overflow VPC with the extra copies of gl_Position.
+     */
+-   } else if (!dev->physical_device->compiler_options.no_multi_pos &&
++   } else if (!tc->options.no_multi_pos &&
+        num_views <= max_views_for_multipos && nir->num_outputs + (num_views - 1) <= 32 &&
+        nir_can_lower_multiview(nir, options)) {
+       /* It appears that the multiview mask is ignored when multi-position
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 7ddec13..368efcb 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1816,7 +1816,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+           VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT);
+       tu_shader_key_subgroup_size(&keys[stage], allow_varying_subgroup_size,
+                                   require_full_subgroups, subgroup_info,
+-                                  builder->device);
++                                  &builder->device->shader_compiler);
+ 
+       if (stage_infos[stage]) {
+          struct vk_pipeline_robustness_state rs;
+@@ -5083,7 +5083,7 @@ tu_compute_pipeline_create(VkDevice device,
+                            PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+    tu_shader_key_subgroup_size(&key, allow_varying_subgroup_size,
+                                require_full_subgroups, subgroup_info,
+-                               dev);
++                               &dev->shader_compiler);
+ 
+    struct vk_pipeline_robustness_state rs;
+    vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs, pCreateInfo->pNext, stage_info->pNext);
+@@ -5124,19 +5124,23 @@ tu_compute_pipeline_create(VkDevice device,
+       struct ir3_shader_key ir3_key = {};
+ 
+       nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
+-                                        stage_info, &key, MESA_SHADER_COMPUTE);
++                                        stage_info, &key);
+ 
+       nir_initial_disasm = executable_info ?
+          nir_shader_as_str(nir, pipeline->base.executables_mem_ctx) : NULL;
+ 
+       struct tu_shader_info info = {};
+-      tu_lower_nir(dev, nir, &key, &ir3_key, &info);
+-      result = tu_shader_create(dev, &shader, nir, &key, &info, &ir3_key,
++      tu_lower_nir(&dev->shader_compiler, nir, &key, &ir3_key, &info);
++      result = tu_shader_create(&dev->shader_compiler, &shader, nir, &key,
++                                &info, &ir3_key,
+                                 pipeline_blake3, sizeof(pipeline_blake3), layout,
+                                 executable_info);
+-      if (!shader) {
++      if (result != VK_SUCCESS)
++         goto fail;
++
++      result = tu_upload_shader(dev, shader);
++      if (result != VK_SUCCESS)
+          goto fail;
+-      }
+ 
+       shader = tu_pipeline_cache_insert(cache, shader);
+    }
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index c383d49..4356b62 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -62,12 +62,12 @@ static const struct spirv_to_nir_options tu_spirv_options = {
+ };
+ 
+ static nir_shader *
+-tu_spirv_to_nir_library(struct tu_device *dev,
++tu_spirv_to_nir_library(struct tu_compiler *tc,
+                         const uint32_t *words,
+                         size_t word_count)
+ {
+    const nir_shader_compiler_options *nir_options =
+-      ir3_get_compiler_options(dev->compiler);
++      ir3_get_compiler_options(tc->ir3);
+    spirv_to_nir_options spirv_options = tu_spirv_options;
+    spirv_options.create_library = true;
+ 
+@@ -132,87 +132,110 @@ static const uint32_t float32_spv[] = {
+ #include "float64_spv.h"
+ 
+ static void
+-tu_init_softfloat32(struct tu_device *dev)
++tu_init_softfloat32(struct tu_compiler *tc)
+ {
+-   if (dev->float32_shader)
++   if (tc->float32_shader)
+       return;
+ 
+-   mtx_lock(&dev->softfloat_mutex);
+-   if (!dev->float32_shader) {
+-      dev->float32_shader = tu_spirv_to_nir_library(dev, float32_spv,
++   mtx_lock(&tc->softfloat_mutex);
++   if (!tc->float32_shader) {
++      tc->float32_shader = tu_spirv_to_nir_library(tc, float32_spv,
+                                                     ARRAY_SIZE(float32_spv));
+    }
+-   mtx_unlock(&dev->softfloat_mutex);
++   mtx_unlock(&tc->softfloat_mutex);
+ }
+ 
+ static void
+-tu_init_softfloat64(struct tu_device *dev)
++tu_init_softfloat64(struct tu_compiler *tc)
+ {
+-   if (dev->float64_shader)
++   if (tc->float64_shader)
+       return;
+ 
+-   mtx_lock(&dev->softfloat_mutex);
+-   if (!dev->float64_shader) {
+-      dev->float64_shader = tu_spirv_to_nir_library(dev, float64_spv_source,
++   mtx_lock(&tc->softfloat_mutex);
++   if (!tc->float64_shader) {
++      tc->float64_shader = tu_spirv_to_nir_library(tc, float64_spv_source,
+                                                     ARRAY_SIZE(float64_spv_source));
+    }
+-   mtx_unlock(&dev->softfloat_mutex);
++   mtx_unlock(&tc->softfloat_mutex);
++}
++
++VkResult
++tu_compiler_init(struct tu_compiler *tc,
++                 const struct fd_dev_id *dev_id,
++                 const struct fd_dev_info *info,
++                 const struct tu_compiler_options *options,
++                 int reserved_set_idx,
++                 bool double_threadsize,
++                 uint64_t uche_trap_base,
++                 const VkAllocationCallbacks *alloc)
++{
++   const struct ir3_compiler_options ir3_options = {
++      .push_ubo_with_preamble = true,
++      .disable_cache = true,
++      .bindless_fb_read_descriptor = -1,
++      .bindless_fb_read_slot = -1,
++      .storage_16bit = info->props.storage_16bit,
++      .storage_8bit = info->props.storage_8bit,
++      .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
++      .uche_trap_base = uche_trap_base,
++      .lower_draw_id = info->chip >= A8XX,
++   };
++
++   *tc = (struct tu_compiler) {
++      .ir3 = ir3_compiler_create(NULL, dev_id, info, &ir3_options),
++      .options = *options,
++      .reserved_set_idx = reserved_set_idx,
++      .double_threadsize = double_threadsize,
++      .alloc = alloc,
++   };
++   if (!tc->ir3)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   glsl_type_singleton_init_or_ref();
++   mtx_init(&tc->softfloat_mutex, mtx_plain);
++   return VK_SUCCESS;
+ }
+ 
+ void
+-tu_destroy_softfloat(struct tu_device *dev)
++tu_compiler_finish(struct tu_compiler *tc)
+ {
+-   if (dev->float32_shader)
+-      ralloc_free(dev->float32_shader);
+-   if (dev->float64_shader)
+-      ralloc_free(dev->float64_shader);
++   ralloc_free(tc->float32_shader);
++   ralloc_free(tc->float64_shader);
++   mtx_destroy(&tc->softfloat_mutex);
++   glsl_type_singleton_decref();
++   ir3_compiler_destroy(tc->ir3);
+ }
+ 
+ static void
+-tu_nir_lower_softfloat32(struct tu_device *dev, nir_shader *nir)
++tu_nir_lower_softfloat32(struct tu_compiler *tc, nir_shader *nir)
+ {
+-   tu_init_softfloat32(dev);
++   tu_init_softfloat32(tc);
+ 
+-   NIR_PASS(_, nir, nir_lower_floats, dev->float32_shader);
++   NIR_PASS(_, nir, nir_lower_floats, tc->float32_shader);
+ 
+    /* Cleanup the result before linking to minimize shader size. */
+    struct ir3_optimize_options optimize_options = {};
+-   ir3_optimize_loop(dev->compiler, &optimize_options, nir);
++   ir3_optimize_loop(tc->ir3, &optimize_options, nir);
+ }
+ 
+ static void
+-tu_nir_lower_softfloat64(struct tu_device *dev, nir_shader *nir)
++tu_nir_lower_softfloat64(struct tu_compiler *tc, nir_shader *nir)
+ {
+-   tu_init_softfloat64(dev);
++   tu_init_softfloat64(tc);
+ 
+-   NIR_PASS(_, nir, nir_lower_doubles, dev->float64_shader,
++   NIR_PASS(_, nir, nir_lower_doubles, tc->float64_shader,
+             nir_lower_fp64_full_software);
+ 
+    /* Cleanup the result before linking to minimize shader size. */
+    struct ir3_optimize_options optimize_options = {};
+-   ir3_optimize_loop(dev->compiler, &optimize_options, nir);
++   ir3_optimize_loop(tc->ir3, &optimize_options, nir);
+ }
+ 
+-nir_shader *
+-tu_spirv_to_nir(struct tu_device *dev,
+-                void *mem_ctx,
+-                VkPipelineCreateFlags2KHR pipeline_flags,
+-                const VkPipelineShaderStageCreateInfo *stage_info,
+-                const struct tu_shader_key *key,
+-                mesa_shader_stage stage)
++void
++tu_preprocess_nir(struct tu_compiler *tc, nir_shader *nir,
++                  const struct tu_shader_key *key)
+ {
+-   const nir_shader_compiler_options *nir_options =
+-      ir3_get_compiler_options(dev->compiler);
+-
+-   nir_shader *nir;
+-   VkResult result =
+-      vk_pipeline_shader_stage_to_nir(&dev->vk, pipeline_flags, stage_info,
+-                                      &tu_spirv_options, nir_options,
+-                                      mem_ctx, &nir);
+-   if (result != VK_SUCCESS)
+-      return NULL;
+-
+-   if (stage == MESA_SHADER_FRAGMENT) {
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       bool progress = false;
+       NIR_PASS(progress, nir, nir_lower_terminate_to_demote);
+       if (progress) {
+@@ -228,7 +251,7 @@ tu_spirv_to_nir(struct tu_device *dev,
+    nir->info.num_ubos = 0;
+    nir->info.num_ssbos = 0;
+ 
+-   if (dev->physical_device->compiler_options.compute_round_robin) {
++   if (tc->options.compute_round_robin) {
+       nir->info.occupancy_bounded_workgroup_fairness = true;
+    }
+ 
+@@ -250,7 +273,7 @@ tu_spirv_to_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_dce);
+ 
+-   if (stage == MESA_SHADER_FRAGMENT) {
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       /* We currently assume gl_PrimitiveID lives in a varying in fragment
+        * shaders but spirv_to_nir gives us a sysval.
+        */
+@@ -282,7 +305,7 @@ tu_spirv_to_nir(struct tu_device *dev,
+       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);
+ 
+    struct ir3_optimize_options optimize_options = {};
+-   ir3_optimize_loop(dev->compiler, &optimize_options, nir);
++   ir3_optimize_loop(tc->ir3, &optimize_options, nir);
+ 
+    nir_opt_peephole_select_options peephole_select_options = {
+       .limit = 0,
+@@ -291,18 +314,37 @@ tu_spirv_to_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+ 
+    if (nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {
+-      tu_nir_lower_softfloat32(dev, nir);
++      tu_nir_lower_softfloat32(tc, nir);
+    }
+ 
+    if (nir->info.bit_sizes_float & 64) {
+-      tu_nir_lower_softfloat64(dev, nir);
++      tu_nir_lower_softfloat64(tc, nir);
+    }
++}
++
++nir_shader *
++tu_spirv_to_nir(struct tu_device *dev,
++                void *mem_ctx,
++                VkPipelineCreateFlags2KHR pipeline_flags,
++                const VkPipelineShaderStageCreateInfo *stage_info,
++                const struct tu_shader_key *key)
++{
++   nir_shader *nir;
++   VkResult result =
++      vk_pipeline_shader_stage_to_nir(&dev->vk, pipeline_flags, stage_info,
++                                      &tu_spirv_options,
++                                      ir3_get_compiler_options(dev->compiler),
++                                      mem_ctx, &nir);
++   if (result != VK_SUCCESS)
++      return NULL;
++
++   tu_preprocess_nir(&dev->shader_compiler, nir, key);
+ 
+    return nir;
+ }
+ 
+ static void
+-lower_load_push_constant(struct tu_device *dev,
++lower_load_push_constant(struct tu_compiler *tc,
+                          nir_builder *b,
+                          nir_intrinsic_instr *instr,
+                          struct tu_shader *shader,
+@@ -312,12 +354,12 @@ lower_load_push_constant(struct tu_device *dev,
+    uint32_t base = nir_intrinsic_base(instr);
+    assert(base % 4 == 0);
+ 
+-   if (tu6_shared_constants_enable(layout, dev->compiler)) {
++   if (tu6_shared_constants_enable(layout, tc->ir3)) {
+       /* All stages share the same range.  We could potentially add
+        * push_constant_offset to layout and apply it, but this is good for
+        * now.
+        */
+-      base += dev->compiler->shared_consts_base_offset * 4;
++      base += tc->ir3->shared_consts_base_offset * 4;
+    } else {
+       assert(base >= shader->const_state.push_consts.lo_dwords);
+       base -= shader->const_state.push_consts.lo_dwords;
+@@ -332,12 +374,12 @@ lower_load_push_constant(struct tu_device *dev,
+ }
+ 
+ static void
+-lower_vulkan_resource_index(struct tu_device *dev, nir_builder *b,
++lower_vulkan_resource_index(struct tu_compiler *tc, nir_builder *b,
+                             nir_intrinsic_instr *instr,
+                             struct tu_shader *shader,
+                             const struct tu_pipeline_layout *layout)
+ {
+-   struct ir3_compiler *compiler = dev->compiler;
++   struct ir3_compiler *compiler = tc->ir3;
+    nir_def *vulkan_idx = instr->src[0].ssa;
+ 
+    unsigned set = nir_intrinsic_desc_set(instr);
+@@ -384,8 +426,8 @@ lower_vulkan_resource_index(struct tu_device *dev, nir_builder *b,
+          base = nir_imm_int(b, (offset +
+             binding_layout->dynamic_offset_offset) / (4 * FDL6_TEX_CONST_DWORDS));
+       }
+-      assert(dev->physical_device->reserved_set_idx >= 0);
+-      set = dev->physical_device->reserved_set_idx;
++      assert(tc->reserved_set_idx >= 0);
++      set = tc->reserved_set_idx;
+    } else
+       base = nir_imm_int(b, binding_layout->offset / (4 * FDL6_TEX_CONST_DWORDS));
+ 
+@@ -443,7 +485,7 @@ bindless_resource_ir3(nir_builder *b, unsigned base, nir_def *desc_offset,
+ }
+ 
+ static bool
+-lower_ssbo_ubo_intrinsic(struct tu_device *dev,
++lower_ssbo_ubo_intrinsic(struct tu_compiler *tc,
+                          nir_builder *b, nir_intrinsic_instr *intrin)
+ {
+    const nir_intrinsic_info *info = &nir_intrinsic_infos[intrin->intrinsic];
+@@ -470,7 +512,7 @@ lower_ssbo_ubo_intrinsic(struct tu_device *dev,
+    nir_def *descriptor_idx = nir_channel(b, intrin->src[buffer_src].ssa, 1);
+ 
+    if (intrin->intrinsic == nir_intrinsic_load_ubo &&
+-       dev->physical_device->compiler_options.allow_oob_indirect_ubo_loads) {
++       tc->options.allow_oob_indirect_ubo_loads) {
+       nir_scalar offset = nir_scalar_resolved(intrin->src[1].ssa, 0);
+       if (!nir_scalar_is_const(offset)) {
+          nir_intrinsic_set_range(intrin, ~0);
+@@ -489,7 +531,7 @@ lower_ssbo_ubo_intrinsic(struct tu_device *dev,
+    }
+ 
+    nir_def *base_idx = nir_mov_scalar(b, scalar_idx);
+-   for (unsigned i = 0; i < dev->physical_device->info->props.max_sets; i++) {
++   for (unsigned i = 0; i < tc->ir3->info->props.max_sets; i++) {
+       /* if (base_idx == i) { ... */
+       nir_if *nif = nir_push_if(b, nir_ieq_imm(b, base_idx, i));
+ 
+@@ -526,7 +568,7 @@ lower_ssbo_ubo_intrinsic(struct tu_device *dev,
+ 
+    nir_def *result =
+       nir_undef(b, intrin->def.num_components, intrin->def.bit_size);
+-   for (int i = dev->physical_device->info->props.max_sets - 1; i >= 0; i--) {
++   for (int i = tc->ir3->info->props.max_sets - 1; i >= 0; i--) {
+       nir_pop_if(b, NULL);
+       if (info->has_dest)
+          result = nir_if_phi(b, results[i], result);
+@@ -562,7 +604,7 @@ can_speculate_descriptor_load(nir_src array_index,
+ }
+ 
+ static nir_def *
+-build_bindless(struct tu_device *dev, nir_builder *b,
++build_bindless(struct tu_compiler *tc, nir_builder *b,
+                nir_deref_instr *deref, unsigned combined_descriptor_offset,
+                struct tu_shader *shader,
+                const struct tu_pipeline_layout *layout,
+@@ -620,7 +662,7 @@ build_bindless(struct tu_device *dev, nir_builder *b,
+ static nir_def *
+ load_descriptor_dwords(nir_builder *b,
+                        nir_def *desc,
+-                       struct tu_device *dev,
++                       struct tu_compiler *tc,
+                        struct tu_shader *shader,
+                        unsigned first_dword,
+                        unsigned num_dwords)
+@@ -631,7 +673,7 @@ load_descriptor_dwords(nir_builder *b,
+ 
+    nir_def *set_base;
+ 
+-   if (dev->compiler->info->props.load_shader_consts_via_preamble) {
++   if (tc->ir3->info->props.load_shader_consts_via_preamble) {
+       set_base =
+          ir3_load_driver_ubo(b, 2, &shader->const_state.bindless_base_addrs_ubo, nir_intrinsic_desc_set(bindless) * 2);
+    } else {
+@@ -650,19 +692,19 @@ load_descriptor_dwords(nir_builder *b,
+ }
+ 
+ static nir_def *
+-build_encoded_buffer_size(nir_builder *b, nir_def *desc, struct tu_device *dev, struct tu_shader *shader)
++build_encoded_buffer_size(nir_builder *b, nir_def *desc, struct tu_compiler *tc, struct tu_shader *shader)
+ {
+-   if (dev->compiler->info->props.has_resbase)
++   if (tc->ir3->info->props.has_resbase)
+       return nir_resbase_ir3(b, 32, desc);
+ 
+-   return load_descriptor_dwords(b, desc, dev, shader, FDL6_EMULATED_BUFFER_SIZE_DWORD, 2);
++   return load_descriptor_dwords(b, desc, tc, shader, FDL6_EMULATED_BUFFER_SIZE_DWORD, 2);
+ }
+ 
+ static nir_def *
+ build_texel_buffer_size(
+-   nir_builder *b, nir_def *desc, struct tu_device *dev, struct tu_shader *shader, nir_def **offset_out)
++   nir_builder *b, nir_def *desc, struct tu_compiler *tc, struct tu_shader *shader, nir_def **offset_out)
+ {
+-   nir_def *encoded_data = build_encoded_buffer_size(b, desc, dev, shader);
++   nir_def *encoded_data = build_encoded_buffer_size(b, desc, tc, shader);
+    nir_def *encoded_data_lo = nir_channel(b, encoded_data, 0);
+    nir_def *encoded_data_hi = nir_channel(b, encoded_data, 1);
+ 
+@@ -679,10 +721,10 @@ build_texel_buffer_size(
+ 
+ static nir_def *
+ build_texel_buffer_as_image_coords(
+-   nir_builder *b, nir_def *offset, nir_def *desc, struct tu_device *dev, struct tu_shader *shader)
++   nir_builder *b, nir_def *offset, nir_def *desc, struct tu_compiler *tc, struct tu_shader *shader)
+ {
+    nir_def *base_offset = nullptr;
+-   nir_def *real_size = build_texel_buffer_size(b, desc, dev, shader, &base_offset);
++   nir_def *real_size = build_texel_buffer_size(b, desc, tc, shader, &base_offset);
+    nir_def *oob = nir_uge(b, offset, real_size);
+ 
+    offset = nir_iadd(b, offset, base_offset);
+@@ -704,7 +746,7 @@ build_texel_buffer_as_image_coords(
+ 
+ static void
+ lower_texel_buffers_to_image(
+-   nir_builder *b, nir_intrinsic_instr *instr, nir_def *bindless, struct tu_device *dev, struct tu_shader *shader)
++   nir_builder *b, nir_intrinsic_instr *instr, nir_def *bindless, struct tu_compiler *tc, struct tu_shader *shader)
+ {
+    switch (instr->intrinsic) {
+    case nir_intrinsic_bindless_image_load:
+@@ -714,13 +756,13 @@ lower_texel_buffers_to_image(
+       b->cursor = nir_before_instr(&instr->instr);
+ 
+       nir_def *coord = nir_channel(b, instr->src[1].ssa, 0);
+-      nir_def *coord3d = build_texel_buffer_as_image_coords(b, coord, bindless, dev, shader);
++      nir_def *coord3d = build_texel_buffer_as_image_coords(b, coord, bindless, tc, shader);
+       nir_src_rewrite(&instr->src[1], nir_pad_vector(b, coord3d, 4));
+       nir_intrinsic_set_image_dim(instr, GLSL_SAMPLER_DIM_3D);
+       break;
+    }
+    case nir_intrinsic_bindless_image_size: {
+-      nir_def_replace(&instr->def, build_texel_buffer_size(b, bindless, dev, shader, nullptr));
++      nir_def_replace(&instr->def, build_texel_buffer_size(b, bindless, tc, shader, nullptr));
+       break;
+    }
+    default:
+@@ -729,13 +771,13 @@ lower_texel_buffers_to_image(
+ }
+ 
+ static void
+-lower_image_deref(struct tu_device *dev, nir_builder *b,
++lower_image_deref(struct tu_compiler *tc, nir_builder *b,
+                   nir_intrinsic_instr *instr, struct tu_shader *shader,
+                   const struct tu_pipeline_layout *layout)
+ {
+    bool descriptor_valid = true;
+    nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
+-   nir_def *bindless = build_bindless(dev, b, deref, 0, shader, layout, 0, false,
++   nir_def *bindless = build_bindless(tc, b, deref, 0, shader, layout, 0, false,
+                                       &descriptor_valid);
+    if ((instr->intrinsic == nir_intrinsic_image_deref_load ||
+         instr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
+@@ -750,15 +792,15 @@ lower_image_deref(struct tu_device *dev, nir_builder *b,
+    nir_rewrite_image_intrinsic(instr, bindless,
+                                nir_image_intrinsic_type_bindless);
+ 
+-   if (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
++   if (tc->options.enable_texel_buffer_emulation &&
+        nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_BUF) {
+-      lower_texel_buffers_to_image(b, instr, bindless, dev, shader);
++      lower_texel_buffers_to_image(b, instr, bindless, tc, shader);
+    }
+ }
+ 
+ static bool
+ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+-                struct tu_device *dev,
++                struct tu_compiler *tc,
+                 struct tu_shader *shader,
+                 const struct tu_pipeline_layout *layout,
+                 struct ir3_const_allocations *const_allocs)
+@@ -766,7 +808,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+    switch (instr->intrinsic) {
+    case nir_intrinsic_load_push_constant:
+       lower_load_push_constant(
+-         dev, b, instr, shader, layout,
++         tc, b, instr, shader, layout,
+          const_allocs->consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4);
+       return true;
+ 
+@@ -775,7 +817,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+       return true;
+ 
+    case nir_intrinsic_vulkan_resource_index:
+-      lower_vulkan_resource_index(dev, b, instr, shader, layout);
++      lower_vulkan_resource_index(tc, b, instr, shader, layout);
+       return true;
+    case nir_intrinsic_vulkan_resource_reindex:
+       lower_vulkan_resource_reindex(b, instr);
+@@ -788,7 +830,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+    case nir_intrinsic_get_ssbo_size:
+-      return lower_ssbo_ubo_intrinsic(dev, b, instr);
++      return lower_ssbo_ubo_intrinsic(tc, b, instr);
+ 
+    case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_image_deref_sparse_load:
+@@ -797,14 +839,14 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+    case nir_intrinsic_image_deref_atomic_swap:
+    case nir_intrinsic_image_deref_size:
+    case nir_intrinsic_image_deref_samples:
+-      lower_image_deref(dev, b, instr, shader, layout);
++      lower_image_deref(tc, b, instr, shader, layout);
+       return true;
+ 
+    case nir_intrinsic_load_frag_size_ir3:
+    case nir_intrinsic_load_frag_offset_ir3:
+    case nir_intrinsic_load_gmem_frag_scale_ir3:
+    case nir_intrinsic_load_gmem_frag_offset_ir3: {
+-      if (!dev->compiler->info->props.load_shader_consts_via_preamble)
++      if (!tc->ir3->info->props.load_shader_consts_via_preamble)
+          return false;
+ 
+       unsigned param;
+@@ -838,7 +880,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+    }
+    case nir_intrinsic_load_frag_invocation_count:
+    case nir_intrinsic_load_alpha_to_coverage_enable_ir3: {
+-      if (!dev->compiler->info->props.load_shader_consts_via_preamble)
++      if (!tc->ir3->info->props.load_shader_consts_via_preamble)
+          return false;
+ 
+       unsigned offset =
+@@ -860,7 +902,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
+ 
+ static void
+ lower_tex_subsampled(const struct tu_sampler *sampler,
+-                     struct tu_device *dev,
++                     struct tu_compiler *tc,
+                      struct tu_shader *shader,
+                      const struct tu_pipeline_layout *layout,
+                      nir_builder *b,
+@@ -878,7 +920,7 @@ lower_tex_subsampled(const struct tu_sampler *sampler,
+    int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+    assert(tex_src_idx >= 0);
+    nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+-   nir_def *bindless = build_bindless(dev, b, deref, 2, shader, layout,
++   nir_def *bindless = build_bindless(tc, b, deref, 2, shader, layout,
+                                       0, /* read_only_input_attachments (not used) */
+                                       false, /* dynamic_renderpass (not used)*/
+                                       &descriptor_valid);
+@@ -973,14 +1015,15 @@ lower_tex_ycbcr(const struct vk_ycbcr_conversion_state *ycbcr_sampler,
+ }
+ 
+ static void
+-lower_tex_immutable(struct tu_device *dev,
++lower_tex_immutable(struct tu_compiler *tc,
+                     struct tu_shader *shader,
+                     const struct tu_pipeline_layout *layout,
+                     nir_builder *builder,
+                     nir_tex_instr *tex)
+ {
+    int deref_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+-   assert(deref_src_idx >= 0);
++   if (deref_src_idx < 0) /* a bindless handle, from NIR that was not SPIR-V */
++      return;
+    nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src_idx].src);
+ 
+    nir_variable *var = nir_deref_instr_get_variable(deref);
+@@ -1016,13 +1059,13 @@ lower_tex_immutable(struct tu_device *dev,
+    if (samplers) {
+       const struct tu_sampler *sampler = samplers + array_index;
+       if (sampler->vk.flags & VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT)
+-         lower_tex_subsampled(sampler, dev, shader, layout, builder, tex);
++         lower_tex_subsampled(sampler, tc, shader, layout, builder, tex);
+    }
+ }
+ 
+ static void
+ lower_tex_texel_buffer_to_image(
+-   nir_builder *b, nir_tex_instr *tex, uint32_t tex_bindless_idx, struct tu_device *dev, struct tu_shader *shader)
++   nir_builder *b, nir_tex_instr *tex, uint32_t tex_bindless_idx, struct tu_compiler *tc, struct tu_shader *shader)
+ {
+    if (tex->op == nir_texop_txf) {
+       int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+@@ -1031,19 +1074,19 @@ lower_tex_texel_buffer_to_image(
+          if (coord->num_components > 1)
+             coord = nir_channel(b, coord, 0);
+          nir_def *coord3d =
+-            build_texel_buffer_as_image_coords(b, coord, tex->src[tex_bindless_idx].src.ssa, dev, shader);
++            build_texel_buffer_as_image_coords(b, coord, tex->src[tex_bindless_idx].src.ssa, tc, shader);
+          nir_src_rewrite(&tex->src[coord_idx].src, coord3d);
+ 
+          tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+          tex->coord_components = 3;
+       }
+    } else if (tex->op == nir_texop_txs) {
+-      nir_def_replace(&tex->def, build_texel_buffer_size(b, tex->src[tex_bindless_idx].src.ssa, dev, shader, nullptr));
++      nir_def_replace(&tex->def, build_texel_buffer_size(b, tex->src[tex_bindless_idx].src.ssa, tc, shader, nullptr));
+    }
+ }
+ 
+ static bool
+-lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
++lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_compiler *tc,
+           struct tu_shader *shader, const struct tu_pipeline_layout *layout,
+           uint32_t read_only_input_attachments, bool dynamic_renderpass,
+           bool ref)
+@@ -1052,7 +1095,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+    int sampler_src_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_sampler_2_deref : nir_tex_src_sampler_deref);
+    if (sampler_src_idx >= 0) {
+       nir_deref_instr *deref = nir_src_as_deref(tex->src[sampler_src_idx].src);
+-      nir_def *bindless = build_bindless(dev, b, deref, 1, shader, layout,
++      nir_def *bindless = build_bindless(tc, b, deref, 1, shader, layout,
+                                          read_only_input_attachments,
+                                          dynamic_renderpass,
+                                          &descriptor_valid);
+@@ -1063,7 +1106,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+    int tex_src_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_texture_2_deref : nir_tex_src_texture_deref);
+    if (tex_src_idx >= 0) {
+       nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+-      nir_def *bindless = build_bindless(dev, b, deref, 0, shader, layout,
++      nir_def *bindless = build_bindless(tc, b, deref, 0, shader, layout,
+                                          read_only_input_attachments,
+                                          dynamic_renderpass,
+                                          &descriptor_valid);
+@@ -1075,9 +1118,9 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+          tex->src[tex_src_idx].src_type = nir_tex_src_texture_offset;
+    }
+ 
+-   if (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
++   if (tc->options.enable_texel_buffer_emulation &&
+        tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+-      lower_tex_texel_buffer_to_image(b, tex, tex_src_idx, dev, shader);
++      lower_tex_texel_buffer_to_image(b, tex, tex_src_idx, tc, shader);
+    }
+ 
+    if (!descriptor_valid)
+@@ -1172,7 +1215,7 @@ lower_input_attachment(nir_builder *b, nir_tex_instr *tex,
+ }
+ 
+ static bool
+-lower_tex(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
++lower_tex(nir_builder *b, nir_tex_instr *tex, struct tu_compiler *tc,
+           struct tu_shader *shader, const struct tu_pipeline_layout *layout,
+           uint32_t read_only_input_attachments, bool dynamic_renderpass)
+ {
+@@ -1189,18 +1232,18 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+    if (tex->op == nir_texop_block_match_sad_qcom ||
+        tex->op == nir_texop_block_match_ssd_qcom ||
+        tex->op == nir_texop_sample_weighted_qcom) {
+-      lower_tex_impl(b, tex, dev, shader, layout, read_only_input_attachments, dynamic_renderpass, false);
+-      lower_tex_impl(b, tex, dev, shader, layout, read_only_input_attachments, dynamic_renderpass, true);
++      lower_tex_impl(b, tex, tc, shader, layout, read_only_input_attachments, dynamic_renderpass, false);
++      lower_tex_impl(b, tex, tc, shader, layout, read_only_input_attachments, dynamic_renderpass, true);
+    } else {
+-      lower_tex_immutable(dev, shader, layout, b, tex);
+-      lower_tex_impl(b, tex, dev, shader, layout, read_only_input_attachments, dynamic_renderpass, false);
++      lower_tex_immutable(tc, shader, layout, b, tex);
++      lower_tex_impl(b, tex, tc, shader, layout, read_only_input_attachments, dynamic_renderpass, false);
+    }
+ 
+    return true;
+ }
+ 
+ struct lower_instr_params {
+-   struct tu_device *dev;
++   struct tu_compiler *tc;
+    struct tu_shader *shader;
+    const struct tu_pipeline_layout *layout;
+    uint32_t read_only_input_attachments;
+@@ -1215,11 +1258,11 @@ lower_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+    b->cursor = nir_before_instr(instr);
+    switch (instr->type) {
+    case nir_instr_type_tex:
+-      return lower_tex(b, nir_instr_as_tex(instr), params->dev, params->shader, params->layout,
++      return lower_tex(b, nir_instr_as_tex(instr), params->tc, params->shader, params->layout,
+                        params->read_only_input_attachments,
+                        params->dynamic_renderpass);
+    case nir_instr_type_intrinsic:
+-      return lower_intrinsic(b, nir_instr_as_intrinsic(instr), params->dev,
++      return lower_intrinsic(b, nir_instr_as_intrinsic(instr), params->tc,
+                              params->shader, params->layout,
+                              params->const_allocs);
+    default:
+@@ -1259,7 +1302,7 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
+    unsigned range;
+    bool use_load = false;
+    bool use_ldg_k =
+-      params->dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk;
++      params->tc->ir3->info->props.load_inline_uniforms_via_preamble_ldgk;
+ 
+    for (unsigned i = 0; i < const_state->num_inline_ubos; i++) {
+       if (const_state->ubos[i].base == binding.desc_set &&
+@@ -1505,7 +1548,7 @@ shader_uses_push_consts(nir_shader *shader)
+ }
+ 
+ static bool
+-tu_lower_io(nir_shader *shader, struct tu_device *dev,
++tu_lower_io(nir_shader *shader, struct tu_compiler *tc,
+             struct tu_shader *tu_shader,
+             const struct ir3_shader_key *ir3_key,
+             const struct tu_pipeline_layout *layout,
+@@ -1526,8 +1569,8 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+     */
+    if (shader->info.stage == MESA_SHADER_VERTEX) {
+       uint32_t num_driver_params =
+-         ir3_nir_scan_driver_consts(dev->compiler, shader, ir3_key);
+-      ir3_alloc_driver_params(const_allocs, &num_driver_params, dev->compiler,
++         ir3_nir_scan_driver_consts(tc->ir3, shader, ir3_key);
++      ir3_alloc_driver_params(const_allocs, &num_driver_params, tc->ir3,
+                               shader->info.stage);
+    }
+ 
+@@ -1535,7 +1578,7 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+    const_state->push_consts = (struct tu_push_constant_range) {
+       .lo_dwords = 0,
+       .dwords = layout->push_constant_size / 4,
+-      .type = tu_push_consts_type(layout, dev->compiler),
++      .type = tu_push_consts_type(layout, tc->ir3),
+    };
+ 
+    if (const_state->push_consts.type == IR3_PUSH_CONSTS_PER_STAGE) {
+@@ -1554,11 +1597,11 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+    if (const_state->push_consts.type != IR3_PUSH_CONSTS_SHARED) {
+       uint32_t offset_align_vec4 = 1;
+       if (const_state->push_consts.type == IR3_PUSH_CONSTS_PER_STAGE)
+-         offset_align_vec4 = dev->compiler->const_upload_unit;
++         offset_align_vec4 = tc->ir3->const_upload_unit;
+ 
+       unsigned push_consts_vec4 =
+          align(DIV_ROUND_UP(const_state->push_consts.dwords, 4),
+-               dev->compiler->const_upload_unit);
++               tc->ir3->const_upload_unit);
+ 
+       ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
+                       push_consts_vec4, offset_align_vec4);
+@@ -1581,10 +1624,10 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+    if (unknown_dynamic_offset) {
+       const_state->dynamic_offset_loc =
+          const_allocs->max_const_offset_vec4 * 4;
+-      assert(dev->physical_device->reserved_set_idx >= 0);
++      assert(tc->reserved_set_idx >= 0);
+       ir3_const_alloc(
+          const_allocs, IR3_CONST_ALLOC_DYN_DESCRIPTOR_OFFSET,
+-         DIV_ROUND_UP(dev->physical_device->reserved_set_idx, 4), 1);
++         DIV_ROUND_UP(tc->reserved_set_idx, 4), 1);
+    } else {
+       const_state->dynamic_offset_loc = UINT32_MAX;
+    }
+@@ -1594,7 +1637,7 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+     */
+    size_t ldgk_consts = 0;
+    bool use_ldg_k =
+-      dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk;
++      tc->ir3->info->props.load_inline_uniforms_via_preamble_ldgk;
+    for (unsigned set = 0; set < layout->num_sets; set++) {
+       const struct tu_descriptor_set_layout *desc_layout =
+          layout->set[set].layout;
+@@ -1630,7 +1673,7 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+             b == desc_layout->binding_count - 1;
+ 
+          if (push_address) {
+-            perf_debug(dev,
++            perf_debug(tc,
+                        "falling back to ldg for variable-sized inline "
+                        "uniform block");
+          }
+@@ -1648,25 +1691,25 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+             };
+ 
+          if (!use_ldg_k) {
+-            ldgk_consts += align(size_vec4, dev->compiler->const_upload_unit);
++            ldgk_consts += align(size_vec4, tc->ir3->const_upload_unit);
+          }
+       }
+    }
+ 
+    ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_INLINE_UNIFORM_ADDRS, ldgk_consts, 1);
+ 
+-   if (dev->physical_device->compiler_options.enable_ssbo_emulation ||
+-       (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
+-        !dev->compiler->info->props.has_resbase)) {
++   if (tc->options.enable_ssbo_emulation ||
++       (tc->options.enable_texel_buffer_emulation &&
++        !tc->ir3->info->props.has_resbase)) {
+       const_state->num_bindless_base_addresses = layout->num_sets;
+ 
+-      if (dev->physical_device->reserved_set_idx >= 0) {
++      if (tc->reserved_set_idx >= 0) {
+          const_state->num_bindless_base_addresses =
+             MAX2(layout->num_sets,
+-                 static_cast<unsigned>(dev->physical_device->reserved_set_idx) + 1);
++                 static_cast<unsigned>(tc->reserved_set_idx) + 1);
+       }
+ 
+-      if (!dev->compiler->info->props.load_shader_consts_via_preamble) {
++      if (!tc->ir3->info->props.load_shader_consts_via_preamble) {
+          ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_BINDLESS_BASE_ADDRS,
+                          DIV_ROUND_UP(const_state->num_bindless_base_addresses * 2, 4), 1);
+          const_state->bindless_base_const_offset_vec4 =
+@@ -1675,7 +1718,7 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
+    }
+ 
+    struct lower_instr_params params = {
+-      .dev = dev,
++      .tc = tc,
+       .shader = tu_shader,
+       .layout = layout,
+       .read_only_input_attachments = read_only_input_attachments,
+@@ -1849,7 +1892,7 @@ static bool
+ lower_ssbo_descriptor_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+                             void *cb_data)
+ {
+-   struct tu_device *dev = static_cast<struct tu_device *>(cb_data);
++   struct tu_compiler *tc = static_cast<struct tu_compiler *>(cb_data);
+ 
+    /* Descriptor index has to be adjusted in the following cases:
+     *  - isam loads, when the 16-bit descriptor cannot also be used for 32-bit
+@@ -1857,12 +1900,12 @@ lower_ssbo_descriptor_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+     *  - 8-bit SSBO loads and stores -- next-index descriptor is dedicated to
+     *    storage accesses of that size.
+     */
+-   if ((dev->physical_device->info->props.storage_16bit &&
+-        !dev->physical_device->info->props.has_isam_v &&
++   if ((tc->ir3->info->props.storage_16bit &&
++        !tc->ir3->info->props.has_isam_v &&
+         intrin->intrinsic == nir_intrinsic_load_ssbo &&
+         (nir_intrinsic_access(intrin) & ACCESS_CAN_REORDER) &&
+         intrin->def.bit_size > 16) ||
+-       (dev->physical_device->info->props.storage_8bit &&
++       (tc->ir3->info->props.storage_8bit &&
+         ((intrin->intrinsic == nir_intrinsic_load_ssbo && intrin->def.bit_size == 8) ||
+          (intrin->intrinsic == nir_intrinsic_store_ssbo && intrin->src[0].ssa->bit_size == 8)))) {
+       unsigned buffer_src;
+@@ -1895,17 +1938,17 @@ lower_ssbo_descriptor_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+ 
+ static bool
+ tu_nir_lower_ssbo_descriptor(nir_shader *shader,
+-                             struct tu_device *dev)
++                             struct tu_compiler *tc)
+ {
+    return nir_shader_intrinsics_pass(shader, lower_ssbo_descriptor_instr,
+                                      nir_metadata_control_flow,
+-                                     dev);
++                                     tc);
+ }
+ 
+ static nir_def *
+-build_ssbo_size(nir_builder *b, nir_def *desc, struct tu_device *dev, struct tu_shader *shader)
++build_ssbo_size(nir_builder *b, nir_def *desc, struct tu_compiler *tc, struct tu_shader *shader)
+ {
+-   nir_def *encoded_data = build_encoded_buffer_size(b, desc, dev, shader);
++   nir_def *encoded_data = build_encoded_buffer_size(b, desc, tc, shader);
+    nir_def *encoded_data_lo = nir_channel(b, encoded_data, 0);
+    nir_def *encoded_data_hi = nir_channel(b, encoded_data, 1);
+ 
+@@ -1916,7 +1959,7 @@ build_ssbo_size(nir_builder *b, nir_def *desc, struct tu_device *dev, struct tu_
+ }
+ 
+ struct lower_ssbo_address_size_state {
+-   struct tu_device *dev;
++   struct tu_compiler *tc;
+    struct tu_shader *shader;
+ };
+ 
+@@ -1935,7 +1978,7 @@ lower_ssbo_address_size(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+    if (intr->intrinsic == nir_intrinsic_load_ssbo_address) {
+-      nir_def *base = nir_pack_64_2x32(b, load_descriptor_dwords(b, nir_get_io_index_src(intr)->ssa, state->dev,
++      nir_def *base = nir_pack_64_2x32(b, load_descriptor_dwords(b, nir_get_io_index_src(intr)->ssa, state->tc,
+                                                                  state->shader, FDL6_EMULATED_SSBO_ADDR_DWORD, 2));
+       nir_def *offset = intr->src[1].ssa;
+ 
+@@ -1970,7 +2013,7 @@ lower_ssbo_address_size(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+          }
+       }
+    } else {
+-      nir_def *ssbo_size = build_ssbo_size(b, nir_get_io_index_src(intr)->ssa, state->dev, state->shader);
++      nir_def *ssbo_size = build_ssbo_size(b, nir_get_io_index_src(intr)->ssa, state->tc, state->shader);
+       nir_def_replace(&intr->def, ssbo_size);
+    }
+ 
+@@ -3219,7 +3262,7 @@ tu_upload_variant(struct tu_cs *cs,
+    return memory.iova;
+ }
+ 
+-static VkResult
++VkResult
+ tu_upload_shader(struct tu_device *dev,
+                  struct tu_shader *shader)
+ {
+@@ -3404,20 +3447,20 @@ const struct vk_pipeline_cache_object_ops tu_shader_ops = {
+ };
+ 
+ static struct tu_shader *
+-tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
++tu_shader_init(const VkAllocationCallbacks *alloc, const void *key_data,
++               size_t key_size)
+ {
+    VK_MULTIALLOC(ma);
+    VK_MULTIALLOC_DECL(&ma, struct tu_shader, shader, 1);
+    VK_MULTIALLOC_DECL_SIZE(&ma, char, obj_key_data, key_size);
+ 
+-   if (!vk_multialloc_zalloc(&ma, &dev->vk.alloc,
+-                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
++   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+       return NULL;
+ 
+    if (key_size > 0)
+       memcpy(obj_key_data, key_data, key_size);
+ 
+-   vk_pipeline_cache_object_init(&dev->vk, &shader->base,
++   vk_pipeline_cache_object_init(NULL, &shader->base,
+                                  &tu_shader_ops, obj_key_data, key_size);
+ 
+    shader->const_state.fdm_ubo.idx = -1;
+@@ -3463,27 +3506,21 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
+    }
+ }
+ 
+-static bool
+-tu_shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
++void
++tu_shader_write(struct tu_shader *shader, struct blob *blob)
+ {
+-   struct tu_shader *shader = container_of(object, struct tu_shader, base);
+-
+    ir3_blob_write writer { blob };
+    tu_shader_cache_process_blob(writer, shader);
+-
+-   return true;
+ }
+ 
+-static struct vk_pipeline_cache_object *
+-tu_shader_deserialize(struct vk_pipeline_cache *cache,
+-                      const void *key_data,
+-                      size_t key_size,
+-                      struct blob_reader *blob)
++struct tu_shader *
++tu_shader_read(struct tu_device *dev,
++               const void *key_data,
++               size_t key_size,
++               struct blob_reader *blob)
+ {
+-   struct tu_device *dev =
+-      container_of(cache->base.device, struct tu_device, vk);
+    struct tu_shader *shader =
+-      tu_shader_init(dev, key_data, key_size);
++      tu_shader_init(&dev->vk.alloc, key_data, key_size);
+ 
+    if (!shader)
+       return NULL;
+@@ -3491,17 +3528,37 @@ tu_shader_deserialize(struct vk_pipeline_cache *cache,
+    ir3_blob_read reader { blob, dev->compiler };
+    tu_shader_cache_process_blob(reader, shader);
+ 
+-   VkResult result = tu_upload_shader(dev, shader);
+-   if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
++   if (tu_upload_shader(dev, shader) != VK_SUCCESS) {
++      tu_shader_free(shader, &dev->vk.alloc);
+       return NULL;
+    }
+ 
+-   return &shader->base;
++   return shader;
++}
++
++static bool
++tu_shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
++{
++   tu_shader_write(container_of(object, struct tu_shader, base), blob);
++
++   return true;
++}
++
++static struct vk_pipeline_cache_object *
++tu_shader_deserialize(struct vk_pipeline_cache *cache,
++                      const void *key_data,
++                      size_t key_size,
++                      struct blob_reader *blob)
++{
++   struct tu_device *dev =
++      container_of(cache->base.device, struct tu_device, vk);
++   struct tu_shader *shader = tu_shader_read(dev, key_data, key_size, blob);
++
++   return shader ? &shader->base : NULL;
+ }
+ 
+ void
+-tu_lower_nir(struct tu_device *dev,
++tu_lower_nir(struct tu_compiler *tc,
+              nir_shader *nir,
+              const struct tu_shader_key *key,
+              const struct ir3_shader_key *ir3_key,
+@@ -3513,7 +3570,7 @@ tu_lower_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_opt_access, &access_options);
+ 
+    bool has_hw_multiview =
+-      dev->physical_device->info->props.has_hw_multiview;
++      tc->ir3->info->props.has_hw_multiview;
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       const nir_input_attachment_options att_options = {
+@@ -3579,7 +3636,7 @@ tu_lower_nir(struct tu_device *dev,
+ 
+    if (nir->info.stage == MESA_SHADER_VERTEX && key->multiview_mask) {
+       if (has_hw_multiview) {
+-         tu_nir_lower_multiview(nir, key->multiview_mask, dev, is_last_stage);
++         tu_nir_lower_multiview(nir, key->multiview_mask, tc, is_last_stage);
+       } else if (is_last_stage) {
+          /* SW multiview: the view index is passed as a driver param and
+           * each draw is duplicated per-view on the CPU side.  Add a
+@@ -3681,8 +3738,9 @@ tu_lower_nir(struct tu_device *dev,
+       lower_alpha_to_coverage(nir);
+ }
+ 
++/* The shader has no GPU memory until tu_upload_shader(). */
+ VkResult
+-tu_shader_create(struct tu_device *dev,
++tu_shader_create(struct tu_compiler *tc,
+                  struct tu_shader **shader_out,
+                  nir_shader *nir,
+                  const struct tu_shader_key *key,
+@@ -3693,7 +3751,7 @@ tu_shader_create(struct tu_device *dev,
+                  struct tu_pipeline_layout *layout,
+                  bool executable_info)
+ {
+-   struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
++   struct tu_shader *shader = tu_shader_init(tc->alloc, key_data, key_size);
+ 
+    if (!shader)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -3719,7 +3777,7 @@ tu_shader_create(struct tu_device *dev,
+    }
+ 
+    struct ir3_const_allocations const_allocs = {};
+-   NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
++   NIR_PASS(_, nir, tu_lower_io, tc, shader, ir3_key, layout,
+             key->read_only_input_attachments, key->dynamic_renderpass,
+             &const_allocs);
+ 
+@@ -3728,24 +3786,24 @@ tu_shader_create(struct tu_device *dev,
+    struct ir3_shader_nir_options nir_options;
+    init_ir3_nir_options(&nir_options, key);
+ 
+-   ir3_finalize_nir(dev->compiler, &nir_options, nir);
++   ir3_finalize_nir(tc->ir3, &nir_options, nir);
+ 
+    /* This has to happen after finalizing, so that we know the final bitsize
+     * after vectorizing.
+     */
+-   NIR_PASS(_, nir, tu_nir_lower_ssbo_descriptor, dev);
++   NIR_PASS(_, nir, tu_nir_lower_ssbo_descriptor, tc);
+ 
+-   if (dev->physical_device->compiler_options.enable_ssbo_emulation) {
++   if (tc->options.enable_ssbo_emulation) {
+       nir_lower_ssbo_options options = {
+          .native_offset = true,
+-         .min_ssbo_size = dev->compiler->info->props.max_storage_buffer_range_bytes,
++         .min_ssbo_size = tc->ir3->info->props.max_storage_buffer_range_bytes,
+          .bounds_check = true,
+       };
+ 
+       NIR_PASS(_, nir, nir_lower_ssbo, &options);
+ 
+       struct lower_ssbo_address_size_state lower_ssbo_state = {
+-         .dev = dev,
++         .tc = tc,
+          .shader = shader,
+       };
+       NIR_PASS(_, nir, tu_nir_lower_ssbo_address_size, &lower_ssbo_state);
+@@ -3762,7 +3820,7 @@ tu_shader_create(struct tu_device *dev,
+    };
+ 
+    struct ir3_shader *ir3_shader =
+-      ir3_shader_from_nir(dev->compiler, nir, &options);
++      ir3_shader_from_nir(tc->ir3, nir, &options);
+ 
+    shader->variant =
+       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+@@ -3830,7 +3888,7 @@ tu_shader_create(struct tu_device *dev,
+        * TODO: Use a patchpoint to only disable LRZ for scaled bins. On a7xx
+        * we use GRAS_SC_BIN_CNTL::FORCE_LRZ_DIS instead.
+        */
+-      if (key->fragment_density_map && dev->physical_device->info->chip < 7)
++      if (key->fragment_density_map && tc->ir3->info->chip < 7)
+          shader->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
+       if (!fs->fs.early_fragment_tests &&
+           (fs->no_earlyz || fs->writes_stencilref)) {
+@@ -3842,12 +3900,6 @@ tu_shader_create(struct tu_device *dev,
+       break;
+    }
+ 
+-   VkResult result = tu_upload_shader(dev, shader);
+-   if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
+-      return result;
+-   }
+-
+    *shader_out = shader;
+    return VK_SUCCESS;
+ }
+@@ -3862,7 +3914,7 @@ link_opts(nir_shader *shader, void *data)
+ }
+ 
+ static void
+-tu_link_shaders(struct tu_device *dev,
++tu_link_shaders(struct tu_compiler *tc,
+                 nir_shader **shaders,
+                 unsigned shaders_count)
+ {
+@@ -3878,7 +3930,7 @@ tu_link_shaders(struct tu_device *dev,
+    }
+ 
+    nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
+-                         UINT32_MAX, link_opts, dev->compiler, NULL);
++                         UINT32_MAX, link_opts, tc->ir3, NULL);
+ 
+    /* We have to make sure nir_recompute_io_bases is called at least once so
+     * that num_inputs/num_outputs is correctly set for all shaders.
+@@ -3910,43 +3962,22 @@ tu6_get_tessmode(const struct nir_shader *shader)
+    }
+ }
+ 
++/* Compile stages that are linked together, or a compute shader. The NIR is
++ * consumed. On failure the caller frees what is in shaders and nir_out.
++ */
+ VkResult
+-tu_compile_shaders(struct tu_device *device,
+-                   VkPipelineCreateFlags2KHR pipeline_flags,
+-                   const VkPipelineShaderStageCreateInfo **stage_infos,
+-                   nir_shader **nir,
+-                   const struct tu_shader_key *keys,
+-                   struct tu_pipeline_layout *layout,
+-                   const unsigned char *pipeline_blake3,
+-                   struct tu_shader **shaders,
+-                   char **nir_initial_disasm,
+-                   void *nir_initial_disasm_mem_ctx,
+-                   nir_shader **nir_out,
+-                   VkPipelineCreationFeedback *stage_feedbacks)
++tu_compile_nir(struct tu_compiler *tc,
++               nir_shader **nir,
++               const struct tu_shader_key *keys,
++               struct tu_pipeline_layout *layout,
++               const unsigned char *pipeline_blake3,
++               bool executable_info,
++               struct tu_shader **shaders,
++               nir_shader **nir_out,
++               VkPipelineCreationFeedback *stage_feedbacks)
+ {
+    struct ir3_shader_key ir3_key = {};
+    struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+-   VkResult result = VK_SUCCESS;
+-   void *mem_ctx = ralloc_context(NULL);
+-
+-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+-        stage = static_cast<mesa_shader_stage>(stage + 1)) {
+-      const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
+-      if (!stage_info)
+-         continue;
+-
+-      int64_t stage_start = os_time_get_nano();
+-
+-      nir[stage] = tu_spirv_to_nir(device, mem_ctx, pipeline_flags,
+-                                   stage_info, &keys[stage], stage);
+-      if (!nir[stage]) {
+-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+-         goto fail;
+-      }
+-
+-      stage_feedbacks[stage].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+-      stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+-   }
+ 
+    if (nir[MESA_SHADER_GEOMETRY])
+       ir3_key.has_gs = true;
+@@ -3956,7 +3987,7 @@ tu_compile_shaders(struct tu_device *device,
+     * param.  Flag the ir3 key so the compiler makes load_view_index read that
+     * driver param instead of the HW SYSTEM_VALUE_VIEW_INDEX sysval.
+     */
+-   if (!device->physical_device->info->props.has_hw_multiview) {
++   if (!tc->ir3->info->props.has_hw_multiview) {
+       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+            stage < MESA_SHADER_STAGES;
+            stage = static_cast<mesa_shader_stage>(stage + 1)) {
+@@ -3967,18 +3998,6 @@ tu_compile_shaders(struct tu_device *device,
+       }
+    }
+ 
+-   if (nir_initial_disasm) {
+-      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+-           stage < MESA_SHADER_STAGES;
+-           stage = static_cast<mesa_shader_stage>(stage + 1)) {
+-      if (!nir[stage])
+-         continue;
+-
+-      nir_initial_disasm[stage] =
+-         nir_shader_as_str(nir[stage], nir_initial_disasm_mem_ctx);
+-      }
+-   }
+-
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+       if (!nir[stage])
+@@ -3986,12 +4005,13 @@ tu_compile_shaders(struct tu_device *device,
+ 
+       int64_t stage_start = os_time_get_nano();
+ 
+-      tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key, &info[stage]);
++      tu_lower_nir(tc, nir[stage], &keys[stage], &ir3_key, &info[stage]);
+ 
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+    }
+ 
+-   tu_link_shaders(device, nir, MESA_SHADER_STAGES);
++   if (!nir[MESA_SHADER_COMPUTE])
++      tu_link_shaders(tc, nir, MESA_SHADER_STAGES);
+ 
+    if (nir_out) {
+       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+@@ -4060,19 +4080,97 @@ tu_compile_shaders(struct tu_device *device,
+ 
+       int64_t stage_start = os_time_get_nano();
+ 
+-      unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
+-      memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
++      unsigned char shader_blake3[BLAKE3_KEY_LEN + 1] = {};
++      if (pipeline_blake3)
++         memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
+       shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
+ 
+-      result = tu_shader_create(device,
+-                                &shaders[stage], nir[stage], &keys[stage],
+-                                &info[stage],
+-                                &ir3_key, shader_blake3, sizeof(shader_blake3),
+-                                layout, !!nir_initial_disasm);
+-      if (result != VK_SUCCESS) {
++      VkResult result =
++         tu_shader_create(tc, &shaders[stage], nir[stage], &keys[stage],
++                          &info[stage], &ir3_key,
++                          shader_blake3, sizeof(shader_blake3),
++                          layout, executable_info);
++      if (result != VK_SUCCESS)
++         return result;
++
++      stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
++   }
++
++   return VK_SUCCESS;
++}
++
++VkResult
++tu_compile_shaders(struct tu_device *device,
++                   VkPipelineCreateFlags2KHR pipeline_flags,
++                   const VkPipelineShaderStageCreateInfo **stage_infos,
++                   nir_shader **nir,
++                   const struct tu_shader_key *keys,
++                   struct tu_pipeline_layout *layout,
++                   const unsigned char *pipeline_blake3,
++                   struct tu_shader **shaders,
++                   char **nir_initial_disasm,
++                   void *nir_initial_disasm_mem_ctx,
++                   nir_shader **nir_out,
++                   VkPipelineCreationFeedback *stage_feedbacks)
++{
++   VkResult result = VK_SUCCESS;
++   uint32_t cached_stages = 0;
++   void *mem_ctx = ralloc_context(NULL);
++
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
++      if (!stage_info)
++         continue;
++
++      int64_t stage_start = os_time_get_nano();
++
++      nir[stage] = tu_spirv_to_nir(device, mem_ctx, pipeline_flags,
++                                   stage_info, &keys[stage]);
++      if (!nir[stage]) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+          goto fail;
+       }
+ 
++      stage_feedbacks[stage].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++      stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
++   }
++
++   if (nir_initial_disasm) {
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
++           stage < MESA_SHADER_STAGES;
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (!nir[stage])
++         continue;
++
++      nir_initial_disasm[stage] =
++         nir_shader_as_str(nir[stage], nir_initial_disasm_mem_ctx);
++      }
++   }
++
++   /* Stages that hit the pipeline cache are here already, uploaded. */
++   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
++      if (shaders[stage])
++         cached_stages |= BITFIELD_BIT(stage);
++   }
++
++   result = tu_compile_nir(&device->shader_compiler, nir, keys, layout,
++                           pipeline_blake3, !!nir_initial_disasm, shaders,
++                           nir_out, stage_feedbacks);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (!nir[stage] || (cached_stages & BITFIELD_BIT(stage)))
++         continue;
++
++      int64_t stage_start = os_time_get_nano();
++
++      result = tu_upload_shader(device, shaders[stage]);
++      if (result != VK_SUCCESS)
++         goto fail;
++
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+    }
+ 
+@@ -4101,10 +4199,10 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
+                             bool allow_varying_subgroup_size,
+                             bool require_full_subgroups,
+                             const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_info,
+-                            struct tu_device *dev)
++                            struct tu_compiler *tc)
+ {
+    enum ir3_wavesize_option api_wavesize, real_wavesize;
+-   if (!dev->physical_device->expose_double_threadsize) {
++   if (!tc->double_threadsize) {
+       api_wavesize = IR3_SINGLE_ONLY;
+       real_wavesize = IR3_SINGLE_ONLY;
+    } else {
+@@ -4112,10 +4210,10 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
+          api_wavesize = real_wavesize = IR3_SINGLE_OR_DOUBLE;
+       } else {
+          if (subgroup_info) {
+-            if (subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base) {
++            if (subgroup_info->requiredSubgroupSize == tc->ir3->info->threadsize_base) {
+                api_wavesize = IR3_SINGLE_ONLY;
+             } else {
+-               assert(subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base * 2);
++               assert(subgroup_info->requiredSubgroupSize == tc->ir3->info->threadsize_base * 2);
+                api_wavesize = IR3_DOUBLE_ONLY;
+             }
+          } else {
+@@ -4151,7 +4249,7 @@ tu_empty_shader_create(struct tu_device *dev,
+                        struct tu_shader **shader_out,
+                        mesa_shader_stage stage)
+ {
+-   struct tu_shader *shader = tu_shader_init(dev, NULL, 0);
++   struct tu_shader *shader = tu_shader_init(&dev->vk.alloc, NULL, 0);
+ 
+    if (!shader)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -4193,7 +4291,7 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+    fs_b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_options,
+                                          "noop_fs");
+ 
+-   *shader = tu_shader_init(dev, NULL, 0);
++   *shader = tu_shader_init(&dev->vk.alloc, NULL, 0);
+    if (!*shader)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+@@ -4260,6 +4358,18 @@ tu_destroy_empty_shaders(struct tu_device *dev)
+    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs_fdm->base);
+ }
+ 
++/* For a shader that was never uploaded. */
++void
++tu_shader_free(struct tu_shader *shader, const VkAllocationCallbacks *alloc)
++{
++   if (shader->variant)
++      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
++   if (shader->safe_const_variant)
++      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->safe_const_variant));
++
++   vk_free(alloc, shader);
++}
++
+ void
+ tu_shader_destroy(struct tu_device *dev,
+                   struct tu_shader *shader)
+@@ -4274,10 +4384,5 @@ tu_shader_destroy(struct tu_device *dev,
+    if (shader->pvtmem_bo)
+       tu_bo_finish(dev, shader->pvtmem_bo);
+ 
+-   if (shader->variant)
+-      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
+-   if (shader->safe_const_variant)
+-      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->safe_const_variant));
+-
+-   vk_free(&dev->vk.alloc, shader);
++   tu_shader_free(shader, &dev->vk.alloc);
+ }
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index 168dba6..c524ae6 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -12,6 +12,7 @@
+ 
+ #include "tu_common.h"
+ 
++#include "tu_compiler.h"
+ #include "tu_cs.h"
+ #include "tu_descriptor_set.h"
+ #include "tu_suballoc.h"
+@@ -159,11 +160,8 @@ struct tu_shader_info {
+ 
+ extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
+ 
+-void
+-tu_destroy_softfloat(struct tu_device *device);
+-
+ bool
+-tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_device *dev,
++tu_nir_lower_multiview(nir_shader *nir, uint32_t mask, struct tu_compiler *tc,
+                        bool last_stage);
+ 
+ bool
+@@ -178,13 +176,16 @@ tu_nir_lower_ray_queries(nir_shader *nir);
+ bool
+ tu_nir_lower_demote_samples(nir_shader *nir);
+ 
++void
++tu_preprocess_nir(struct tu_compiler *tc, nir_shader *nir,
++                  const struct tu_shader_key *key);
++
+ nir_shader *
+ tu_spirv_to_nir(struct tu_device *dev,
+                 void *mem_ctx,
+                 VkPipelineCreateFlags2KHR pipeline_flags,
+                 const VkPipelineShaderStageCreateInfo *stage_info,
+-                const struct tu_shader_key *key,
+-                mesa_shader_stage stage);
++                const struct tu_shader_key *key);
+ 
+ template <chip CHIP>
+ void
+@@ -223,14 +224,14 @@ void
+ tu6_emit_fs(struct tu_cs *cs, const struct ir3_shader_variant *fs);
+ 
+ void
+-tu_lower_nir(struct tu_device *dev,
++tu_lower_nir(struct tu_compiler *tc,
+              nir_shader *nir,
+              const struct tu_shader_key *key,
+              const struct ir3_shader_key *ir3_key,
+              struct tu_shader_info *info);
+ 
+ VkResult
+-tu_shader_create(struct tu_device *dev,
++tu_shader_create(struct tu_compiler *tc,
+                  struct tu_shader **shader_out,
+                  nir_shader *nir,
+                  const struct tu_shader_key *key,
+@@ -246,12 +247,36 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
+                             bool allow_varying_subgroup_size,
+                             bool require_full_subgroups,
+                             const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_info,
+-                            struct tu_device *dev);
++                            struct tu_compiler *tc);
+ 
+ void
+ tu_shader_key_robustness(struct tu_shader_key *key,
+                          const struct vk_pipeline_robustness_state *rs);
+ 
++VkResult
++tu_compile_nir(struct tu_compiler *tc,
++               nir_shader **nir,
++               const struct tu_shader_key *keys,
++               struct tu_pipeline_layout *layout,
++               const unsigned char *pipeline_blake3,
++               bool executable_info,
++               struct tu_shader **shaders,
++               nir_shader **nir_out,
++               VkPipelineCreationFeedback *stage_feedbacks);
++
++VkResult
++tu_upload_shader(struct tu_device *dev,
++                 struct tu_shader *shader);
++
++void
++tu_shader_write(struct tu_shader *shader, struct blob *blob);
++
++struct tu_shader *
++tu_shader_read(struct tu_device *dev,
++               const void *key_data,
++               size_t key_size,
++               struct blob_reader *blob);
++
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -272,6 +297,9 @@ tu_init_empty_shaders(struct tu_device *device);
+ void
+ tu_destroy_empty_shaders(struct tu_device *device);
+ 
++void
++tu_shader_free(struct tu_shader *shader, const VkAllocationCallbacks *alloc);
++
+ void
+ tu_shader_destroy(struct tu_device *dev,
+                   struct tu_shader *shader);

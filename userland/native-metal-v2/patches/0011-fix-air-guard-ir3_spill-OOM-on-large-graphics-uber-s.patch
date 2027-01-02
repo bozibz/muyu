@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 01:57:00 +0800
+Subject: [PATCH 11/21] fix(air): guard ir3_spill OOM on large graphics
+ uber-shaders
+
+Mesa ir3_spill::compute_next_distance() allocates 2 * sizeof(unsigned) *
+block_count * definitions_count (~8 B/pair). On large graphics shaders
+above kIr3PostFinalizeBlockDefLimit (16M pairs = 128 MiB), such as
+QuartzCore variants compiled by com.apple.WebKit.GPU, entering ir3_spill
+allocates ~2.0 GiB RSS and triggers an infinite jetsam respawn loop.
+
+Disable has_pvtmem on stack-local compiler copies (covering all retry
+paths) when a shader exceeds 16M block*def pairs:
+- Non-spilling shaders compile identically.
+- Spilling W128 shaders retry IR3_SINGLE_ONLY (W64, 2x regs/thread).
+- Shaders that still cannot fit fail cleanly instead of OOM-looping.
+---
+ cpp/air-to-nir/src/ir3_pipeline.cpp | 57 +++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index e761198..252a063 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -11650,6 +11650,31 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
+ 
++    // Guard ir3_spill::compute_next_distance() against multi-GiB allocations on large graphics
++    // uber-shaders (e.g. WebKit.GPU QuartzCore variants). Disabling has_pvtmem on stack-local
++    // compiler copies covers every retry path below, leaves non-spilling shaders identical,
++    // retries IR3_SINGLE_ONLY when register pressure spills under W128, and fails cleanly instead
++    // of OOM-looping inside ir3_spill.
++    struct ir3_compiler no_spill_compiler{};
++    struct ir3_compiler no_spill_safe_compiler{};
++    bool no_spill_guard_active = false;
++    {
++        std::string no_spill_reason;
++        if (compiler->has_pvtmem &&
++            exceeds_ir3_spill_matrix_budget(nir, kIr3PostFinalizeBlockDefLimit,
++                                            "no-spill-guard", no_spill_reason)) {
++            no_spill_compiler = *compiler;
++            no_spill_compiler.has_pvtmem = false;
++            compiler = &no_spill_compiler;
++            if (safe_compiler && safe_compiler->has_pvtmem) {
++                no_spill_safe_compiler = *safe_compiler;
++                no_spill_safe_compiler.has_pvtmem = false;
++                safe_compiler = &no_spill_safe_compiler;
++            }
++            no_spill_guard_active = true;
++        }
++    }
++
+     // ir3_shader_from_nir takes ownership of `nir`!
+     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+     if (!shader) {
+@@ -11670,9 +11695,35 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
+     struct ir3_shader_key key{};
+     key.safe_constlen = opts.safe_constlen ? 1u : 0u;
++    struct ir3_shader_options final_sh_opts = sh_opts;
+     struct ir3_shader_variant *v =
+         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
++    if ((!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) &&
++        no_spill_guard_active && spill_retry_nir != nullptr) {
++        struct ir3_shader_options single_opts = sh_opts;
++        single_opts.api_wavesize = IR3_SINGLE_ONLY;
++        single_opts.real_wavesize = IR3_SINGLE_ONLY;
++        struct ir3_shader *s_single = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
++        spill_retry_nir = nullptr;
++        if (s_single) {
++            struct ir3_shader_variant *v_single =
++                ir3_shader_get_variant(s_single, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
++            if (v_single && v_single->bin && v_single->info.size > 0 && v_single->info.sizedwords > 0) {
++                ir3_shader_destroy(shader);
++                shader = s_single;
++                v = v_single;
++                final_sh_opts = single_opts;
++            } else {
++                ir3_shader_destroy(s_single);
++            }
++        }
++    }
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
++        if (no_spill_guard_active) {
++            std::fprintf(stderr,
++                         "[NM-AIR] NO-SPILL-GUARD rejected fn=%s stage=%d (avoided >128MiB ir3_spill OOM)\n",
++                         entry.func_name.c_str(), static_cast<int>(entry.stage));
++        }
+         ir3_shader_destroy(shader);
+         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
+         if (pre_licm_nir) ralloc_free(pre_licm_nir);
+@@ -11683,11 +11734,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+         if (safe_delay_nir) ralloc_free(safe_delay_nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
++        res.error_detail = no_spill_guard_active
++            ? "ir3_shader_get_variant exceeded register limit under no-spill OOM guard"
++            : "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+         return res;
+     }
+-
+-    struct ir3_shader_options final_sh_opts = sh_opts;
+     if (spill_retry_nir) {
+         if (v->info.double_threadsize && v->pvtmem_size > 0u) {
+             struct ir3_shader_options single_opts = sh_opts;

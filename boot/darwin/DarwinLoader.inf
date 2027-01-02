@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Linked into UniXNU.efi through the platform DSC (NULL library class).
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = DarwinLoaderLib
+  FILE_GUID      = 5ba7f7fa-e140-40a6-a07b-50ea138b0768
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = NULL|UEFI_APPLICATION
+  CONSTRUCTOR    = DarwinLoaderConstructor
+  DESTRUCTOR     = DarwinLoaderDestructor
+
+[Sources]
+  DarwinLoader.c
+  DarwinBundle.c
+  muyu/MuyuCore.c
+  muyu/MuyuMemoryFdt.c
+  muyu/MuyuMemoryHandoff.c
+  Entry.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  MsCorePkg/MsCorePkg.dec
+  MsGraphicsPkg/MsGraphicsPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  UniXNUPkg/UniXNUPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  HobLib
+  IoLib
+  MemoryAllocationLib
+  MemoryMapHelperLib
+  PcdLib
+  PrintLib
+  UefiBootServicesTableLib
+
+[Guids]
+  gSiliciumEntryArgHobGuid
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gUniXNULoaderProtocolGuid
+
+[FixedPcd]
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth

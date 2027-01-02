@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Optional LaunchDaemon keeping the tablet USB-NCM link-local IP (169.254.77.2/24) configured. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.muyu.ncm</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/muyu-lab/setup-ncm-tablet.sh</string>
+        <string>--ip</string>
+        <string>169.254.77.2</string>
+        <string>--netmask</string>
+        <string>255.255.255.0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/muyu-lab/ncm.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/muyu-lab/ncm.err.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 15:47:49 +0800
+Subject: [PATCH] vm: build the footprint_suspend sysctls only in DEBUG kernels
+
+The speech synthesis audio unit writes vm.footprint_suspend at every
+load. A release kernel has no such sysctl; the DEVELOPMENT kernel built
+here registers it, refuses the write and logs it each time. Register
+vm.footprint_suspend and vm.footprint_suspend_allowed only in DEBUG
+kernels, as a release kernel has neither.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 904cddd..0961ea4 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -3405,7 +3405,7 @@ SYSCTL_UINT(_vm, OID_AUTO, upl_pages_tainted, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_p
+ extern uint32_t vm_page_iopl_tainted;
+ SYSCTL_UINT(_vm, OID_AUTO, iopl_pages_tainted, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_iopl_tainted, 0, "");
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && DEBUG
+ extern int vm_footprint_suspend_allowed;
+ SYSCTL_INT(_vm, OID_AUTO, footprint_suspend_allowed, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_footprint_suspend_allowed, 0, "");
+ 
+@@ -3442,7 +3442,7 @@ sysctl_vm_footprint_suspend SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_vm, OID_AUTO, footprint_suspend,
+     CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+     0, 0, &sysctl_vm_footprint_suspend, "I", "");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && DEBUG */
+ 
+ extern uint64_t vm_map_corpse_footprint_count;
+ extern uint64_t vm_map_corpse_footprint_size_avg;

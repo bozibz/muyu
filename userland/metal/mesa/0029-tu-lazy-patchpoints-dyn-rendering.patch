@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <noreply@example.invalid>
+Date: Sun, 27 Dec 2026 10:29:00 +0800
+Subject: [PATCH] tu: Drop eager patchpoints_ctx allocation in tu_CmdBeginRendering
+
+Patch 0028 made _tu_create_fdm_bin_patchpoint() allocate cmd->patchpoints_ctx
+lazily on demand, but tu_CmdBeginRendering (dynamic rendering path used by
+Metal/WindowServer) still eagerly allocated a ralloc_context(NULL) on every pass.
+
+SPDX-License-Identifier: MIT
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 3 ---
+ 1 file changed, 3 deletions(-)
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7810,9 +7810,6 @@
+                              &cmd->state.vk_mv,
+                              cmd->state.pass, cmd->state.subpass);
+ 
+-   if (!cmd->patchpoints_ctx)
+-      cmd->patchpoints_ctx = ralloc_context(NULL);
+-
+    if (!resuming) {
+       tu_emit_subpass_begin<CHIP>(cmd);
+    } else {

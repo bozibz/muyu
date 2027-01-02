@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:01:18 +0800
+Subject: [PATCH] tu: Recover from failed allocations
+
+- A command stream that failed left its cursor in the fail sink: another
+  stream took entries from there, and a reset kept recording into it.
+- The private memory and visibility stream BOs were freed before their
+  replacements were allocated, and stayed in the device when that failed.
+- A submission that found no memory for the visibility stream returned with
+  the submit mutex held, and the next one waited for it forever.
+- Autotune's entry for a render pass and the tessellation BO were used even
+  when they had not been allocated. The former fails the command buffer now,
+  the latter the pipeline.
+- Assertions about a stream's cursor did not know of the fail sink.
+
+The first is after HuJK.
+Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_autotune.cc   | 20 +++++++++----------
+ src/freedreno/vulkan/tu_autotune.h    |  2 +-
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 10 +++++-----
+ src/freedreno/vulkan/tu_cs.cc         | 11 +++++++++++
+ src/freedreno/vulkan/tu_cs.h          |  2 ++
+ src/freedreno/vulkan/tu_pipeline.cc   | 28 ++++++++++++++++++++-------
+ src/freedreno/vulkan/tu_queue.cc      | 25 +++++++++++++++++++-----
+ src/freedreno/vulkan/tu_shader.cc     |  2 ++
+ 8 files changed, 71 insertions(+), 29 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index cc70df2..b54425a 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -389,7 +389,8 @@ tu_autotune::submission_entry::try_get_cs(uint32_t new_fence)
+    tu_cs_begin(&fence_cs);
+    TU_CALLX(device, write_fence_cs)(device, &fence_cs, new_fence);
+    tu_cs_end(&fence_cs);
+-   assert(fence_cs.entry_count == 1); /* We expect the initial allocation to be large enough. */
++   /* We expect the initial allocation to be large enough. Without it a later submission's fence tells of this one. */
++   assert(fence_cs.entry_count == 1 || fence_cs.status != VK_SUCCESS);
+    fence = new_fence;
+ 
+    return &fence_cs;
+@@ -545,7 +546,7 @@ struct tu_autotune::rp_entry {
+    rp_entry(rp_entry &&) = delete;
+    rp_entry &operator=(rp_entry &&) = delete;
+ 
+-   void allocate(bool sysmem, uint32_t tile_count)
++   VkResult allocate(bool sysmem, uint32_t tile_count)
+    {
+       this->sysmem = sysmem;
+       this->tile_count = tile_count;
+@@ -555,11 +556,12 @@ struct tu_autotune::rp_entry {
+       VkResult result = tu_suballoc_bo_alloc(&bo, &device->autotune->suballoc, total_size, alignof(rp_gpu_data));
+       if (result != VK_SUCCESS) {
+          mesa_loge("Failed to allocate BO for autotune rp_entry: %u", result);
+-         return;
++         return result;
+       }
+ 
+       map = static_cast<uint8_t *>(tu_suballoc_bo_map(&bo));
+       memset(map, 0, total_size);
++      return VK_SUCCESS;
+    }
+ 
+    rp_gpu_data &get_gpu_data()
+@@ -692,21 +694,18 @@ struct tu_autotune::rp_entry {
+ 
+    void emit_binning_start(struct tu_cs *cs)
+    {
+-      assert(map && bo.iova);
+       if (config.test(metric_flag::TS))
+          emit_metric_timestamp(cs, bo.iova + offsetof(rp_gpu_data, ts_binning_start));
+    }
+ 
+    void emit_binning_end(struct tu_cs *cs)
+    {
+-      assert(map && bo.iova);
+       if (config.test(metric_flag::TS))
+          emit_metric_timestamp(cs, bo.iova + offsetof(rp_gpu_data, ts_binning_end));
+    }
+ 
+    void emit_rp_start(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    {
+-      assert(map && bo.iova);
+       uint64_t bo_iova = bo.iova;
+       if (config.test(metric_flag::SAMPLES)) {
+          if (samples_per_tile())
+@@ -721,7 +720,6 @@ struct tu_autotune::rp_entry {
+ 
+    void emit_rp_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    {
+-      assert(map && bo.iova);
+       uint64_t bo_iova = bo.iova;
+       if (config.test(metric_flag::SAMPLES) && !samples_per_tile())
+          emit_metric_samples_end(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start),
+@@ -733,7 +731,6 @@ struct tu_autotune::rp_entry {
+ 
+    void emit_tile_start(struct tu_cmd_buffer *cmd, struct tu_cs *cs, uint32_t tile_index)
+    {
+-      assert(map && bo.iova);
+       assert(!sysmem);
+       assert(tile_index < tile_count);
+       if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+@@ -745,7 +742,6 @@ struct tu_autotune::rp_entry {
+ 
+    void emit_tile_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs, uint32_t tile_index)
+    {
+-      assert(map && bo.iova);
+       assert(!sysmem);
+       assert(tile_index < tile_count);
+       if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+@@ -2096,7 +2092,7 @@ tu_autotune::write_preempt_counters_to_iova(struct tu_cs *cs,
+ /** RP-level CS emissions **/
+ 
+ void
+-tu_autotune::init_renderpass(rp_ctx_t rp_ctx, bool sysmem, uint32_t tile_count)
++tu_autotune::init_renderpass(struct tu_cs *cs, rp_ctx_t rp_ctx, bool sysmem, uint32_t tile_count)
+ {
+    if (!rp_ctx)
+       return;
+@@ -2104,7 +2100,9 @@ tu_autotune::init_renderpass(rp_ctx_t rp_ctx, bool sysmem, uint32_t tile_count)
+    assert(sysmem || tile_count > 0);
+    assert(!sysmem || tile_count == 0);
+ 
+-   rp_ctx->allocate(sysmem, tile_count);
++   VkResult result = rp_ctx->allocate(sysmem, tile_count);
++   if (result != VK_SUCCESS)
++      tu_cs_fail(cs, result);
+ }
+ 
+ void
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 15a1901..93a8f2a 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -337,7 +337,7 @@ struct tu_autotune {
+    /* Allocates the BO for this render pass. Must be called before any GPU
+     * emission (begin_renderpass, begin_binning).
+     */
+-   void init_renderpass(rp_ctx_t rp_ctx, bool sysmem, uint32_t tile_count);
++   void init_renderpass(struct tu_cs *cs, rp_ctx_t rp_ctx, bool sysmem, uint32_t tile_count);
+ 
+    void begin_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx);
+    void end_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 7b99ef0..b555b39 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3166,7 +3166,7 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+ 
+    tu_cs_emit_regs(&cs, A6XX_SP_PS_TSIZE(subpass->input_count * 2));
+ 
+-   assert(cs.cur == cs.end); /* validate draw state size */
++   assert(cs.status != VK_SUCCESS || cs.cur == cs.end); /* validate draw state size */
+ 
+    return ds;
+ }
+@@ -3561,7 +3561,7 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       tu_cs_emit_regs(cs, RB_BIN_FOVEAT(CHIP));
+    }
+ 
+-   cmd->device->autotune->init_renderpass(rp_ctx, true, 0);
++   cmd->device->autotune->init_renderpass(cs, rp_ctx, true, 0);
+    cmd->device->autotune->begin_renderpass(cmd, cs, rp_ctx);
+ 
+    tu_cs_sanity_check(cs);
+@@ -3773,7 +3773,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    bool use_binning = use_hw_binning(cmd);
+    uint32_t tile_count = vsc->tile_count.width * vsc->tile_count.height;
+ 
+-   cmd->device->autotune->init_renderpass(rp_ctx, false, tile_count);
++   cmd->device->autotune->init_renderpass(cs, rp_ctx, false, tile_count);
+ 
+    /* User flushes should always be executed on BR. */
+    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
+@@ -5020,7 +5020,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+    ));
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+-      assert(cs->cur == cs->end); /* validate draw state size */
++      assert(cs->status != VK_SUCCESS || cs->cur == cs->end); /* validate draw state size */
+       /* note: this also avoids emitting draw states before renderpass clears,
+        * which may use the 3D clear path (for MSAA cases)
+        */
+@@ -9478,7 +9478,7 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
+        */
+       tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(CHIP,
+          .vs_state = true));
+-      assert(cs.cur == cs.end);
++      assert(cs.status != VK_SUCCESS || cs.cur == cs.end);
+    } else {
+       cmd->state.vs_params = (struct tu_draw_state) {};
+    }
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index 57508f8..0387c7c 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -275,6 +275,12 @@ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target)
+    assert(cs->mode == TU_CS_MODE_GROW);
+    assert(target->mode == TU_CS_MODE_GROW);
+ 
++   /* A failed stream's cursor is in the fail sink, not in its own BO. */
++   if (cs->status == VK_SUCCESS && target->status != VK_SUCCESS)
++      tu_cs_fail(cs, target->status);
++   if (cs->status != VK_SUCCESS)
++      return cs->status;
++
+    if (!tu_cs_is_empty(cs))
+       tu_cs_add_entry(cs);
+ 
+@@ -548,6 +554,11 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ void
+ tu_cs_reset(struct tu_cs *cs)
+ {
++   if (cs->status != VK_SUCCESS) {
++      /* Out of the fail sink; tu_cs_set_writeable() did nothing since. */
++      cs->start = cs->cur = cs->reserved_end = cs->end = NULL;
++      cs->writeable = false;
++   }
+    cs->status = VK_SUCCESS;
+ 
+    if (cs->mode == TU_CS_MODE_EXTERNAL) {
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 4c1bef2..ba67725 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -403,6 +403,8 @@ tu_cs_get_call_size(const struct tu_cs *cs)
+ static inline void
+ tu_cs_sanity_check(const struct tu_cs *cs)
+ {
++   if (cs->status != VK_SUCCESS)
++      return; /* its cursor is in the fail sink */
+    assert(cs->start <= cs->cur);
+    assert(cs->cur <= cs->reserved_end);
+    assert(cs->reserved_end <= cs->end);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 13c10c6..f655df7 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1180,22 +1180,33 @@ tu6_emit_vs_params(struct tu_cs *cs,
+                   ARRAY_SIZE(vs_params), vs_params);
+ }
+ 
++/* Create the shared tess factor BO the first time tess is used on the device. */
+ template <chip CHIP>
+-static void
+-tu_get_tess_iova(struct tu_device *dev,
+-                 uint64_t *tess_factor_iova,
+-                 uint64_t *tess_param_iova)
++static VkResult
++tu_init_tess_bo(struct tu_device *dev)
+ {
+-   /* Create the shared tess factor BO the first time tess is used on the device. */
++   VkResult result = VK_SUCCESS;
++
+    if (!dev->tess_bo) {
+       mtx_lock(&dev->mutex);
+       if (!dev->tess_bo) {
+-         tu_bo_init_new(dev, NULL, &dev->tess_bo, TU_TESS<CHIP>::BO_SIZE,
+-                        TU_BO_ALLOC_INTERNAL_RESOURCE, "tess");
++         result = tu_bo_init_new(dev, NULL, &dev->tess_bo, TU_TESS<CHIP>::BO_SIZE,
++                                 TU_BO_ALLOC_INTERNAL_RESOURCE, "tess");
+       }
+       mtx_unlock(&dev->mutex);
+    }
+ 
++   return result;
++}
++
++template <chip CHIP>
++static void
++tu_get_tess_iova(struct tu_device *dev,
++                 uint64_t *tess_factor_iova,
++                 uint64_t *tess_param_iova)
++{
++   tu_init_tess_bo<CHIP>(dev);
++
+    *tess_factor_iova = dev->tess_bo->iova;
+    *tess_param_iova = dev->tess_bo->iova + TU_TESS<CHIP>::FACTOR_SIZE;
+ }
+@@ -4720,6 +4731,9 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
+       tu_pipeline_builder_parse_layout(builder, *pipeline);
+ 
+       result = tu_pipeline_builder_compile_shaders(builder, *pipeline);
++      if (result == VK_SUCCESS &&
++          ((*pipeline)->active_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT))
++         result = tu_init_tess_bo<CHIP>(builder->device);
+       if (result != VK_SUCCESS) {
+          tu_pipeline_finish(*pipeline, builder->device, builder->alloc);
+          vk_object_free(&builder->device->vk, builder->alloc, *pipeline);
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 87f9195..f0f7cf6 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -201,6 +201,10 @@ resolve_vis_stream_patchpoints(struct tu_queue *queue,
+                               dev->vis_stream_size * dev->vis_stream_count, 
+                               TU_BO_ALLOC_INTERNAL_RESOURCE,
+                               "visibility stream");
++      if (result != VK_SUCCESS) {
++         dev->vis_stream_bo = NULL;
++         dev->vis_stream_size = 0;
++      }
+    }
+ 
+    bo = dev->vis_stream_bo;
+@@ -348,8 +352,10 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    mtx_lock(&device->submit_mutex);
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      mtx_unlock(&device->submit_mutex);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
+       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
+@@ -444,8 +450,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ 
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      mtx_unlock(&device->submit_mutex);
+       return result;
++   }
+ 
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+@@ -458,19 +466,26 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      mtx_unlock(&device->submit_mutex);
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto fail_create_submit;
++   }
+ 
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      mtx_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+ 
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      mtx_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    if (has_trace_points) {
+       tu_u_trace_submission_data_create(
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 5346bb6..853f02d 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3240,6 +3240,8 @@ tu_setup_pvtmem(struct tu_device *dev,
+       VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,
+                                        TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
+       if (result != VK_SUCCESS) {
++         pvtmem_bo->bo = NULL;
++         pvtmem_bo->per_fiber_size = 0;
+          mtx_unlock(&pvtmem_bo->mtx);
+          return result;
+       }

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bigshezhang <54407867+bigshezhang@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:13:00 +0800
+Subject: [PATCH] config: enable nullfs in FILESYS_BASE for macOS App
+ Translocation
+
+MASTER.arm64.bcm2837 started from MASTER.arm64.iPhoneOS and omits nullfs
+from FILESYS_BASE, whereas MASTER.arm64.MacOSX includes nullfs so that
+bsd/miscfs/nullfs/{null_subr.c,null_vfsops.c,null_vnops.c} are compiled,
+vfstable registers "nullfs" (FT_NULLFS), and vnode_getbackingvnode()
+resolves nullfs vnodes via nullfs_getbackingvnode().
+
+Because com.apple.security.quarantine is loaded in the desktop kernel
+collection, Gatekeeper invokes App Translocation via mount("nullfs", ...)
+for any quarantined application bundle downloaded by a browser. Without
+NULLFS compiled into XNU, lsvfs omits nullfs and App Translocation fails
+with ENODEV (NSPOSIXErrorDomain Code=19 "Operation not supported by
+device").
+
+Add nullfs to FILESYS_BASE in config/MASTER.arm64.bcm2837 to match
+MASTER.arm64.MacOSX.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index a643229..42e3f02 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -34,7 +34,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]

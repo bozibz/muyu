@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 28 Dec 2026 02:18:00 +0800
+Subject: [PATCH] arm64: preserve shutdown vs reboot intent when shutdown watchdog fires
+
+Order RB_HALT intent atomically ahead of piano_reboot_ns, honor halt intent
+both on grace timeout and on stuck-CPU detection during an active power-off,
+and never fall through from PSCI SYSTEM_OFF to SYSTEM_RESET unless explicit
+opt-in piano-halt-timeout-reboot=1 is set. Clamp explicit piano-reboot-grace
+overrides to [5, 180] seconds.
+
+Clean-room adaptation of sqlsec 0046-x1e-reboot-watchdog-intent.patch for muyu boot guard.
+SPDX-License-Identifier: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 696cd68..114333d 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1902,6 +1902,7 @@ static volatile bool piano_guard_silent;    /* no more pings from here: a stuck
+ static uint64_t piano_reboot_ns;            /* reboot(2) began (piano_reboot_begin); 0: not in this boot */
+ static bool piano_reboot_halt;              /* it asked for power-off (RB_HALT), not a restart */
+ static uint32_t piano_reboot_grace_s = 120; /* piano-reboot-grace: how long it may take before the guard ends it itself */
++static uint32_t piano_halt_timeout_reboot;  /* piano-halt-timeout-reboot=1: opt-in to reboot instead of PSCI SYSTEM_OFF on halt timeout */
+ static char piano_guard_exec_name[PIANO_GUARD_COMLEN + 1] = "launchd";
+ static uint64_t piano_guard_milestone_ns;   /* the uptime of the milestone's exec, 0 not seen */
+ static int piano_guard_reason = -1, piano_guard_reason_err, piano_guard_stuck = -1;
+@@ -2206,10 +2207,10 @@ piano_reboot_begin(int halt, int panic)
+ 		    piano_guard_reason_name(piano_guard_reason));
+ 		piano_restart_begin("reboot(2)", 0);
+ 	}
+-	piano_reboot_halt = halt != 0;
+-	piano_reboot_ns = now;
++	os_atomic_store(&piano_reboot_halt, halt != 0, release);
++	os_atomic_store(&piano_reboot_ns, now, release);
+ 	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
+-	    piano_reboot_ns / NSEC_PER_MSEC, piano_reboot_halt ? "power-off" : "restart", piano_reboot_grace_s);
++	    now / NSEC_PER_MSEC, halt != 0 ? "power-off" : "restart", piano_reboot_grace_s);
+ }
+ 
+ static void
+@@ -2222,23 +2223,33 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	}
+ 	piano_guard_last_ns = now;
+ 	const uint64_t mark = console_pstore_mark();
+-	if (piano_reboot_ns != 0 && !piano_guard_silent && now - piano_reboot_ns > (uint64_t)piano_reboot_grace_s * NSEC_PER_SEC) {
++	const uint64_t reboot_ns = os_atomic_load(&piano_reboot_ns, acquire);
++	const bool reboot_halt = os_atomic_load(&piano_reboot_halt, acquire);
++	if (reboot_ns != 0 && !piano_guard_silent && now - reboot_ns > (uint64_t)piano_reboot_grace_s * NSEC_PER_SEC) {
++		const bool force_off = reboot_halt && piano_halt_timeout_reboot == 0u;
+ 		piano_guard_silent = true;
+-		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
+-		    (now - piano_reboot_ns) / NSEC_PER_SEC, piano_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
++		printf("piano-boot-guard: %s began %llu s ago and has not ended: PSCI %s now; no more pings\n",
++		    reboot_halt ? "halt (RB_HALT)" : "reboot(2)",
++		    (now - reboot_ns) / NSEC_PER_SEC, force_off ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 		piano_reset_cause_set(PIANO_RESET_GUARD_HALT);
+ 		piano_reset_console_keep(mark);
+ 		delay(200000);
+-		(void)piano_psci_call(piano_reboot_halt ? PIANO_PSCI_SYSTEM_OFF : PIANO_PSCI_SYSTEM_RESET);
++		if (force_off) {
++			/* Preserve halt intent strictly: never fall through to SYSTEM_RESET on a failed/missing halt handler. */
++			(void)piano_psci_call(PIANO_PSCI_SYSTEM_OFF);
++			return;
++		}
++		(void)piano_psci_call(PIANO_PSCI_SYSTEM_RESET);
+ 		return;   /* still here: the watchdog bites within 32 s */
+ 	}
+ 	if (piano_guard_cpus && !piano_guard_silent) {
+ 		int stuck = piano_guard_check_cpus();
+ 		if (stuck >= 0) {
++			const bool preserve_halt = reboot_ns != 0 && reboot_halt && piano_halt_timeout_reboot == 0u;
+ 			piano_guard_stuck = stuck;
+ 			piano_guard_silent = true;
+-			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+-			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
++			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI %s\n",
++			    stuck, PIANO_GUARD_QUIET_TICKS, preserve_halt ? "SYSTEM_OFF (preserving halt intent)" : into);
+ 			uint32_t quiet = 0u;
+ 			for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+ 				if (piano_guard_quiet[cpu] >= PIANO_GUARD_QUIET_TICKS) {
+@@ -2246,9 +2257,13 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 				}
+ 			}
+ 			piano_stuck_dump("piano-boot-guard", quiet, false);
+-			piano_reset_cause_set(PIANO_RESET_GUARD_CPU);
++			piano_reset_cause_set(preserve_halt ? PIANO_RESET_GUARD_HALT : PIANO_RESET_GUARD_CPU);
+ 			piano_reset_console_keep(mark);
+ 			delay(200000);
++			if (preserve_halt) {
++				(void)piano_psci_call(PIANO_PSCI_SYSTEM_OFF);
++				return;
++			}
+ 			piano_psci_reset();
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+ 		}
+@@ -2312,7 +2327,14 @@ static void
+ piano_boot_guard_init(void)
+ {
+ 	uint32_t secs = 0, ping = 1, cpus = 1, reset_after = 0;
+-	PE_parse_boot_argn("piano-reboot-grace", &piano_reboot_grace_s, sizeof(piano_reboot_grace_s));
++	if (PE_parse_boot_argn("piano-reboot-grace", &piano_reboot_grace_s, sizeof(piano_reboot_grace_s))) {
++		if (piano_reboot_grace_s < 5u) {
++			piano_reboot_grace_s = 5u;
++		} else if (piano_reboot_grace_s > 180u) {
++			piano_reboot_grace_s = 180u;
++		}
++	}
++	(void)PE_parse_boot_argn("piano-halt-timeout-reboot", &piano_halt_timeout_reboot, sizeof(piano_halt_timeout_reboot));
+ 	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
+ 		return;
+ 	}

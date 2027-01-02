@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:30:00 +0800
+Subject: [PATCH] ir3: Take the derivatives for at_offset where all of the quad
+ runs
+
+Barycentrics at an offset are those of the pixel's center, moved by their
+derivatives. Taken where the interpolation function is called, the
+derivatives are wrong if some of the quad's fragments do not come there:
+in a branch, or in a loop that they left. GLSL and SPIR-V allow the calls
+in non-uniform control flow, unlike dFdx(). The derivatives do not depend
+on the offset, so take them at the shader's start.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../ir3/ir3_nir_lower_load_barycentric_at_offset.c    | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c b/src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c
+--- a/src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c
++++ b/src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c
+@@ -21,8 +21,12 @@ ir3_nir_lower_load_barycentric_at_offset_instr(nir_builder *b, nir_instr *instr,
+ #define chan(var, c) nir_channel(b, var, c)
+ 
+    nir_def *off = intr->src[0].ssa;
++
++   /* The derivatives need all of the quad, but not all of it may come here. */
++   nir_builder top = nir_builder_at(nir_before_impl(b->impl));
++
+    /* note: at_offset is defined to be relative to the center of the pixel */
+-   nir_def *ij = nir_load_barycentric_pixel(b, 32, .interp_mode = interp_mode);
++   nir_def *ij = nir_load_barycentric_pixel(&top, 32, .interp_mode = interp_mode);
+ 
+    /* Need helper invocations for our ddx/ddys to work. */
+    if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+@@ -33,12 +37,12 @@ ir3_nir_lower_load_barycentric_at_offset_instr(nir_builder *b, nir_instr *instr,
+        * times the derivatives of ij in screen space.
+        */
+       nir_def *new_ij = ij;
+-      new_ij = nir_fmad(b, chan(off, 0), nir_ddx(b, ij), new_ij);
+-      new_ij = nir_fmad(b, chan(off, 1), nir_ddy(b, ij), new_ij);
++      new_ij = nir_fmad(b, chan(off, 0), nir_ddx(&top, ij), new_ij);
++      new_ij = nir_fmad(b, chan(off, 1), nir_ddy(&top, ij), new_ij);
+ 
+       return new_ij;
+    } else {
+-      nir_def *center_w = nir_frcp(b, nir_load_persp_center_rhw_ir3(b, 32));
++      nir_def *center_w = nir_frcp(&top, nir_load_persp_center_rhw_ir3(&top, 32));
+ 
+       /* scaled ij -- ij comes in multiplied by by 1/center_w so multiply that
+        * back out, plus add center_w as the 3rd component for taking the
+@@ -48,12 +52,13 @@ ir3_nir_lower_load_barycentric_at_offset_instr(nir_builder *b, nir_instr *instr,
+        * but no tests seem to distinguish between the two.
+        */
+       nir_def *sij =
+-         nir_vec3(b, nir_fmul(b, chan(ij, 0), center_w), nir_fmul(b, chan(ij, 1), center_w), center_w);
++         nir_vec3(&top, nir_fmul(&top, nir_channel(&top, ij, 0), center_w),
++                  nir_fmul(&top, nir_channel(&top, ij, 1), center_w), center_w);
+ 
+       /* Get the offset value from pixel center for ij, and also for w. */
+       nir_def *pos = sij;
+-      pos = nir_fmad(b, chan(off, 0), nir_ddx(b, sij), pos);
+-      pos = nir_fmad(b, chan(off, 1), nir_ddy(b, sij), pos);
++      pos = nir_fmad(b, chan(off, 0), nir_ddx(&top, sij), pos);
++      pos = nir_fmad(b, chan(off, 1), nir_ddy(&top, sij), pos);
+ 
+       /* convert back into screen space, dividing by the offset 1/w */
+       return nir_fmul(b, nir_trim_vector(b, pos, 2),

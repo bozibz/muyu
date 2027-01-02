@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sun, 27 Dec 2026 15:00:00 +0800
+Subject: [PATCH] arm64: forward kIOPMSettingAutoWakeCalendarKey to s2idle RTC alarm
+
+Expose piano_sleep_alarm(uint32_t utc) so Sm8750Policy can forward user
+scheduled wakes (pmset schedule wake / kIOPMSettingAutoWakeCalendarKey)
+to the existing PMK8550 RTC wake alarm path (PPID 0x062, WDT feed
+interleaving, and readback verification). At s2idle entry, compute
+piano_sleep_timer_s as the earlier of piano-sleep-max and any future
+scheduled wake UTC second (0 clears; past/equal alarms are ignored).
+SM8635 RTC details remain 待对照 muyu 实时 FDT/厂商模块核实.
+
+Clean-room adaptation of erhai 6472a90d.
+SPDX-License-Identifier: APSL-2.0
+---
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index c947183..afd81a5 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2354,6 +2354,8 @@ piano_sleep_visible_level(void)
+ static uint32_t piano_sleep_poll_ms = 100;        /* piano-sleep-poll */
+ static uint32_t piano_sleep_wake = PIANO_SRC_POWER; /* piano-sleep-wake */
+ static uint32_t piano_sleep_max_s;                /* piano-sleep-max: wake after S s (0 never) */
++static uint32_t piano_sleep_alarm_utc;            /* scheduled wake wall-clock second UTC (0 none) */
++static uint32_t piano_sleep_timer_s;              /* this suspend: earlier of max_s and scheduled wake (0 never) */
+ static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
+ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
+ static uint32_t piano_gpio_hall = PIANO_GPIO_HALL, piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+@@ -2509,6 +2511,12 @@ piano_sleep_enabled(void)
+ 	return piano_sleep_on;
+ }
+ 
++void
++piano_sleep_alarm(uint32_t utc)
++{
++	os_atomic_store(&piano_sleep_alarm_utc, utc, relaxed);
++}
++
+ int
+ piano_s2idle_last_reason(void)
+ {
+@@ -2888,12 +2896,13 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b, bool spi_parked)
+ 		 * while the 32 s Gunyah watchdog is enabled, for each 10 s feed before that.
+ 		 */
+ 		piano_rtc_final_s = 0u;
+-		if ((piano_sleep_max_s != 0u || piano_wdt_on) && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
++		if ((piano_sleep_timer_s != 0u || piano_wdt_on) && piano_rtc_alarm_chnl != NULL && piano_rtc_read_apid >= 0) {
+ 			uint32_t now_s = 0u;
+ 			if (piano_rtc_read_raw(&now_s) &&
+ 			    piano_qpnpint_config_edge(piano_rtc_alarm_apid, piano_rtc_alarm_chnl,
+ 			    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_TYPE) == 0) {
+-				piano_rtc_final_s = piano_s2idle_rtc_final(now_s, piano_sleep_max_s);
++				/* SM8635 RTC alarm wake behavior 待对照 muyu 实时 FDT/厂商模块核实. */
++				piano_rtc_final_s = piano_s2idle_rtc_final(now_s, piano_sleep_timer_s);
+ 				piano_pdc_rtc_armed = piano_rtc_alarm_next(now_s);
+ 			}
+ 		}
+@@ -3668,7 +3677,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	/* drivers/base/power/main.c / machine_routines.c: GH_WDT_SET_TIME(30000, 32000) -> 10 s feed margin (matches piano_wdt_tick). */
+ 	const uint64_t poll = frq / 1000 * piano_sleep_poll_ms;
+ 	const uint64_t wdt_ticks = 10u * frq;
+-	const uint64_t limit = (uint64_t)piano_sleep_max_s * frq;
++	const uint64_t limit = (uint64_t)piano_sleep_timer_s * frq;
+ 	uint64_t poll_abs = 0;
+ 	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
+ 	/* machine_routines.c: Gunyah WDT bark 30 s / bite 32 s -> 10 s idle feed cadence. */
+@@ -4010,13 +4019,19 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		piano_s2idle_lid_opened();
+ 	}
+ 	piano_wdt_arm();
++	clock_sec_t now_utc = 0;
++	clock_usec_t now_us = 0;
++	clock_get_calendar_microtime(&now_utc, &now_us);
++	piano_sleep_timer_s = piano_pm_timer(piano_sleep_max_s,
++	    os_atomic_load(&piano_sleep_alarm_utc, relaxed), (uint64_t)now_utc);
+ 	printf("piano-sleep: suspend %u: CPUs down to %s (pd=%u), wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, piano_sleep_pd, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+-	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_max_s ? " timer" : "", piano_sleep_poll_ms,
++	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_timer_s ? " timer" : "", piano_sleep_poll_ms,
+ 	    piano_wdt_on ? "armed (32 s bite)" : "off");
+-	if (piano_sleep_max_s) {
+-		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
++	if (piano_sleep_timer_s) {
++		printf("piano-sleep: automatic wake after %u s (%s)\n", piano_sleep_timer_s,
++		    (piano_sleep_max_s != 0u && piano_sleep_timer_s == piano_sleep_max_s) ? "piano-sleep-max" : "scheduled");
+ 	}
+ 	piano_rpmh_log("entry", n);
+ 
+@@ -4751,6 +4766,11 @@ piano_sleep_enabled(void)
+ 	return false;
+ }
+ 
++void
++piano_sleep_alarm(uint32_t utc __unused)
++{
++}
++
+ int
+ piano_s2idle_enter(void (*quiesce)(void) __unused, void (*active)(void) __unused)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 1d330ec..8358ddc 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -77,6 +77,8 @@ int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]);
+ /* k27 0062: piano-sleep=1. machdep.piano_sleep (string). */
+ size_t piano_sleep_format(char *buf, size_t len);
+ bool piano_sleep_enabled(void);
++/* A sleep ends at this UTC wall-clock second at the latest (0 clears/none), for kIOPMSettingAutoWakeCalendarKey. */
++void piano_sleep_alarm(uint32_t utc);
+ /* IOCPUSleepKernel's suspend-to-idle; QUIESCE/ACTIVE are the kQueueQuiesce/kQueueActive platform actions. A PIANO_WAKE_*. */
+ int piano_s2idle_enter(void (*quiesce)(void), void (*active)(void));
+ const char *piano_s2idle_reason_name(int reason);
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index 1b428ad..e627097 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -274,6 +274,16 @@ piano_pm_typec_address(uint16_t charger, uint8_t subtype)
+ 	return (uint16_t)(charger + (subtype >= 0xba && subtype <= 0xc4 ? 0x300 : 0) + 0x600);
+ }
+ 
++/* Seconds until a suspend starting at wall-clock NOW_UTC ends by itself (0 = never):
++ * the earlier of MAX_S (0 = never) and ALARM_UTC (0 = none; past/equal alarms ignored). */
++static inline uint32_t
++piano_pm_timer(uint32_t max_s, uint32_t alarm_utc, uint64_t now_utc)
++{
++	const uint32_t left = (alarm_utc != 0u && (uint64_t)alarm_utc > now_utc) ?
++	    (uint32_t)((uint64_t)alarm_utc - now_utc) : 0u;
++	return (left != 0u && (max_s == 0u || left < max_s)) ? left : max_s;
++}
++
+ /* The wall time at wake: the calendar (which did not count the suspend) plus the time suspended. */
+ static inline void
+ piano_pm_add_slept(unsigned long secs, unsigned int usecs, uint64_t slept_ns, unsigned long *out_secs, unsigned int *out_usecs)

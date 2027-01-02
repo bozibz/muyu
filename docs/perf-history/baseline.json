@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "record_id": "winW-baseline",
+  "label": "winW normal (LKG) baseline + Phase 2 targets",
+  "date": "2026-12-21",
+  "phase": 2,
+  "source": "docs/120FPS-MILESTONE.md + docs/POWER-BASELINE.md",
+  "build": {
+    "name": "winW-final-12g",
+    "esp_sha256": "eecdff0dadf5a8ee2ac114dc21240122ef6f88c117b95a0cb20d1bbbb0297fa9",
+    "boot_bin_sha256": "ab195daa80201facb7a9e27320b60964b0c357cdf142d2eca9f7f213265e2f31",
+    "loader_sha256": "5afd8a7456e6a3599a3987e4935b3d056fb99ce3a954a52b99070625e6fefe56"
+  },
+  "workload": {
+    "display_mode": "3200x2136@120Hz",
+    "profile": "normal",
+    "drag_rounds_fps": [117.578, 118.421, 119.768],
+    "drag_rounds_long_frame_pct": [1.216, 0.76, 0.096]
+  },
+  "metrics": {
+    "avg_fps": 118.589,
+    "long_frame_pct": 0.691,
+    "dpu_us": 11.0,
+    "timebase_traps": 0,
+    "idle_load_mw": 4522,
+    "idle_load_mw_bl_code": 1627,
+    "idle_load_mw_claimed_nits": 139.4,
+    "idle_load_mw_combo_safe": 4396,
+    "total_wakes_per_s": 1616,
+    "idle_wakes_per_s": 1616,
+    "kernel_wakes_per_s": null,
+    "cpuidle_l3_off_pct": {
+      "E": 0.0,
+      "P": 0.0,
+      "X": 0.0
+    },
+    "soc_max_c": 41.6,
+    "drag_peak_soc_c": 74.9
+  },
+  "targets": {
+    "fps_max_regression_pct": 2.0,
+    "long_frame_pct_max": 0.691,
+    "dpu_us_p50_max": 30.0,
+    "timebase_traps_max": 0,
+    "soc_max_c_limit": 80.0,
+    "phase_wake_budgets_per_s": {
+      "1": 3500,
+      "2": 300,
+      "3": 100
+    },
+    "phase_kernel_wake_budgets_per_s": {
+      "2": 200
+    },
+    "wake_budget_semantics": {
+      "total_wakes_per_s": "Total idle CPU wakeups/s (timer + IPI, including WindowServer fixed ~240/s at 120 Hz). Legacy alias: idle_wakes_per_s. Pass condition: strictly < phase_wake_budgets_per_s[phase].",
+      "kernel_wakes_per_s": "Kernel-only idle wakeups/s excluding WindowServer fixed display cadence (~240/s at 120 Hz). Pass condition (Phase 2): <= phase_kernel_wake_budgets_per_s['2'] (200.0 wakes/s)."
+    },
+    "cpuidle_l3_off_min_pct": {
+      "E": 50.0,
+      "P": 80.0,
+      "X": 80.0
+    },
+    "idle_power_mw": {
+      "methodology": "sign=dp, 120Hz static desktop, matched backlight code/nits (o81 max_nits=800 calibrated in winZ8)",
+      "target_min": 2800,
+      "target_max": 3800,
+      "android_o81_screen_off": 528,
+      "android_o81_36nits_120hz": 3084,
+      "android_o81_132nits_120hz": 3165,
+      "android_o81_323nits_120hz": 4520,
+      "macos_winz7_default_code1150": 3287,
+      "macos_winz7_default_code1627": 4522,
+      "macos_winz7_combo_irqspread_code1627": 4396,
+      "macos_winz8_default_125nits_bat": 4249,
+      "macos_winz8_combo_125nits_bat": 3920,
+      "macos_winz8_park_combo_bat": 2462
+    },
+    "subsystems": {
+      "wifi_tcp_MBps_min": 20.0,
+      "wifi_udp_MBps_min": null,
+      "wifi_rtt_p50_ms_max": 10.0,
+      "storage_seq_read_MBps_min": null,
+      "storage_seq_write_MBps_min": null,
+      "storage_rand4k_read_iops_min": null,
+      "storage_rand4k_write_iops_min": null,
+      "usb_ncm_MBps_min": null,
+      "bt_disconnects_max": 0,
+      "bt_timeouts_max": 0,
+      "bt_error_count_max": 0,
+      "bt_rssi_dbm_min": null,
+      "audio_xruns_max": null,
+      "audio_underruns_max": null
+    }
+  },
+  "notes": "Updated 2026-12-21 with winZ7/winZ8 sign=dp matched-nits power baseline and subsystem targets (wifi_tcp_MBps_min=20.0, wifi_rtt_p50_ms_max=10.0, BT ceilings=0; unmeasured hardware targets remain null). Throughput keys renamed from _mbps to _MBps to reflect MB/s units; Phase 2 wakeup gating split into kernel_wakes_per_s <= 200.0 and total_wakes_per_s < 300.0 (legacy alias idle_wakes_per_s). Prior 5086 mW / 1470 mW entries invalidated. Drag fps baseline remains winW-final-12g (118.589 fps); edge_three_pset=1 hit 119.997 fps / 0% long frames on winZ6."
+}

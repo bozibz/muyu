@@ -1,0 +1,661 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Structured porting evidence ledger for Xiaomi Pad 7 Pro (muyu, SM8635).
+# Levels: planned, code-written, host-verified, ram-verified, installed-verified.
+# Historical observations are scoped to the revision that produced them.
+
+schema_version = 2
+
+[device]
+name = "muyu"
+model = "24091RPADC"
+region = "CN"
+hwversion = "10.9.0"
+stock_os = "HyperOS OS4.0.4.0.XOYCNXM (Android 17, 2026-10-01, kernel 6.1.157, anti_version=1)"
+marketing_name = "Xiaomi Pad 7 Pro"
+soc = "SM8635"
+soc_codename = "cliffs"
+gpu = "Adreno 735 (gen7_11_0)"
+panel = "mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid (CSOT)"
+ram_gb = 12
+storage_gb = 256
+bootloader_unlocked = true
+rooted_android = true
+active_slot = "_a"
+dtb_idx = 3
+dtbo_idx = 0
+target_milestone = "Phase 1 MVP: boot to macOS Finder desktop"
+
+[[area]]
+id = "host_env"
+title = "主机构建环境"
+review = "重新核对 SDK、工具链和锁文件"
+sources = ["Local build host inventory recorded below"]
+status = "host-verified"
+findings = [
+  "Apple Silicon arm64 host: 18 CPUs, 64 GiB RAM, macOS 26.7.3 (25G342), 187 GiB free on /System/Volumes/Data.",
+  "Xcode 26.5 SDKs staged in ~/muyu-inputs/: iPhoneOS26.5.sdk (exact SHA-256 match) and MacOSX26.5.sdk (pinned in pins/kernel-build.lock.toml).",
+  "Kernel_Debug_Kit_26.5.2_build_25F84.dmg staged and SHA-256 verified in ~/muyu-inputs/.",
+  "Dedicated Colima profile colima-muyu-build (12 CPUs, 20 GiB RAM, 60 GiB disk, vz + Rosetta linux/amd64, virtiofs $HOME:w) active and verified.",
+  "Docker image gunyahvm-macos-kit-build:97028a05676ac1f6 built via TUNA Ubuntu 26.04 mirror (LLVM 21, GCC 13, acpica-tools, rustup).",
+]
+next_action = ["重新核对 SDK、工具链和锁文件"]
+
+[[area]]
+id = "stock_backup_and_dts"
+title = "原厂硬件资料"
+review = "对照实时 FDT 复核霍尔传感器和 Wi-Fi 引脚"
+sources = ["Stock device backup and live device tree inventory below"]
+status = "planned"
+legacy_status = "device-verified"
+evidence_incomplete = true
+findings = [
+  "Full Phase 0 read-only dump collected on 2026-12-10 into <local-dump>/os4040/ (KernelSU root, zero partitions touched).",
+  "Matching official Fastboot ROM verified locally at ~/Downloads/muyu_images_OS4.0.4.0.XOYCNXM_17.0 (boot.img 96 MiB, vendor_boot.img 96 MiB, init_boot.img 8 MiB, dtbo.img, recovery.img, uefi.elf, rawprogram0..5.xml, anti_version=1).",
+  "Live /sys/firmware/fdt (980,821 B -> 32,974-line DTS), /proc/cmdline, /proc/iomem, 64 KiB /dev/block/sda GPT header, muyu-memory.json, and 7 vendor/odm firmware blobs all archived locally.",
+  "Full read-only backup verified (39/39 SHA-256 OK) in <local-dump>/os4040/backup/: primary+backup GPT for all 6 UFS LUNs (sda..sdf, all valid EFI PART) + 26 critical partitions (334.73 MiB, incl. persist, fsc/fsg/modemst1/2, devinfo, ssd, keystore, frp, bk01..07, boot_a, init_boot_a, vendor_boot_a, dtbo_a, uefi_a).",
+  "Stock uefi.elf PT_LOAD verified at paddr=0xA7000000, size=0x2AD000; uefiplat.cfg extracted cleanly.",
+]
+next_action = ["对照实时 FDT 复核霍尔传感器和 Wi-Fi 引脚"]
+
+[[area]]
+id = "firmware_uefi"
+title = "UEFI 与 DarwinBoot"
+review = "复核内存布局与长启动参数"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["stock OS4.0.4.0 uefi.elf", "target unit live-fdt.dtb", "Project-Silicium/Mu-Silicium (Platforms/Xiaomi/muyuPkg)"]
+findings = [
+  "Stock OS4.0.4.0 uefi.elf PT_LOAD is paddr=0xA7000000, size=0x2AD000 (note: Mu-Silicium muyuPkg sets UEFI_FD=0xA7100000 after 1 MiB FD_Reserved at 0xA7000000).",
+  "Live FDT confirms splash_region=0x00E3940000 size=0x02B00000 (43 MiB), matching Mu-Silicium Display_Reserved byte-for-byte.",
+  "Live FDT confirms pmk8550@0 sdam@7100 layout (restart@48 bits<1 7>, wr_thermal-flag@58, alarm-log@76), matching onepluspad-2pro-macos SDAM2 layout.",
+]
+next_action = ["复核内存布局与长启动参数"]
+
+[[area]]
+id = "cpu_and_gic"
+title = "CPU 与 GIC"
+review = "检查八核运行与中断分发"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit adb (/proc/cpuinfo, cpufreq)", "yehua123-oos/UniXNU-muyu (dts/muyu.dts)", "iOSNJBrepo/macOS-uke"]
+findings = [
+  "Device-verified 8 cores: cpu0..2 part 0xd80 (Cortex-A520, 364.8..2016 MHz), cpu3..6 part 0xd81 (Cortex-A720, 480..2803.2 MHz), cpu7 part 0xd82 (Cortex-X4, 480..3014.4 MHz); 4096 B page size.",
+  "Upstream-verified MPIDR Aff1 (0x000..0x700), 19.2 MHz timebase; GICv3 in APSS window 0x17000000 (dist 0x17100000, redist 0x17180000, stride 0x40000).",
+  "macOS-uke runs all 8 cores stably on SM7675 using PSCI + SPI-IPI (armcpu-self-ipi=1 / armcpu-spi-ipi=1).",
+  "v-z68d-phase2 (c5631e6) native 3-cluster baseline: HAS_MCORE + sched_edge + LSE with armcpu-edge=1 (3x Cortex-A520 Eff + 4x Cortex-A720 Perf + 1x Cortex-X4 Super) and tri-cluster SPI affinity keeping peripheral IRQs off X4 CPU 7.",
+]
+next_action = ["检查八核运行与中断分发"]
+
+[[area]]
+id = "memory"
+title = "内存管理"
+review = "记录桌面负载下的 vm_stat 与 vnode 上限"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit live-fdt.dtb (muyu-memory.json)"]
+findings = [
+  "Device-verified 12.000 GiB /ddr-regions: region0 0x0080000000..0x0100000000 (2 GiB), region1 0x0880000000..0x0980000000 (4 GiB), region2 0x0980000000..0x0B00000000 (6 GiB).",
+  "Device-verified total usable HLOS RAM after subtracting /reserved-memory: 11.303 GiB (low <4 GiB = 1440.6 MiB, high >=4 GiB = 9.896 GiB).",
+  "CRITICAL: high RAM 0x0880000000..0x0B00000000 contains 3 non-granted ABL/Gunyah holes: 0x08AF900000..0x08B0000000 (7 MiB), 0x08B7F00000..0x08B8100000 (2 MiB), 0x08B9F00000..0x08C0000000 (97 MiB); 0x08C0000000..0x0B00000000 is 9.000 GiB contiguous.",
+  "Device-verified ramoops_region=0xA7000000 (4 MiB), gunyah_hyp=0x80000000 (14 MiB), llcc_lpi=0xFF800000 (3.5 MiB), splash_region=0xE3940000 (43 MiB).",
+  "Host-verified 12 GiB PianoVideo 4K session memory guard: VideoHw.h::isXnuDramPage() rejects all 3 non-granted high-RAM holes and VideoGeometry.h caps per-session wired memory to <=288 MiB Direct Output / <=320 MiB CPU-copy fallback (omitting/reclaiming unneeded Scratch0 and arena RAW tiers).",
+  "Host-verified P0-2 12 GB memory budget tightening (boot/darwin/tests/boot_args_test.py): tightened vm_compression_limit from 1572864 (6 GiB @ 4 KiB) to 655360 (2.5 GiB @ 4 KiB, matching UniXNU-sheng 163840@16K) in tools/build and tools/boot/boot-build-kc.py (later switched default to mixed16k / 163840), and added kern.maxvnodes = 32768 to boards/muyu/board.toml [adt.defaults.u32]. Pending pure-RAM vm_stat verification on <target-unit>.",
+  "v-z68d-phase2 (c5631e6) baseline: default mixed16k profile raised kern.maxvnodes = 98304 in boards/muyu/board.toml and P2-3 RamBlock staging decoupling saved ~26 MiB wired RAM.",
+]
+next_action = ["记录桌面负载下的 vm_stat 与 vnode 上限"]
+
+[[area]]
+id = "storage_ufs"
+title = "UFS 存储"
+review = "检查只读路径、超时恢复和批次回调"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit live-fdt.dtb + gpt-sda-head.bin", "yehua123-oos/UniXNU-muyu (drivers/ShengUfs/GccUfs.h)"]
+findings = [
+  "Device-verified ufshc@0x01d84000 (size 0x3000), GIC SPI 0x109 (265), apps-smmu@0x15000000 stream ID 0x60, clock-controller@0x00100000.",
+  "Device-verified 256 GB UFS 4.0 LUN0 (/dev/block/sda): 4096 B sectors, total_lba=61,949,952 (236.32 GiB), last_usable=61,949,946; 31 protected stock partitions (1..31, switch..super ending at LBA 2,961,407).",
+  "Device-verified partition 32 userdata: first_lba=2,961,408 (0x2D3000), last_lba=61,949,946 (0x3B147FA), size=230,423.98 MiB (225.02 GiB) — matches UniXNU-muyu geometry identically.",
+  "Device-verified cliffs GCC offsets (extracted directly from stock gcc-cliffs.ko and live /sys/firmware/fdt): UFS block at GCC_BASE + 0x77000 (0x177000) and UFS MEM PHY at GCC_BASE + 0x9e000 (0x19e000) — note UniXNU-muyu-17-build had double-added 0x100000.",
+  "Device-verified NativeUfs startup on XNU 27.3: GCC clocks, ufshc@0x1d84000, apps-smmu@0x15000000, and GPT scan completed cleanly without panic (waiting for macos_root partition).",
+]
+next_action = ["检查只读路径、超时恢复和批次回调"]
+
+[[area]]
+id = "display_gop"
+title = "显示输出"
+review = "验证光标、夜览、色彩恢复与长稳"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit live-fdt.dtb + /proc/cmdline + /sys/bus/i2c", "Project-Silicium/Mu-Silicium (muyuPkg/muyu.dsc)"]
+findings = [
+  "Device-verified panel: mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid (CSOT), mdss_mdp@0x0ae00000, dual-DSI (ctrl0 0xae94000, ctrl1 0xae96000).",
+  "Device-verified dual KTZ8866 backlight controllers on i2c-2@0x11 and i2c-7@0x11 (same family as erhai dual KTZ8868@0x11).",
+  "Device-verified physical scanout is portrait 2136x3200 with ORIENTATION_270 (3200x2136 landscape), 30..144 Hz, MaxBrightness=4095.",
+  "Device-verified live splash_region=0x00E3940000 (43 MiB), matching Mu-Silicium muyuPkg Display_Reserved.",
+  "Device-verified NativeGopDisplay + PianoDpu 120 Hz default-on B1b live on XNU 27.3 (NVRAM DBGC fe94fd20 -> 6910af4e): hw-cursor=1 ubwc=1 active by default; fe94fd20 achieved 3163/3163 UBWC4 flips + 23/23 hw-cursor; 6910af4e achieved 2922/2922 (100%) UBWC4 flips, 18/18 hw-cursor (0 refused), 0 copied, 0 underrun, cadence 6 926 flips (92.5/s, peak 118 fps, iv p50=8500 us, 91.7% at 120 Hz).",
+  "v-z68d-phase2 (c5631e6) baseline: promoted piano-dpu-panel=2 default with sticky UBWC error drain on restore, MDSS SPI 83 masking across MDSS_GDSC collapse, straight-alpha HW cursor, and 1-stage 120 Hz zero-copy scanout intact.",
+]
+next_action = ["验证光标、夜览、色彩恢复与长稳"]
+
+[[area]]
+id = "input_touch"
+title = "触控"
+review = "验证亮灭屏恢复、DMA 与 IRQ 重装"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "target unit live-fdt.dtb + /odm/firmware + /sys/bus/spi",
+  "yehua123-oos/UniXNU-muyu (package/TouchBoardMuyu.h)",
+  "iOSNJBrepo/macOS-uke (touch/src/package/TouchBoard.h)",
+  "drivers/board/muyu/touch/MuyuTouch.cpp",
+  "drivers/board/muyu/touch/GeniSpi.c",
+  "drivers/board/muyu/touch/NvtProtocol.c",
+  "drivers/board/muyu/touch/NvtTouchCore.c",
+  "drivers/board/muyu/touch/TouchHelpers.h",
+  "drivers/board/muyu/touch/tests/run-host-tests.sh",
+]
+findings = [
+  "Device-verified spi1.0 -> novatek,NVT-ts-spi on QUPv3_0@0x00ac0000 / SE4@0x00a90000, spi-max-frequency=19.2 MHz, irq-gpio=54 (0x36), lcd_id-gpio=26 (0x1a), 60x40 matrix (IC_X=0x3c, IC_Y=0x28).",
+  "Device-verified panel is CSOT (o81_42_02_0b); matching firmware archived: novatek_nt36532_o81_fw_csot.bin (245,760 B, sha256 6dde1689...).",
+  "Upstream-verified clocks/TLMM match uke 100%: GCC vote 0x52008, RCG 0x183c8, TLMM reg base 0x0f100000, SPI GPIO 16..19, TLMM SPI 208; apps-smmu@0x15000000 SID 0x00a3 coordinated via Sm8750AppsSmmu lock.",
+  "Phase 3 peripherals also device-verified on I2C/PCIe: 2-000e wcd939x-i2c, 4-0034..37 4x aw882xx_smartpa, 0000:01:00.0 PCIe 17cb:1107 WCN7850 (kiwi_v2), IICKeyboard (XM_O81_V209-0729).",
+  "Implemented and finalized com.unixnu.driver.MuyuTouch (MuyuTouch.cpp + GeniSpi + NvtProtocol + NvtTouchCore + 609-byte TouchScreenHid descriptor bound to NativeGopDisplay IOMFBUUID): dynamic dt_us filtering (60/120/240 Hz), prioritized end-to-end palm_events cancellation, piano-display-power sleep/wake coordination (split displayLock/powerLock avoiding AB-BA deadlock), RecoveryPolicy backoff + GENI AHB error snapshot, and GccVoteGuard serialization.",
+  "Code review & codestyle wrap-up complete: added .clang-format, TouchHelpers.h, PROVENANCE.md, README.md, and tests/run-host-tests.sh; removed all -Wno-* warning suppressions from touch_driver() in tools/build-support/drivers.py; strict C11 checks, HID descriptor byte-identity check, ASan+UBSan adversarial suite against real o81 CSOT firmware, and XNU 27.3 persistent KernelCollection build (f5cd0a59..., 0 problem slots) all passed.",
+  "Device-verified on <target-unit> macOS 27.3 (macos_nvram DBGC log): clockOn ok=1, pins 00000084 x4, smmu ok slot=5 bank=69/71, loopback match=1, id=0e0004326503 casc=1 lcd_id=1, download(4800 kHz) rc=0 try=1, fw v=11 nodes=60x40 panel=32000x21360 pid=598f, pumping at 19200 kHz (rot=0), sustained clean run frames=426000 downs=139 ups=139 sent=8477 err=0.",
+]
+next_action = [
+  "Optional post-wrap-up polish: verify panel off/on sleep-wake recovery and interrupt-driven THP sampling (GPIO 54) in a desktop session.",
+]
+
+[[area]]
+id = "gpu_adreno735"
+title = "Adreno 735 与 Metal"
+review = "验证双环恢复、调频和图形应用"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit live-fdt.dtb + /sys/class/kgsl + /vendor/firmware + /odm/firmware", "yehua123-oos/UniXNU-muyu (docs/GPU-CLIFFS-MMIO.md)"]
+findings = [
+  "2026-12-18 volatile RAM regression 1057a86e CLOSED: root-caused to sheng-gpu-delay=0 starting HFI before secondary CPUs were online plus clock_check running before AdrenoHfiPoll; verified clean on boot-nmv2-hfi-ctrl.img (DBGC 6910af4e, cmd1=165us 2 polls cmd1_q0=0/0->60/60 cmd1_q1=0/0->4/4, 117/117 F0/G0 heartbeats, 23 AGXAccelerator opens -> 0, peak 118 fps) and fixed permanently in AdrenoHfiStartup.c + GpuPowerProbe.cpp (muyu_hfi_startup_host 4/4 PASS).",
+  "Device-verified Adreno735: kgsl-3d0@0x03d00000, gmu@0x03d68000, gpucc@0x03d90000, kgsl-smmu@0x03da0000.",
+  "Device-verified 11 OPP frequencies: 1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255 MHz.",
+  "Device-verified firmware archived: gen71100_gmu.bin (80,680 B, sha256 435c7bac... exact match to UniXNU-muyu), gen71100_sqe.fw (67,348 B, sha256 eee95622...), gen71100_zap.mbn (12,088 B, sha256 5cc22e4a...).",
+  "cliffs GPUCC/GCC offsets are NOT SM8550/SM8650 compatible (e.g. gpu_cc_ahb_clk=0x90c8, gpu_cc_cx_gdsc=0x908c, gpu_cc_gx_gdsc=0x9034).",
+  "Offline-verified zero-Vulkan NativeMetal V2 track (UniXNU/NativeMetal 7b8620cb + Adreno 735 0x43030b00 / Mesa FD735 85fda3b3, 1.5 MiB GMEM, CCU 0x17a000/0xc0000, patches 0001..0007 incl. sandbox com.apple.metal cache & 2000 ms BO trim/reclaim, arm64e PAC CDHash b0fb59a219c2759d3b87e5c9974a4fb61913b6d4).",
+  "Device-verified default-on promotion + ecosystem cleanup (NVRAM DBGC fe94fd20 + 6910af4e): MuyuGpu mode=9, NativeAdrenoMetalV2 track=2 gl=1 (IOGLBundleName=AppleMetalOpenGLRenderer), LLCC v50 scid1/9/11 + GBIF_SCACHE active, IFPC=1 & IFPC=0 both verified, L11 DCVS armed (tcap=0, thermal peak soc=90.7 C gpuCap=0), preempt=1 zero recovery, 0 GPU MACF/AMFI errors with NativeSandboxGrantAll removed.",
+  "v-z68d-phase2 (c5631e6) TurnipMetal baseline: daily-quiet.plist enables TurnipMetal (muyu-gpu-turnip=1, 34 MIT Mesa patches incl. FP16/VALU loop opts & parallel PSO compiler; muyu-gpu-turnip=0 retains NativeMetal V2 fallback), P2-1 6-slice SM8635 LLCC (MMUHWT SCID 18 + WRCACHE SCID 31), Perf 1100 MHz active burst floor, post-ACD GX MHz telemetry (sheng-gpu-acd=1), and P2-2 SurfaceLru 462 MiB orphan leak fix + 64 MiB BoCache + Private texture zero-init (Z80).",
+]
+next_action = ["验证双环恢复、调频和图形应用"]
+
+[[area]]
+id = "thermal_safety"
+title = "温度监测"
+review = "只读核对传感器和电池温度来源"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["target unit adb (/sys/bus/platform/devices, /sys/class/thermal)", "yehua123-oos/UniXNU-muyu (docs/THERMAL-PORT.md)"]
+findings = [
+  "Device-verified all three tsens-v2 controllers (0x0c228000 / 0x0c229000 / 0x0c22a000) and thermal_zone0..49 (cpuss, gpuss-0..3, ddr, video, pmxr2230, pm7550ba).",
+  "Hardware emergency trips: GPU 95 C, CPU 110 C, reset-mon 115 C; light CPU-composited boot plateaus ~59 C.",
+]
+next_action = ["Perform read-only Android zone correlation. Local live FDT lists pmxr2230_die_temp and pm7550ba_die_temp but no BATTMGR die property or scale is established. Keep PmicTempValid false pending provider verification."]
+
+[[area]]
+id = "muyu_thermal_governor"
+title = "温控策略"
+review = "用合成采样验证降频和紧急停机计时"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = ["drivers/soc/thermal/tests/run-host-tests.sh", "muyu live-fdt.dts", "UniXNU-xiaomipad8pro/package/PianoThermal", "UniXNU-sheng/package/ThermalPolicy.h", "UniXNU-sheng/package/CpuFreqSnapshot.h"]
+findings = [
+  "2026-12-18 volatile RAM DBGC 6b7b16ab / 1057a86e (GPU 0 / 9): each shows 35 valid channels, no fallback in six snapshots, three EPSS domains at 30 s, battery and AC profiles, unproxy kr=0 and 12 logged H/M votes kr=0. Park, clamp counts and hot trips remain unverified in this pair.",
+  "Standalone MuyuThermal precedes MuyuGpu in the persistent KC. Read-only TSENS covers 14+16+5 channels. EPSS writes are restricted to the three SM8635 CPU domains. ACTIVE bus votes use XNU's shared DRV-2 transport.",
+  "500 ms lit / 1000 ms dark / 15 ms hot sampling. A single VALID channel at >=107 C for 1 s qualifies for optional RB_HALT (muyu-thermal-shutdown=1, default on since Z62g).",
+  "Battery and AC caps, low-charge hysteresis, display blanking, input/frame boost and governor CPU-time subtraction are host-tested. machdep.muyu_thermal and IORegistry report measured/requested MHz and inferred clamp episodes.",
+  "Battery temperature comes from AppleSmartBattery. PMIC die telemetry is unavailable until a verified provider supplies it. No TSENS IRQ programming or new ADC writes.",
+  "Device-verified 240 s desktop run (NVRAM DBGC 4c22db3c) with seenDisplayOn early-boot guard: no premature Park before WindowServer kOn, MuyuRpmh(unproxy) kr=0, 12x MuyuBusDcvs H<->M kr=0, peak soc=77.3 C (load=9523 mW) stage=0 band=0 gpuCap=0.",
+  "v-z68c-phase1 / v-z68d-phase2 baseline: dual-profile (Balanced / Performance) thermal idle fix, GPU/CPU heat decoupling, fast Perf BusDCVS, and busyFloorKhz support.",
+]
+next_action = ["Verify long-soak thermal throttling ceilings (muyu-thermal-ceiling push) and AC/battery hysteresis transitions on target."]
+
+[[area]]
+id = "phase1a_ram_boot"
+title = "纯 RAM 引导"
+review = "复核易失 Data 与临时启动回退"
+sources = ["Phase 1A RAM boot observations recorded below"]
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+findings = [
+  "Device-verified full Phase 1A zero-partition RAM boot chain on 2026-12-11: ABL (load 0xA8000000) -> shim -> UEFI muyu.fd (3.0 MiB, DXE_Heap moved to 0xC0000000) -> UniXNU/DarwinBoot -> patched arm64e XNU 27.3 (135 patches incl. SM8635 apps_rsc drv-2 0x17A20000 + cliffs ArmCpu arch IRQ patch + armcpu-spi-ipi=1).",
+  "Device-verified all 8 SM8635 cores, 11.24 GiB RAM adopted (352,130 outside pages + 10,239 MiB NativeRamBlock, 11,508 MiB max_mem), piano-psci-halt, piano-rpmh (mmcx.lvl preserved), AppleImage4, AMFI (Mac17,11), Sandbox, Quarantine, vnguard, ASP, AppleCredentialManager, APFS v3288.60.7.",
+  "Device-verified all 6 MVP drivers live with zero errors/panics: ARMPlatformStandIn, NativeUfs (cliffs 0x77000/0x9e000 GCC), NativeRamBlock, NativeGopDisplay (3200x2136@60 Hz), PianoNullEthernet (en0), SoftwareAES.",
+  "XNU cleanly reached BSD root-mount wait (Waiting on IOMedia UUID for macos_root).",
+]
+next_action = ["复核易失 Data 与临时启动回退"]
+
+[[area]]
+id = "diagnostics"
+title = "诊断"
+review = "复核面板诊断，保持存储写窗关闭"
+status = "planned"
+legacy_status = "upstream-verified"
+evidence_incomplete = true
+sources = ["yehua123-oos/UniXNU-muyu (STATE.md, FAILURES.md)", "iOSNJBrepo/macOS-uke (INSTALL.md)"]
+findings = [
+  "USB CDC ACM (DWC3 DEPCFG hang) and DDR ramoops across reboot (wiped by ABL) failed on muyu.",
+  "Working diagnostics channels on cliffs tablets: on-panel high-density console + retained UFS FAT log window (e.g. macoslog) read via recovery.",
+]
+next_action = ["复核面板诊断，保持存储写窗关闭"]
+
+[[area]]
+id = "usb_host_sm8635"
+title = "USB 主机"
+review = "验证主机和设备角色切换及退出"
+name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "<local-dump>/os4040/live-fdt.dts",
+  "<local-dump>/os4040/modules/wifi-ref/gcc-cliffs.ko",
+  "<local-dump>/os4040/modules/wifi-ref/tcsrcc-pineapple.ko",
+  "<local-dump>/usb-stage1-xnu.log",
+  "<local-dump>/usb-stage1-usb.log",
+  "<local-dump>/usb-stage6-nvram.log",
+  "<local-dump>/usb-stage6-usb.log",
+  "boards/muyu/board.toml",
+  "drivers/soc/usb/host/PianoDwc3/PianoUsbHw.h",
+  "drivers/soc/usb/host/PianoDwc3/PianoDwc3.cpp",
+  "drivers/soc/usb/host/PianoDwc3/DeviceLease.h",
+  "drivers/soc/usb/host/PianoDwc3/UsbHandoff.h",
+  "drivers/soc/usb/host/PianoDwc3/UsbDomain.h",
+  "drivers/soc/usb/host/PianoDwc3/tests/run-host-tests.sh",
+  "drivers/soc/usb/host/PianoUsbHost/UsbHostHw.h",
+  "drivers/soc/usb/host/PianoUsbHost/StandalonePolicy.h",
+  "drivers/soc/usb/host/PianoUsbHost/SmmuIdentity.h",
+  "drivers/soc/usb/host/PianoUsbHost/NubInterrupt.h",
+  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
+  "drivers/soc/usb/host/PianoXhciHost/PianoXhciHost.cpp",
+  "drivers/soc/power/PmicGlinkUcsi.h",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/usb/host/common/PianoIrq.h",
+  "drivers/soc/usb/host/tests/run-host-tests.sh",
+]
+findings = [
+  "Verified SM8635 (cliffs) USB hardware constants from live-fdt.dts, gcc-cliffs.ko, and tcsrcc-pineapple.ko: DWC3 0x0a600000 (QSCRATCH 0x0a6f8800, GIC SPI 133, apps_smmu 0x15000000 SID 0x40), GCC USB30 clocks shifted -4 B vs SM8750 (sleep 0x39024, mock_utmi 0x39028, master_rcg 0x3902c, mock_utmi_rcg 0x39044, phy_aux 0x39060, phy_com_aux 0x39064, phy_pipe 0x39068, cfg_noc_axi 0x39088, aggre_axi 0x3908c), TCSR clkref 0x01f40000 + 0xb1118 (USB2) / + 0xb1108 (USB3), QMP combo PHY 0x088e8000 size 0x3000 with PCS at +0x1c00 and DP PHY at +0x2a00, pm7550ba@7 eusb2-repeater@fd00 (PPID 0x7fd, 12 host tuning pairs), wcd939x_i2c@e on i2c2 (qupv3_se0_i2c@a80000), orientation gpio122, GICD 0x17100000, trace SDAM 0x071 offset 0x72..0x75.",
+  "Ported standalone PianoUsbHost (MUYU_USBHOST_STANDALONE=1, inert when piano-usbhost=0), PianoXhciHost (3-slot AppleUSBXHCI subclass: desired power 3, read64 lo-hi, write64 hi-lo), and PianoUsbHostStackA2 codeless stack.",
+  "Host verification passed: 9/9 C++20 ASan+UBSan unit tests (usbhost_host, xhcihost_host, smmu_identity_host, ucsi_host, reg64_host, dock_power, host_trace, lifecycle, nub_interrupt), xhci-abi.py self-test + check-kc/check-object/check-imports (427/427 slots, instance size 0xf88, 448 imports matching desktop_collection.bin d1003b51...).",
+  "Linked cleanly into ../muyu-build/kernelcollection-persistent.bin (SHA-256 b4680197f42bcd093a78537f7da6a8f41c23dd20053290d4087c8a1b2bd57f62; 89 entries, 365 private segments, 0 problem slots, PianoUsbHost 698 ptrs, PianoXhciHost 465 ptrs, PianoUsbHostStackA2 gating AppleUSBHostResources/IOUSBMassStorageResource on PianoUsbHostStack).",
+  "2026-12-13 Stage 1 device-verified read-only survey (piano-usbhost=2 piano-usbhost-watch=60 piano-usbhost-period=500, usb-stage1/esp.simg, 4606 MMIO loads, 0 MMIO stores, 0 map failures; macos_esp restored to boot58c fd879a62... and verified on Android _a): GCC usb30 (gdsc f822f800 + all 5 clocks 1) & usb3 phy (gdsc f8222800 + aux/com_aux/pipe 1 + TCSR clkref 1/1) live; DWC3 DWC_usb31 GSNPSID=33313130 GVERSION=3139302a PRTCAPDIR=2 (device) GSTS=7e800000 QSCRATCH=00000004/0/0; xHCI 1.10 caplength=0x20 64 slots 3 intrs 2 ports AC64=1 CSZ=1 xECP=0x440; QMP DP_COM mode=USB3 only typec=03030303 (reverse) PCS status1=86868686 (PHY ready).",
+  "Stage 1 SPMI readings on pm7550ba@7: arbiter 0x70010000 (896 APIDs), PM7550BA REVID type=0x51 model=0x4c, charger@0x2600 (subtype 0x89), eUSB2 repeater@0xfd00 (APID 546, owner EE 0, status=0x80 enable=0x80 device tuning); probe at 0x2c00 (APID 602, owner EE 0) read snk=00 src=02 sm_status=03 misc=00 legacy=05 mode=00 with 0 changes over 120 samples (60 s), indicating PM7550BA Type-C block offset differs from PMIH010x charger+0x600.",
+  "2026-12-13 Stage 2 device-verified findings (piano-usbhost=6 piano-usbhost-a2=1, <local-dump>/usb-stage2-{xnu,usb}.log; macos_esp restored to boot58c fd879a62...): fixed ChargerPmic.h subtype 0x89 -> Type-C@0x2b00 (0x02/0x8d, APID 601, owner EE 0) and scanned SID 7 0x2600..0x2f00; 0x2b00 decoded live Type-C attached on CC2 (snk=02 Rp 3.0A, misc=3b, sm_status=39 vSafe5V, orientation PMIC reverse == PHY reverse), confirming ABL leaves MODE_CFG=0x02 (sink only) with AP owning APID 601.",
+  "Stage 3-5b standalone SMMU & ADSP PMIC GLINK / UCSI resolution: implemented standalone smmuSetup(2) under MUYU_USBHOST_STANDALONE=1 using Sm8750AppsSmmuGuard to take over SID 0x40 (slot 3 / bank 69 / ASID 69, 36-bit S1 WB identity map covering 11508 MiB / 26 runs / 30 pages, fsr=00000400, 0 faults). Stage 4 bisect proved direct EE0 SPMI writes to SCHG_TYPE_C@2b00 (MODE_CFG) trigger a hard reset because ADSP pmic_glink owns PM7550BA Type-C policy; kept piano-usbhost-drp=0 and brought up standalone ADSP + PMIC_RTR_ADSP_APPS GLINK + UCSI v1.10 / PAN (247 ms ready, automatically sourcing Type-C 1.5 A VBUS on UFP attach and syncing QMP DP_COM_TYPEC_CTRL CC1/CC2 lane polarity).",
+  "2026-12-14 Stage 5d2-6 device-verified multi-interrupter fix & enumeration on <target-unit> (usb-stage6-ir12-fix, archived <local-dump>/usb-stage6-{nvram,usb}.log): Stage 5d2 NVRAM logs proved AppleUSBXHCI submits normal Control/Bulk/Interrupt transfers on interrupter 1 (ir1 / ioInterrupt) while PianoUsbHostNub previously only exposed ir0 (SPI 133); extended PianoUsbHostNub and NubInterrupt.h to expose sources 0/1/2 with piano-usbhost-ir12 polling (IMAN.IP / ERDP.EHB). Stage 6 verified 0 panics, 0 DriverKit crashes, 0 SMMU bank 69 faults, and 9029+ ir1 completions across 4 consecutive hot-plug cycles: SanDisk 3.2Gen1 USB 3.0 U-disk (0781:55a9, enumerated and mounted as disk6s1 via IOUSBMassStorageDriver + FSKit with reads/writes on both CC2 reverse and CC1 normal) and Rapoo USB 2.0 mouse (24ae:1462, bound by kernel IOUSBHostHIDDevice and DriverKit AppleUserUSBHostHIDDevice -> IOHIDEventDriver).",
+  "Post-Stage-6 wrap-up, code review & restriction removal: defaulted piano-usbhost=6 (opt-out via piano-usbhost=0), piano-usbhost-delay=3, piano-usbhost-probe=0, and piano-usbhost-adsp=2 on standalone builds, while gating verbose xHCI ring/tree dumps behind piano-usbhost-diag=1; hardened smmuSetup(2) with host+device pre-SMMU quiesce (quiesceDwc3ForSmmu), safe failure page-table release, parameterized IdentityPlan.stream, fault deduplication, and kMaxPages=128 with overflow warning; hardened nubIr12Poll with dedicated persistent rtRegion, 3-tier microsecond polling (200 us active I/O via waitForUs / 1 ms connected idle / 20 ms unplugged idle + 500 ms plug hot-window + 64-delivery burst cap), expanded PianoUsbHostStackA2 IOHIDEventDriver fallback usages (Joystick/Gamepad/Multi-Axis/Digitizer/Pen/Touch), deterministic kHaltRestartAction shutdown (xhciStop before repeater/ADSP restore), interruptible startup delay, trapped-MMIO ldr/str in MuyuAdspGlink.cpp, IOMallocType NULL checks in MuyuAdspFirmware.c, and .clang-format cleanup. Passed drivers/soc/usb/host/tests/run-host-tests.sh (11 C++ ASan/UBSan tests + xhci-abi.py self-test) and persistent KC rebuild.",
+  "2026-12-18 Stage 4 host-side work: added an independently linked PianoDwc3 descriptor and warm device-mode CDC gadget using the pinned SID 0x40 identity S1 mapping; the shared handoff contract permits PianoUsbHost access only after a confirmed parked state and requires the original service to reclaim device mode. Added ASan/UBSan gadget and handoff tests. Renamed NATIVE_UFS_SM8750 to NATIVE_UFS_SM8635 and generated ErhaiUsbHostBoard.h to MuyuUsbHostBoard.h. No Stage 4 real-device role transition has been run; host coverage does not establish electrical/device enumeration behavior.",
+  "2026-12-18 USB follow-up: MuyuPower remains the sole PMIC GLINK/UCSI owner; added an opt-in, read-only connector-status refresh for the level-4 role manager with a sequence/timestamped snapshot. Added offline tests for status refresh and monitor enable/disable. `bash tools/test-host.sh --all`, USB Host and PianoDwc3 suites, `python3 tools/checks/check-porting.py`, `python3 tools/privacy-scan.py --staged`, full collection build, and local boot/RAM image packaging passed. Collection reports 100 entries, 409 private segments, and 76 symbol tables checked. `boot.img` SHA-256 `a5c212c73a491433cab7a7940f00e8ca846f3a6e407511b4ac1a4583ebe5f5a5`; RAM image SHA-256 `2b20c10b1b83e5092e28b85fdeaa50db7bc3eca768ff75eafb2cc57c0b473fdf`. No images were booted on hardware in this pass. The DWC3 service currently enables ACM only. Real-device handoff/CDC enumeration, Type-C Hub PD concurrency, and USB isochronous ir2 remain unverified; default Host behavior remains unchanged and handoff remains opt-in.",
+  "2026-12-18 Device-mode baseline on <target-unit>. RAM image SHA-256 9bacd32ffb8b5c16dc2085f8fdfb627842e92257e95f7079a588758e908db98b booted twice via fastboot boot. On each boot the Mac enumerated CDC ACM 1209:0001 at 480 Mbit/s. All 64 binary echo checks passed (22272 bytes each way). A cable reconnect during the second boot produced a new USB registry entry and another 64 successful echoes. This does not verify role switching or Bank 69 fault status.",
+]
+next_action = ["验证主机和设备角色切换及退出"]
+
+[[area]]
+id = "bluetooth_wcn7850_sm8635"
+title = "蓝牙"
+review = "验证断连、重连与 Wi-Fi 共存"
+name = "Bluetooth (Sm8750Bluetooth / WCN7850 Hamilton 2.0) for SM8635"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "drivers/soc/bluetooth/BtHw.h",
+  "drivers/soc/bluetooth/HciH4.h",
+  "drivers/soc/bluetooth/QcaCodec.h",
+  "drivers/soc/bluetooth/ErhaiBtHciShim.h",
+  "drivers/soc/bluetooth/QbtTty.c",
+  "drivers/soc/bluetooth/Sm8750Bluetooth.cpp",
+  "drivers/soc/bluetooth/tests/run_host_tests.py",
+]
+findings = [
+  "muyu / SM8635 WCN7850 (Hamilton 2.0) mapped to QUP1 SE2 UART (0x888000, SPI 584 / INTID 616, 3.2 Mbps), TLMM gpio156 (BT_EN), gpio40..43, gpio80 (SW_CTRL), shared PMU rails, and UFS bluetooth_a firmware (hmtbtfw20.tlv 266260 B + hmtnv20.bin 9492 B, build BTFW.HAMILTON.2.0.1-00355-PATCHZ-1.87342.4.134535.5).",
+  "Key bring-up fixes landed and verified: gpio156 eGPIO bit 12 enable, cdevsw_add(-24) immediate /dev/cu.BLTH registration with startTransport() deferred to run() after sm8750-bt-delay, and Qualcomm IBS runtime state machine + inter-frame stripping.",
+  "SIBS & HFP/eSCO wideband mic fixes (2026-12-14/15): patched WCN7850 new NVM Tag 27 (kTagDeepSleep) data[1] bit 0 in QcaCodec.h (sibs 01 -> 00 when sm8750-bt-ibs=0), eliminating runtime 0xFE sleep/CTS-high H4 TX (-15) stalls (IBS=0, TX-timeouts=0); translated legacy 0x0428/0x0429 SCO setup/accept in ErhaiBtHciShim.h to Enhanced 0x043d/0x043e over HCI data path (0x00), mapping macOS voice=0x0063 to WCN7850 on-chip mSBC (0x05) <-> 16-bit 2's comp Linear PCM (0x04, 32000 B/s) with Command Status opcode restoration (controllable via sm8750-bt-sco-mode=1|0) and preserving Linear PCM format fields in forceHciScoPath().",
+  "Host verification passed: 9/9 unit tests under ASan + UBSan via drivers/soc/bluetooth/tests/run_host_tests.py (bt_host, bt_bringup_host, h4_att_mtu_replay, h4_decoder_replay, hci_shim, nvm, sleep_resume_host, uart_irq, firmware_host).",
+  "Code review & hardening wrap-up (2026-12-15): added 1-byte Command Status lookahead in ErhaiBtHciShim::forwardRealRx()/filterRxByte() preventing 0x203d/0x203e corruption while mapScoSetupStatus/mapScoAcceptStatus > 0 (plus split-frame regression tests in tests/hci_shim.cpp), tightened hwMsbcOverHci voice mask to (voice & 0x03e0u) == 0x0060u with inMsbPos preservation and 32-bit txBw/rxBw overflow guard; fixed Sm8750Bluetooth::setPowerState() uartResume SIBS-off state (fIbs.peerAsleep = (gArgs.ibs != 0)) and clamped sm8750-bt-sco-mode; verified 21-file style audit clean, 9/9 BT host tests PASS, and persistent KC 9b3f2399... / boot-persistent.img c7161cbe... (0 warnings).",
+  "Device-verified on <target-unit>: BLE/A2DP playback, HFP wideband headset microphone recording in Voice Memos (clear voice, zero disconnects, IBS=0, TX-timeouts=0, Read_Buffer_Size aclLen=1024 scoLen=240, SCO=tx/rx active over HCI) all verified working.",
+]
+next_action = [
+  "Optional polish: test concurrent WCN7850 Wi-Fi + Bluetooth operation and shorten or default sm8750-bt-delay.",
+]
+
+[[area]]
+id = "battery_charging_sm8635"
+title = "电源和充电"
+review = "核对电池布局与限充回滞"
+name = "Battery Telemetry & Charging Management (PMIC GLINK BATTMGR / AppleSmartBattery) for SM8635"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "<local-dump>/os4040/live-fdt.dts",
+  "<local-dump>/dumpsys-battery.txt",
+  "boards/muyu/board.toml",
+  "drivers/soc/power/.clang-format",
+  "drivers/soc/power/protocol/BatteryBattmgr.h",
+  "drivers/soc/power/protocol/BatteryBattmgr.c",
+  "drivers/soc/power/MuyuPowerValues.h",
+  "drivers/soc/power/MuyuChargePolicy.h",
+  "drivers/soc/power/MuyuBattmgrClient.h",
+  "drivers/soc/power/MuyuPower.cpp",
+  "drivers/soc/power/MuyuPower.json",
+  "drivers/soc/adsp/MuyuAdspCore.json",
+  "drivers/soc/power/MuyuPowerSource.cpp",
+  "drivers/soc/power/PmicGlinkUcsi.h",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
+  "drivers/soc/power/tests/run-host-tests.sh",
+]
+findings = [
+  "Hardware contract verified from live-fdt.dts & dumpsys-battery.txt: qcom,pmic_glink on PMIC_RTR_ADSP_APPS (msm/adsp/charger_pd), pm7550ba@7, smb1393@34/@35, 1S2P dual-parallel ~8850 mAh Li-poly (fg1 + fg2, 4410 mV / 7963 mAh at 99%, mi,cycle_volt up to 4530 mV, qcom,shutdown-voltage 3150 mV, mi,thermal 16-level table 12300..500 mA).",
+  "Implemented standalone power subsystem under drivers/soc/power/ (BatteryBattmgr.c, MuyuPowerValues.h, MuyuChargePolicy.h, MuyuBattmgrClient.h, MuyuPowerSource.cpp) multiplexed on PMIC_RTR_ADSP_APPS owner 0x800a alongside UCSI (0x800b) and PAN (0x800c) inside PianoUsbHost (muyu-power=2 default active; muyu-power=1 read-only, muyu-power=0 inert).",
+  "2026-12-14 Stage 1 device-verified read-only telemetry on <target-unit> (pure RAM fastboot boot, power-stage1/boot-persistent.img 3a3fb767..., DBGC log ../muyu-build/power-stage1/power-stage1-xnu.log 115599 B sha256 90cd4b0c..., muyu-power=1 muyu-power-delay=10 piano-reset-after=70 data-store-flatten=0, 0 panics): ADSP booted in 218 ms, UCSI v1.10 ready, BATTMGR auto-detected PbmLayoutQti (layout=2, assumed=0) on cycle 1 with err=0 to=0 across 333+ responses.",
+  "Stage 1 wire telemetry matched Android /sys/class/power_supply/{battery,usb}/uevent 1:1: cap=4300 (43%), vbat=3852..3834 mV, ibat DischargePositive (+330..+1111 mA), temp=3030..3040 (30.3..30.4 C), cc=3381 mAh, des=8850 mAh, full=8221 mAh, bcyc=70, uon=1, vbus=5079..5221 mV, icl=1200000 uA, uadap=6 (USB PD), publishing AppleSmartBattery cleanly.",
+  "Stage 1 hardware discovery & fix: BATT_CHG_CTRL_LIM (prop 10) and prop 11 returned clim=0 and clmax=15 (thermal mitigation index 0..15 mapping to live-fdt.dts mi,thermal, not uA), while USB_INPUT_CURR_LIMIT (prop 5) uses uA. Updated MuyuChargePolicy.h to auto-detect clmax<=64 as thermal-index mode (hold->15, cap->mi,thermal index, restore->0) and refined MuyuPowerValues.h weak-adapter net-drain charging flag.",
+  "2026-12-14 Stage 2 device-verified active charging control on <target-unit> (pure RAM fastboot boot, power-stage2/boot-persistent.img e15e090d..., kernelcollection-persistent.bin fe79f9e3..., DBGC log ../muyu-build/power-stage2/power-stage2-xnu.log 118023 B sha256 5d87b087..., muyu-power=2 muyu-power-delay=10 muyu-charge-ma=3000 muyu-power-selftest=1 piano-reset-after=70 data-store-flatten=0, 0 panics, NativeRamBlock state 7 kept): ADSP ready in 223 ms, PbmLayoutQti (layout=2, assumed=0), thermalIndexMode=1 (clmax=15), 41 BATTMGR cycles (784+ responses, err=0 to=0).",
+  "Stage 2 active writes, immediate readbacks, and beginStop restore verified all 7 writes with res=0 ref=0: boot-arg muyu-charge-ma=3000 wrote val=10 (0xa) -> readback clim=10; runtime set_charge_cap_ma(5000) wrote val=7 -> clim=7; set_input_suspend(true/false) wrote USB_INPUT_CURR_LIMIT (prop 5) val=0 and val=0xffffffff with res=0 (rawIcl remained 0 while UCSI acted as PD DFP provider and uon=0); set_charge_cap_ma(0) wrote val=0 -> clim=0; set_charge_cap_ma(1500) wrote val=13 (0xd) -> clim=13; beginStop() flushed baseline restore val=0 (pending=0 ok=7 ref=0). Post-boot Android _a confirmed clean state (CHARGE_CONTROL_LIMIT=0, STATUS=Charging, ONLINE=1, INPUT_CURRENT_LIMIT=1200000).",
+  "2026-12-14 Stage 3 live verification on <target-unit> (muyu-power=2, RAM boot, macos_nvram DBGC log): Xiaomi OEM 0x50/0x51 dual-cell auth (authentic=1, slave_authentic=1), automatic UCSI SET_UOR(DFP) DR_SWAP, and zero-secret 10-step SVID 0x2717 PD VDM handshake (15/15 SETs res=0, 3499+ GLINK replies err=0/to=0) unlocked dual smb1393 charge-pump direct charging: imax=6100 mA, icl=6100 mA, vbus=8.813 V, vbat=4.155 V, net battery ibat=9540 mA peak (~40W battery / ~48W input) and 8.663 V / 6685 mA sustained at 51% SoC.",
+  "Code review & codestyle wrap-up: added drivers/soc/power/.clang-format (4-space, 132 col, C++20), fixed VDM retry backoff / bounded 3-error cleanup (verify_process=0) / mid-VDM beginStop() restore, fixed MuyuBattmgrClient reconnect lastSetDoneSeen_/portHint reset & duplicate back-to-back refresh cycles, updated InstantAmperage to signed 64-bit OSNumber and edge-triggered kIOPMPowerEmergency, added C API NULL/bounds guards and pruned dead code; passed strict -Werror static checks plus 4 power and 11 USB host ASan/UBSan test suites.",
+]
+next_action = [
+  "Optional post-wrap-up polish: verify muyu-charge-limit=80 hold/resume hysteresis above 80% SoC in desktop UI and remove any explicit muyu-power=1 override in existing macos_esp boot-args when next refreshing BOOT.BIN/macos_esp.",
+]
+
+[[area]]
+id = "audio_speakers_sm8635"
+title = "音频"
+review = "复测双工播放、录音和停机释放"
+name = "Built-in Quad Speakers & Dual Microphones (4x AW88261 + WCD9395 + SoundWire v2 + AudioReach Core Audio Full-Duplex) for SM8635"
+status = "host-verified"
+sources = [
+  "<local-dump>/os4040/live-fdt.dts",
+  "<local-dump>/os4040/firmware/aw882xx_acf.bin",
+  "boards/muyu/board.toml",
+  "tools/muyu-audio-acf.py",
+  "drivers/board/muyu/audio/.clang-format",
+  "drivers/board/muyu/audio/MuyuAudio.h",
+  "drivers/board/muyu/audio/AmpBus.h",
+  "drivers/board/muyu/audio/PlaybackAmps.h",
+  "drivers/board/muyu/audio/SpeakerMix.h",
+  "drivers/board/muyu/audio/capture/SoundWire.cpp",
+  "drivers/board/muyu/audio/capture/Wcd9395.cpp",
+  "drivers/board/muyu/audio/capture/CaptureHardware.cpp",
+  "drivers/board/muyu/audio/capture/HardwareJobs.cpp",
+  "drivers/board/muyu/audio/output/OutputVolume.h",
+  "drivers/board/muyu/audio/output/AudioControl.h",
+  "drivers/board/muyu/audio/output/AudioCapture.h",
+  "drivers/board/muyu/audio/output/PianoAudioDevice.cpp",
+  "drivers/board/muyu/audio/output/MuyuAudioOutput.cpp",
+  "drivers/board/muyu/audio/reach/PianoAudioReach.c",
+  "drivers/board/muyu/audio/reach/PcmDma.cpp",
+  "drivers/board/muyu/audio/tests/run-host-tests.sh",
+  "drivers/board/muyu/audio/backend/MuyuPlayback.inc",
+  "drivers/board/muyu/audio/backend/MuyuCapture.inc",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/adsp/AudioChannel.h",
+  "drivers/board/muyu/audio/backend/MuyuAudioBackend.cpp",
+  "drivers/board/muyu/audio/backend/MuyuAudioBackend.json",
+  "drivers/board/muyu/audio/tests/audio_binding.cpp",
+]
+findings = [
+  "Stage 3 splits MuyuAudioBackend from USB and ADSP core. Device observations below predate this split. Host comparison matched 40,804 combinations of volume, balance, mute and L/R swap against Stage 2.",
+  "Verified SM8635 (muyu) quad-speaker hardware contract from live-fdt.dts, stock OS4.0.4.0 aw882xx_acf.bin (SHA-256 3a30a303...), and gpr_send_pkt ftrace: 4x AW88261 amps (DEVID 0x2113) on bit-banged TLMM GPIO44/45 (0x34..0x37, resets GPIO30/149/123/124 with GPIO149 eGPIO bit 12), LPI6..9 pinmux (0x06e86000), apps-smmu SIDs {0x1001, 0x1081, 0x1061} (bank 67 -> IOVA 0x10000000), adsp_apps GLINK GPR, and LPAIF_VA DAI (lpaif_type=3, intf_idx=0, sync_mode=0, data_delay=1, 48 kHz 4-slot 32-bit TDM).",
+  "Implemented standalone audio pipeline across PianoUsbHost (MuyuAdspGlink.cpp / MuyuPlayback.inc / MuyuCapture.inc / PcmDma.cpp / PlaybackAmps.h / capture/) and independent frontend kext com.unixnu.driver.MuyuAudioOutput (MuyuAudioOutput.cpp + PianoAudioDevice.cpp publishing IOAudio2Device UID 'Speaker' and 'Mic').",
+  "Device-verified silent2, tone1, coreaudio1/2, interactive1 (21,534 continuous periods / 0 errors), and slottest2 (correct landscape L={0,2}, R={1,3} slot routing).",
+  "Implemented and device-verified built-in dual microphones (WCD9395 0x0217:0x010e via SoundWire v2 TX master 0x06d30000 UID 3 & RX master 0x06ad0000 UID 4, LPASS va_macro 0x06d44000 / tx_macro 0x06ae0000 / rx_macro 0x06ac0000, LPI GPIO 12 reset, VRM bobb1+ldob7 1800 mV, AMIC1/5 -> ADC1/4 -> DEC0/1, AudioReach CODEC_DMA-LPAIF_RXTX-TX-3 on disjoint GPR ports (1,2,AR_PORT_DATA+1) & upper 32 KiB PCM window): Stage 1/2 self-test (muyu-audio=130) returned=403 errors=0 dropped=0 frames=193440 nonzero=193251 peak=16022 clipped=0; Stage 3/4 Core Audio full-duplex interactive soak (muyu-audio=192) published mask=0x3 devices=3 stage=4 with 17 Speaker cycles (error=0, undo=0) and 10 Mic sessions (up to 665k frames, late-periods=0), 0 panics.",
+  "Capture code review, codestyle & de-restriction wrap-up (2026-12-15/17): added HardwareJobs::cancelHardwareJobs() teardown sync + lock/action null guards; guarded MuyuCapture::nextDeadline() under gAudioLock with epoch bump on wake, bumped capture pump late_ms to 1500 ms, narrowed permanent disabled lockout to mapUncertain/clockUncertain and added bounded 3x mid-stream auto-recovery; guaranteed captureHardwareOff() always restores clocks/pins even on SoundWire/WCD stop errors and made rxBus attach soft-reported (CaptureRxAttached); defaulted muyu-audio=192 (full-duplex Speaker+Mic out of the box), removed 130 mode hijack (explicit muyu-audio-mic-test=1), wired runtime/boot-arg muyu-mic-adc-gain (0..31) & muyu-mic-dec-gain (0..84), fixed PianoAudioDevice::run() mic reanchor underflow & narrowband CVSD Codec_Frame_Size=0 in ErhaiBtHciShim.h, and added host unit tests + style verification.",
+  "Wrap-up & relaxed arbitrary limits (2026-12-17): relaxed PlaybackAmps.h soft temperature sanity bounds from (-10..65 C) to (-20..105 C) while keeping hardware SYSST OTHS fault gating; relaxed SpeakerMix.h muyu-audio-atten clamp floor from 0x40 (-8 dB) to 0x18 (-3 dB) while preserving default 0x18 (updated from 0x60) (-12 dB); replaced exact 0x801/0x203 GPIO preflight matches in AmpBus.h with bitwise mux/eGPIO checks; narrowed MuyuPlayback.inc speakerFailed lockout to actual DSP-down/unmap uncertainty rather than harmless undo_errors and expanded AudioGpr (15 s / 20 attempts) + probeCoreReady() (up to 30 attempts with 10 s backoff); made tools/muyu-audio-acf.py accept any structurally+CRC-valid aw882xx_acf.bin revision by default (strict hash gated behind --strict-stock); current default muyu-audio=192 (full duplex, muyu-audio=0 to disable).",
+  "Host tests (drivers/board/muyu/audio/tests/run-host-tests.sh, C11 + C++20 ASan/UBSan) and XNU 27.3 persistent KC build (0 audio warnings) all passed.",
+  "v-z68d-phase2 (c5631e6) P2-4 baseline: Audio TCC mic security, ADSP capture recovery, CoreAudio 27.3 dsrc (Internal Speakers / Internal Microphone), and 4-way speaker rotation intact.",
+]
+next_action = [
+  "Verify MuyuAudioBackend with USB host off, including stereo routing, volume and simultaneous dual-mic recording.",
+  "Optional post-wrap-up polish: verify stereo balance slider and sleep/wake resume in desktop UI, and add runtime AW88261 IV monitor/profile 6/10 support if desired.",
+]
+
+[[area]]
+id = "input_buttons"
+title = "物理按键"
+review = "对比短按、长按和策略退出"
+name = "Physical Buttons (Power / Volume Up / Volume Down) for SM8635"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "boards/muyu/board.toml",
+  "drivers/board/muyu/input/board-header.py",
+  "drivers/board/muyu/input/.clang-format",
+  "drivers/board/muyu/input/HidReports.h",
+  "drivers/board/muyu/input/SpmiObserver.h",
+  "drivers/board/muyu/input/Buttons.h",
+  "drivers/board/muyu/input/PowerKey.h",
+  "drivers/board/muyu/input/PianoInput.cpp",
+  "drivers/board/muyu/input/PianoInput.json",
+  "drivers/board/muyu/input/tests/buttons_host.cpp",
+  "drivers/board/muyu/input/tests/run-host-tests.sh",
+  "tools/build-support/drivers.py",
+  "tools/build-support/collection.py",
+  "tools/build",
+]
+findings = [
+  "Implemented com.unixnu.driver.PianoInput (drivers/board/muyu/input/) reading PMK8550 PON (PPID 0x013, KPDPWR bit 7 active-high = Power, RESIN bit 6 active-high = Volume Down) and PMXR2230@1 GPIO6 (PPID 0x18d, bit 0 active-low = Volume Up) over read-only SPMI PMIC Arbiter v7 observer channels (0x0c400000 / 0x0c42d000 / 0x0c440000) serialized by the shared PianoSpmi.h bus lock (piano_spmi_words in ARMPlatformStandIn).",
+  "board-header.py generates MuyuInputBoard.h from boards/muyu/board.toml [spmi] and [input] with alignment, PPID range, and non-overlapping bitmask validation.",
+  "Publishes a pure 3-key Consumer Control IOHIDDevice (Usage Page 0x0C / Usage 0x01, VID 0x1af4 / PID 0x5042, Built-In = true, matched by in-kernel IOHIDEventDriver) with Power (0x30), Volume Increment (0xE9), Volume Decrement (0xEA) and no Keyboard collection or Report ID.",
+  "Includes 32 ms debounce with initial-state arming and fault release, adaptive polling (10 ms busy / 40 ms idle, plus piano-input-dark=MS via NativeGopDisplay piano-display-power), PianoPowerContract sleep/wake poll-thread parking and re-arming, and optional PianoPolicy 1.5 s short/long-press hook (pass-through when PianoPolicy is absent).",
+  "2026-12-14 device-verified on <target-unit> (pure RAM boot ../muyu-build/input-stage1/boot-persistent.img SHA-256 0ff02e5416631f6abdc5655d1d32755dee8513c33c0aebabefb0d05739515ad5, data-store-flatten=0, piano-input=2, DBGC log input-stage1-xnu.log 161,788 B, 0 panics): SPMI arbiter 70010000 (896 peripherals), PMK8550 PON APID 476 EE 0, PMXR2230 GPIO6 APID 503 EE 0, IOHIDEventDriver attached (1 user client), 3080 SPMI tx (err=0, timeout=0, waited=0, max hold 28 us), 1529 wakeups in 60 s (93 at 10 ms busy, 1436 at 40 ms idle), 40 HID reports all handleReport 0. On-screen verified Vol+, Vol- HUD and long-press Power (~1.5-2 s) shutdown/restart dialog; short-press Power hardware edges (0x30 down/up, PON [10] 90->10) were reported cleanly and ignored by macOS because boards/muyu/board.toml currently sets sleep-disabled = 1 and PianoBacklight / PianoPolicy are not yet wired.",
+  "Wrap-up: switched default boot-arg to piano-input=1 (set piano-input=0 to disable, piano-input=2 for verbose logs); re-verified bash drivers/board/muyu/input/tests/run-host-tests.sh (strict -std=c++20 -Wall -Wextra -Werror + ASan/UBSan all passed) and python3 tools/build collection --persistent-data --output ../muyu-build --inputs ../muyu-inputs (../muyu-build/kernelcollection-persistent.bin SHA-256 81c7fffa3d93714f63e78c0dabb97d7ccc6636f3bbc4b0e5e9b1cc765e53a42d, 92 entries / 377 private segments, vtable check PianoHIDDevice vs IOHIDDevice: 0 problem slots).",
+  "2026-12-17 Adversarial button restriction cleanup: refactored Debounce (Buttons.h) to per-key independent 20 ms debounce (down from 32 ms) and 25 ms idle polling (down from 40 ms), isolated PON vs GPIO6 SPMI read failures via per-PMIC validity masks (updateMasked), lowered PowerKey short/long hold threshold to 600 ms (down from 1500 ms) with Vol+/Vol- combo suppression, restricted Power hold in PianoInput::policy() to acting PianoPolicy (piano-policy >= 2 && piano-policy-powerkey != 0), and added a 20 ms pulse on declined fallback. Re-verified 26-file style audit (issues=0), -Wshadow/-Wsign-conversion checks, all 4 host test suites, and persistent KC build (../muyu-build/native-metal-v2/kernelcollection-persistent.bin SHA-256 44e75bbe0c8463c4b7a0b0bfc6bbedb51de4ced15e072994ea00eccff45f4830, 95 entries / 389 private segments, vtable check PianoHIDDevice vs IOHIDDevice: 0 problem slots).",
+]
+next_action = [
+  "The 12 GB a1guard trial confirmed one short press for system sleep and a second for direct PON wake (docs/muyu-ddr-resources.md). Verify lock policy separately in the daily profile.",
+]
+
+[[area]]
+id = "display_backlight_ktz8866"
+title = "背光"
+review = "验证双灯调光与音频并发"
+name = "Dual KTZ8866 Backlight (MuyuBacklight / ErhaiBacklight) for SM8635"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "boards/muyu/board.toml",
+  "drivers/board/muyu/backlight/board-header.py",
+  "drivers/board/muyu/backlight/.clang-format",
+  "drivers/board/muyu/backlight/BacklightLogic.h",
+  "drivers/board/muyu/backlight/MuyuBacklight.cpp",
+  "drivers/board/muyu/backlight/MuyuBacklight.json",
+  "drivers/board/muyu/backlight/tests/backlight_host.cpp",
+  "drivers/board/muyu/backlight/tests/run-host-tests.sh",
+  "drivers/board/muyu/audio/BitI2c.h",
+  "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp",
+  "tools/build-support/drivers.py",
+  "tools/build-support/collection.py",
+  "tools/build",
+]
+findings = [
+  "Hardware contract derived from <local-dump>/os4040/live-fdt.dts and stock msm_drm.ko (ktz_update_status): muyu uses dual KTZ8866 @0x11 on i2c-2 (qup0_se0, TLMM GPIO 52/53, shared with wcd939x_i2c@0e) and i2c-7 (qup1_se4, TLMM GPIO 176/177), writing only regs 0x04 (LSB bits 2:0), 0x05 (MSB bits 10:3, range 0..2047, min_code 17, default_code 1400, 2.0..800.0 nits, 228 codes/octave), and 0x08 (0x7f on / 0x3f off) without touching 0x01/0x02/0x03/0x09/0x11/0x15.",
+  "Implemented com.unixnu.driver.MuyuBacklight (IOClass ErhaiBacklight) reusing pianoaudio::BitI2c over TLMM bit-banged I2C with NativeGopDisplay ErhaiBacklightNits / ErhaiBacklightDisplay callouts.",
+  "2026-12-14 Stage 1 device-verified read-only KTZ8866 survey on <target-unit> (pure RAM fastboot ../muyu-build/backlight-stage1/boot-persistent.img SHA-256 f5a14f8ea68a0e3cf0f57fcbd787295926f18b2902098bcb27aa32ea5c0cf3ff, DBGC log ../muyu-build/backlight-stage1/backlight-stage1-xnu.log 139857 B SHA-256 f949cfd0efb3a1ca55ddac939fc09e83abaef0c57a03d491e00a0afe94800ee7, erhai-backlight=1 piano-policy=0 data-store-flatten=0 piano-reset-after=70, 0 panics, NativeRamBlock Data store state 2 resumed): both lamps read cleanly with zero I2C errors — survey lamp 0 (GPIO 52/53 addr 0x11): id=21 cfg1=53 cfg2=cd bl_lsb=06 bl_msb=ad bl_en=7f bias=9f flags=00 (code=1390 on=1); survey lamp 1 (GPIO 176/177 addr 0x11): id=21 cfg1=53 cfg2=cd bl_lsb=06 bl_msb=ad bl_en=7f bias=9f flags=00 (code=1390 on=1).",
+  "2026-12-14 Stage 2 device-verified active backlight control on <target-unit> (pure RAM fastboot ../muyu-build/backlight-stage2/boot-persistent.img SHA-256 e8636999030d3d66a1a12a1696ba191f6f5e08962ec763ff271cd083d81ff3c7, DBGC log ../muyu-build/backlight-stage2/backlight-stage2-xnu.log 162824 B SHA-256 1ae391bc08cc1235fd56201a07787891ce40fe5771d31fcb80a46525592184f4, erhai-backlight=2 piano-policy=2 piano-input=2 data-store-flatten=0 piano-reset-after=130, 0 panics): MuyuBacklight ready (inherited code 1390, bl_en 0x7f/0x7f, display power 1); NativeGopDisplay PianoSwapBrightnessV1 delivered 128+ updates (16.16 fixed-point nits 435910..32757902) to ErhaiBacklight with rc=0, zero I2C errors, and smooth symmetrical dual-half brightness confirmed on screen.",
+  "Wrap-up: promoted erhai-backlight=2 as default in MuyuBacklight.cpp and NativeGopDisplay.cpp (erhai-backlight=0 disables, 1 read-only survey); applied P2 & codestyle review fixes (runtime syncLamps I2C recover() on retry, Lamp::acquire partial cleanup, .clang-format + <=132 col wraps); re-verified board-header.py + strict C++20 -Werror ASan/UBSan host tests (backlight_host: all passed) and XNU 27.3 persistent KC build (../muyu-build/kernelcollection-persistent.bin SHA-256 c9f87a4758e7814e2bdddd610f729357dba2536d8750b4a1c3c3d2baf8a182f3, 94 entries / 385 private segments, MuyuBacklight 313 pointers, NativeGopDisplay 871 pointers, 0 problem slots).",
+]
+next_action = [
+  "Repeat cold wake during active playback. The 12 GB rawvt trial with VideoToolbox ready and idle advanced both interfaces by five frames and opened the backlight after latch. The later display-only wake had a transient cursor underrun (docs/muyu-sleep-wake.md).",
+]
+
+[[area]]
+id = "power_policy"
+title = "电源策略"
+review = "验证合盖唤醒和长时间电池待机"
+name = "Short/Long Press Power Policy (PianoPolicy + MuyuTouchBlank)"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "drivers/common/policy/Policy.h",
+  "drivers/common/policy/.clang-format",
+  "drivers/common/policy/Sm8750Policy.cpp",
+  "drivers/common/policy/Sm8750Policy.json",
+  "drivers/common/policy/tests/policy_host.cpp",
+  "drivers/common/policy/tests/run-host-tests.sh",
+  "drivers/board/muyu/touch/MuyuTouch.cpp",
+  "tools/build-support/drivers.py",
+  "tools/build-support/collection.py",
+]
+findings = [
+  "Implemented standalone com.unixnu.driver.Sm8750Policy (drivers/common/policy/) without thermal dependency, wiring short-press Power (<1.5 s) -> ErhaiBacklightBlank(1/0) + MuyuTouchBlank(1/0) + requestUserActive/kIOPMSleepNow vs long-press (>=1.5 s) pass-through to macOS shutdown dialog.",
+  "Added lock-free atomic policyBlank flag and callPlatformFunction(\"MuyuTouchBlank\") to MuyuTouch.cpp so display blanking suppresses touch polling/reports without affecting native DisplayPowerState transitions.",
+  "2026-12-14 Stage 2 device-verified on <target-unit> (erhai-backlight=2 piano-policy=2 piano-input=2, ../muyu-build/backlight-stage2/backlight-stage2-xnu.log 162824 B SHA-256 1ae391bc08cc1235fd56201a07787891ce40fe5771d31fcb80a46525592184f4, 0 panics): PianoPolicy started acting with sleep=off (blankOnNoSleep=1), handled 3 short-press blank/unblank cycles cleanly (132/144 ms, 132/119 ms, 187/131 ms: blankDisplay backlight=0 touch=0 -> MuyuTouch policy blank 1 & panel off/parked -> unblankDisplay -> MuyuTouch policy blank 0 & panel on; MuyuTouch frames=9000 err=0), and passed through long-press Power (>=1500 ms) as HID Power report 0x01/0x00 (handleReport 0) with on-screen shutdown dialog confirmed.",
+  "Reverted temporary virtual-keyboard lock shortcut workaround (Muyu Lock Key / Ctrl+Cmd+Q) so PianoInput stays a pure 3-key Consumer Control HID device (27-byte descriptor) ahead of upcoming SM8635 frame-sleep / system-sleep integration; promoted piano-policy=2 default, fixed P1/P2 review findings (CAS in PianoPolicy::powerPublished, fStopped/fSysctlRegistered teardown guards, MuyuTouchHID::updateDisplayPower prevBlank wakeup fix, PianoInput::free() symmetric cleanup, .clang-format + <=132 col wraps), and re-verified 23-file style audit (issues=0), input/policy/backlight/touch host suites, and persistent KC (../muyu-build/kernelcollection-persistent.bin SHA-256 c9f87a4758e7814e2bdddd610f729357dba2536d8750b4a1c3c3d2baf8a182f3, PianoPolicy 318 pointers, MuyuTouch 700 pointers, PianoHIDDevice vs IOHIDDevice: 0 problem slots).",
+  "2026-12-17 Aligned PianoPolicy kLongPressMs to 600 ms (Policy.h) and published piano-policy-powerkey property before registerService() so PianoInput skips Power-hold whenever piano-policy=1 or piano-policy-powerkey=0; verified in ../muyu-build/native-metal-v2/kernelcollection-persistent.bin (SHA-256 44e75bbe0c8463c4b7a0b0bfc6bbedb51de4ced15e072994ea00eccff45f4830, PianoPolicy 318 pointers, 0 problem slots).",
+]
+next_action = [
+  "The 12 GB a1guard trial verified physical short-press sleep and direct PON wake. Validate lock policy, lid wake and sustained battery standby separately from the 60 s test timer.",
+]
+
+[[area]]
+id = "video_iris_sm8635"
+title = "视频编解码"
+review = "验证播放中挂起，复核登录超时和编码队列"
+name = "Hardware Video Codec (Iris 3.0 2P / vpu30_2v.mbn + VideoToolbox)"
+status = "code-written"
+legacy_status = "device-verified"
+evidence_incomplete = true
+sources = [
+  "boards/muyu/board.toml",
+  "drivers/common/smmu/Sm8750SmmuLock.h",
+  "drivers/common/smmu/Sm8750SmmuLock.cpp",
+  "drivers/soc/display/common/PianoIrq.h",
+  "drivers/soc/video/PianoVideo/VideoHw.h",
+  "drivers/soc/video/PianoVideo/VideoIrq.h",
+  "drivers/soc/video/PianoVideo/VideoPower.h",
+  "drivers/soc/video/PianoVideo/VideoOpp.h",
+  "drivers/soc/video/PianoVideo/VideoRpmh.h",
+  "drivers/soc/video/PianoVideo/VideoSmmu.h",
+  "drivers/soc/video/PianoVideo/VideoHfi.h",
+  "drivers/soc/video/PianoVideo/VideoStreamState.h",
+  "drivers/soc/video/PianoVideo/VideoBuffers.h",
+  "drivers/soc/video/PianoVideo/VideoGeometry.h",
+  "drivers/soc/video/PianoVideo/VideoArena.h",
+  "drivers/soc/video/PianoVideo/VideoMixedArena.h",
+  "drivers/soc/video/PianoVideo/VideoDirectAttributes.h",
+  "drivers/soc/video/PianoVideo/VideoDirectMode.h",
+  "drivers/soc/video/PianoVideo/VideoDirect.h",
+  "drivers/soc/video/PianoVideo/VideoEncode.h",
+  "drivers/soc/video/PianoVideo/VideoTiming.h",
+  "drivers/soc/video/PianoVideo/VideoDecodeControls.h",
+  "drivers/soc/video/PianoVideo/VideoSession.h",
+  "drivers/soc/video/PianoVideo/VideoBringup.h",
+  "drivers/soc/video/PianoVideo/PianoVideo.cpp",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoCodec.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoAVC.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoAV1.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoHEVC.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoHevcRandomAccess.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoCadence.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVP9.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVTContract.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVTSurface.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoNative.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVTParavirt.cpp",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVTHost.cpp",
+  "drivers/soc/video/PianoVideo/tests/run-host-tests.sh",
+  "drivers/soc/video/PianoVideo/tests/encode_host.cpp",
+  "drivers/soc/video/PianoVideo/tests/upgrade_4k_host.cpp",
+  "drivers/soc/video/PianoVideo/tests/vt_contract_host.cpp",
+  "drivers/soc/video/PianoVideo/tests/vt_4k60_host.cpp",
+  "drivers/soc/video/PianoVideo/tests/multisession_host.cpp",
+  "tools/build-support/drivers.py",
+  "tools/build-support/collection.py",
+]
+findings = [
+  "Verified from OS4.0.4.0 live-fdt.dts, gcc-cliffs.ko, videocc-pineapple.ko, clk-qcom.ko, live dmesg, and msm_video.ko: muyu uses Iris 3.0 2-pipe (qcom,cliffs-vidc @0xaa00000, SPI 174, kVppPipes=2, carveout video_region@9899c000 8 MiB, firmware /odm/firmware/vpu30_2v.mbn 2331336 B SHA-256 900bd7ff545789b8a0c4cac214a842dfa16071f51bcdc286c12a1d520a7540e9, PROD_IRIS3_2P).",
+  "Verified SM8635 cliffs clocks & power: GCC AHB 0x32004 / AXI0 0x32018 (no gcc_video_xo_clk); VIDEO_CC 0x0aaf0000 uses Lucid EVO PLL0 (L=0x1e 576 MHz, cal_l=0x44, alpha=0, mvs0_clk_src cfg_src=2, /3 = 192 MHz lowest OPP, GDSCs 0x804c/0x80a4, branches 0x8064/0x80b8/0x80f4/0x8124/0x8140, no freerun clocks), cliffs_reg_preset_table (0xb0088, 0x10830..0x10838, 0xa013c), and RPMh DRV-2 @0x17a20000.",
+  "Fixed concurrent apps_smmu bank preemption race discovered during initial L5 run (nvram-l5.log SHA-256 1b354d90..., where MuyuAudio claimed bank 66 while PianoVideo ran power.on()): added Sm8750SmmuLock.h (sm8750_apps_smmu_owner) serialization in PianoVideo.cpp::KernelHw::smmuLock() and under-lock stale-plan replanning in VideoBringup.h::smmuApply()/teardown(). All 9 ASan/UBSan host suites (run-host-tests.sh, including bringup_host concurrent-preemption regression) and persistent KC build (23b4f9fa797ac6852c4656500e1acab8e6edf745df52121e0e850f53ab560a62, com.unixnu.driver.PianoVideo linked, 1108 pointers, 0 problem slots) passed.",
+  "2026-12-17 L1 device-verified on <target-unit> (volatile fastboot boot boot-video-l1.img fd33c0a6..., data-persist=2 data-store-flatten=0, NativeRamBlock state 7 kept, nvram-l1.log 304,876 B SHA-256 f737e1ff..., 0 panics): cold GCC ahb/axi0/axi1 off, SMMU 110 groups (103 free), 71 banks, coherent walks yes, 123 MMIO loads, 0 stores, 0 map failures.",
+  "2026-12-17 L2 device-verified on <target-unit> (boot-video-l2.img 8003c816..., nvram-l2.log 301,921 B SHA-256 0e4e92bd..., 0 panics): RPMh MXC hlvl 3 (0x80), MMCX hlvl 6 (0x140 display floor), BCM MM1 on, PLL0 locked 576 MHz, mvs0 192 MHz (OPP 0), MVS0C/MVS0 GDSCs powered, core version 80120002, clean collapse + 4 cliffs ARES resets, 0 warnings, V1 ok: 1/1 cycles.",
+  "2026-12-17 L3 device-verified on <target-unit> (boot-video-l3.img 4fe04ff8..., nvram-l3.log 378,291 B SHA-256 e15e9374..., 0 panics): vpu30_2v.mbn (2,331,336 B, SHA-256 900bd7ff...) loaded from macos_esp (/EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn), PAS init_image(9) / mem_setup(9) / auth_and_reset(9) / MP_VIDEO_VAR (0x42000c08) / PAS shutdown(9) all ok (status 0, x0 0, x1 0), V2 ok: 1/1 cycles.",
+  "2026-12-17 L4 device-verified on <target-unit> (boot-video-l4.img 2b92f1c1..., nvram-l4.log 401,859 B SHA-256 d4b2f43e..., 0 panics): firmware '14:video-firmware.3.4-75ad4eb9657cf50ee663b05f78c01d6ceccd5632 PROD_IRIS3_2P :hyd-lablnx446', V3 first-HFI PASS (handshake 2,025,387 us), collapse/resume 2/2 ok, clean PAS 9 shutdown + S1 domain release + power-off (teardown 0, dma-held 0, fsr 00000000, watchdog 0).",
+  "2026-12-17 L5 device-verified on <target-unit> (boot-video-l5.img a662787b..., nvram-l5-fix.log 472,403 B SHA-256 7127b8f6..., 0 panics): under-lock SMMU replan triggered cleanly on hardware (bank 67 -> bank 66 while MuyuAudio serialized to bank 65); V3 first-HFI PASS; all 4 hardware decode fixtures passed golden NV12 checksums (avc-baseline-320x240 N=9, avc-high-640x360 N=18, hevc-main-320x240 N=5, av1-main-320x240 N=11), V4 outcome first-error 0 stage 0 decoded 4 checksum PASS close 0 teardown 0 dma-held 0, fault-bits 00000000, watchdog 0.",
+  "2026-12-17 L6 device-verified on <target-unit> (boot-video-vt-ram.img d45b7b23..., nvram-l6.log 316,435 B SHA-256 24fdfca1..., 0 panics): AppleVideoToolboxParavirtualizationDriver and AppleVideoToolboxParavirtualizationUserClient published cleanly on IOResources (vt attach: piano-video-vt=1 result=0, V6 bounded AVC streaming ready level 6).",
+  "2026-12-17 Host-verified 4K60 upgrade (IRQ + Zero-Copy Direct Output + 12 GB Mixed Arena + Dynamic 6-Step OPP): wired SPI 174 (GIC INTID 206, level-high) A2H/WD IRQ handling with storm guard (2000/100 ms) and deadline watchdog (VideoIrq.h, PianoIrq.h); added 4K AVC/HEVC geometry planner & multi-tier MixedArena (<=288 MiB Direct / <=320 MiB fallback, Scratch0 reclaim after First-PSC RELEASE_DONE, 3 high-RAM holes rejected in VideoHw.h::isXnuDramPage); added Zero-Copy Direct Output (VideoDirect*.h) with page-granular SMMU L3 leaf rewrite/restore (VideoSmmu.h), dc civac cache maintenance, and lazy CPU-copy fallback; added dynamic 6-step cliffs VIDEO_CC OPP scaling ({192,240,338,366,444,533} MHz, Power::setOpp + opp::Governor, preserving kMmcxDisplayFloor=0x140 and all SM8635 cliffs VideoHw.h constants). All 10 ASan/UBSan -Werror host suites (including bringup_host dynamic OPP & upgrade_4k_host) and persistent KC build (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 cd6ae67715b08b333227243f9d34bb3a370db644f399ac91766fdebfdfb9e606, com.unixnu.driver.PianoVideo 1120 pointers, 0 problem slots, zero PianoVideo compile warnings) passed.",
+  "2026-12-17 Host-verified VT 4K60 & Decode Control upgrade (HEVC Main10 + Full Parameter Sets + Random Access/Seek/Cancel + 5-Stage Timing/FrameClock + VP9/Limit Decode Controls): expanded vt/PianoVideoHEVC.h to retain up to 16 (2048 B) VPS/SPS/PPS NALs in hvcC order without i==0 truncation, deduplicate inline parameter prepends, parse optional sps_sub_layer_ordering_info, and classify IRAP/CRA/BLA/RASL/RADL/TRAIL; fixed VideoSession.h Psc reset wiping Main10 0x000a000a depth and bounded session cancel wait to 250 ms; added vt/PianoVideoHevcRandomAccess.h with DropNoOutput (err=0, inf=3) credit-safe retirement and bounded closeSurface()-before-native-close ZC L3 teardown in PianoVideoVTHost.cpp; added VideoTiming.h 5-stage histograms (AcceptSubmit/SubmitEbd/SubmitFbd/FbdDirect/ReadyAck) and vt/PianoVideoCadence.h FrameClock (prefetch depth 4 for 4K60 Direct, 2..10 ms adaptive wait); added VideoDecodeControls.h gating VP9 via piano-video-vp9 (default 0 -> DisabledFallbackSw cleanly returning -12910 without mutating HW session state) and HEVC Main10 via piano-video-hevc10 (default 1). All 11 ASan/UBSan host suites (including vt_4k60_host) and persistent KC build (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 7e3e0fc349b7ca2963fbf4755de505056bd64b98b3e104c9c8c58f3556798872, PianoVideo 10 objects, 0 compile warnings, com.unixnu.driver.PianoVideo linked 1107 pointers, 0 problem slots) passed.",
+  "2026-12-17 4K60/VT-upgrade L4+L5+VT-RAM device-verified on <target-unit> (volatile fastboot boot only, data-persist=2 data-store-flatten=0, KC 7e3e0fc3...): L4 (boot-video-4k60-l4.img 030c93bd..., nvram-4k60-l4.log 402,082 B SHA-256 602545e9..., 0 panics) attached SPI 174 (INTID 206, attach=ok rc=0 readback=0000a003 router=0, no storm fallback), V3 first-HFI PASS (handshake 1,166,502 us), collapse/resume 2/2 (3 collapses), teardown 0 dma-held 0 watchdog 0 fsr 00000000; L5 (boot-video-4k60-l5.img 0ae91085..., nvram-4k60-l5.log 438,568 B SHA-256 5475f7c3..., 0 panics) ran IRQ-driven HFI (cmd-consumed 113 doorbells 3, SPI 174 attach=ok), mapped 58 MiB / 14,432 arena pages, decoded all 4 golden NV12 fixtures (avc-baseline-320x240 N=9, avc-high-640x360 N=18, hevc-main-320x240 N=5, av1-main-320x240 N=11), V4 outcome first-error 0 stage 0 decoded 4 checksum PASS close 0 teardown 0 dma-held 0 watchdog 0 fault-bits 00000000; VT-RAM (boot-video-4k60-vt-ram.img a12946c5..., nvram-4k60-vt.log 305,243 B SHA-256 b5f50998..., 0 panics) published AppleVideoToolboxParavirtualizationDriver/UserClient cleanly (vt attach: piano-video-vt=1 result=0, V6 bounded AVC streaming ready level 6) with piano-video-irq=1 piano-video-direct=1 piano-video-hevc10=1 piano-video-vp9=0.",
+  "2026-12-17 Live VT diagnostic & full codec adversarial audit fixes: first live desktop session (macos_nvram SHA-256 36d5c70d..., DBGC 1,048,564 B, 0 panics) confirmed SPI 174 IRQ, 533 MHz OPP5 on 4K, Scratch0 reclaim, and ZC Direct on 480x852, while exposing (1) NV12_UBWC DPB UV 16- vs 32-row alignment causing fsr 0x402 @0x823f8400/0x8239d400 on 852x480 & 480x852, (2) 4K frame-0 DoNotOutputFrame fallback hitting 288 MiB cap (-15), and (3) macOS 852x480 allocSize (651,008 B) < page-rounded memLen (651,264 B) false ZC rejection. Fixed all 3 plus portrait/DCI 4K pixel-area bounds (<=4096 edge, <=4096*2176 area), 448/512 MiB budget with >=2x RAW headroom, rate-limited -16 busy logs, 6 MiB MaxAu, multi-SPS/PPS avcC + Filler Data, HEVC 2/4-byte lengthSize / SPS-authoritative level / Dolby Vision NAL 62, RealTime dset, commit-on-success hevcRa, and encoder 420f / 160 Mbps / real hvcC PTL level / SPI 174 IRQ wait / 250 ms encTeardown. All 11 ASan/UBSan host suites (run-host-tests.sh) and persistent KC build (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 3ffe61c48ab9e972fb077278c8d5b7693ba9040f95dee6d5e8e7dce686e49eb2, PianoVideo 10 objects, com.unixnu.driver.PianoVideo linked 1107 pointers, 0 problem slots) passed; repacked volatile RAM boot images (l4 73ff9ced..., l5 76ab6f31..., vt-ram 54f1d623..., vt-live 5148fb07...).",
+  "2026-12-17 Live <target-unit> hardware capability audit & AVC/HEVC 8K30 decode unlock: verified via adb (dumpsys media.player + /vendor/etc/media_codecs_muyu.xml on SM8635 OS4.0.4.0) that stock muyu exposes c2.qti.avc.decoder (Level 6) & c2.qti.hevc.decoder (Main/Main10 High 6) up to 7680x4320@30 (size 96x96..7680x7680, block-count <=138240, 160 Mbps), while c2.qti.av1.decoder (Main8/Main10 L5.1), c2.qti.vp9.decoder (2HDR L5.1), and avc/hevc encoders remain 4K (<=4096). Unlocked AVC/HEVC 8K30 decode across VideoBuffers.h (maxArenaBytes=1280 MiB, 8K binBytesFor ~98.9 MiB, 12 MiB bitstream input, activeRows<=7680), VideoGeometry.h & VideoDecodeControls.h (1088 MiB 8K Direct / 1280 MiB 8K Hard cap with >=2x RAW headroom, AVC/HEVC 7680x4320 / 138240*256 area while keeping AV1/VP9/encode at 4K), VideoSmmu.h & VideoArena.h & VideoMixedArena.h (non-overlapping dual-window 8K ZC IOVA 0x28000000..0x7f800000 + 0xd2000000..0xde800000 at 100 MiB/slot, L1[2]->L1[3] arena crossing 0xc0000000 up to 0xd0400000, CP/UC overlap rejection in rewriteL3Leaves/restoreL3Leaves), vt/* (12 MiB MaxAu, 16 MiB kMaxMessageBytes, 128 MiB kMaxSurfaceBytes, codec-aware vtcontract::format, 8K30 FrameClock 33333 us default), and PianoVideo.cpp (8K ZC stride/table routing + 64K uniquePages spare headroom). All 11 ASan/UBSan host suites (run-host-tests.sh), persistent KC rebuild (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 982e7b079c0cec63c37a1689496207969d42493e5ece2fa35a0a9016aaa3c94d, 112,820,224 B, PianoVideo 10 objects, 95 entries / 389 private segments), and volatile RAM boot images (l4 c458da6a..., l5 f6ea1470..., vt-ram 2a71074e..., vt-live 7eecd5cd...) passed.",
+  "2026-12-18 P0 VT compatibility, ZC prefetch & diagnostic fixes (from live nvram-eval-ordered.log SHA-256 31218f68..., where 4K AV1 decoded 1441+ frames @14.48ms while HEVC Main10 hit 4,604 consecutive -12909 dfrm rejects and DBGC wrapped): implemented deferred synchronous dfrm FlagReply on Demt ACK (8 s deadline + cancel/teardown sweep in VideoStreamState.h & vt/PianoVideoVTHost.cpp) and completionInfo() helper in vt/PianoVideoVTContract.h; relaxed ,dfl high bits / ,fop frame options / optional ssiz & stia in inputRequest(); added structured rate-limited (<=16 + powers of 2) dfrm/send-event reject logging in VTHost/VTParavirt; extended frame-0 ZcAuto prefetch wait to 20 ms with !zcMode releaseOutput() guard in VideoSession.h; added adaptive FrameClock interval seeding without explicit fps/duration (vt/PianoVideoCadence.h) and clamped overflow p95BucketUpperUs() in VideoTiming.h; updated tests/run-host-tests.sh QcomMdt path to drivers/soc/adsp. All 11 ASan/UBSan -Werror host suites (including sync dfrm/fop/missing-atoms/4K30 cadence/p95 overflow coverage), persistent KC (../muyu-build/video-bringup/kernelcollection-persistent.bin 112,820,224 B SHA-256 2628af229ee4e664ec7e4c8798edfba2e9fcc0932a9bf38560bd5b5e6792e57e, PianoVideo 10 objects, 98 entries / 401 private segments), and isolated data-persist=2 volatile RAM boot images (l4 b1052ff6c4a5f39e4046eebb9bd177e24f19b2d9771cb8e9494cb5919c7ad580, l5 6e64132509e6ed7c51836b3f271bd5fb4ca21f0f82b001d5d92eba45144d5131, vt-ram f3bb0ed940aa0d602f923dfbe28eaa9bf9975fe5598dabb06866b2f1af64e163, vt-live 8441a5cda6bd6298bfb830a88b3bc29eb80fe40c293a6525831bf6b05b439443) passed.",
+  "2026-12-18 Multi-session V3 budget scheduler + AV1 Main10 P010 + VP9 Profile 0/2 + IOSurface zero-leak upgrade (informed by UniXNU/QcomIris & UniXNU-xiaomipad8pro 874365c1/aa16d12a/755ac7c9/2fa5c854/d09c35cb/d55b1859/08af603e/4c5915eb): upgraded single-session VTHost/PianoVideo owner to shared V3 PAS 9 / SMMU / HFI core (up to 4 decoders with independent sessionId via ResponseDispatcher, non-overlapping Arena slices in 1280 MiB pool and low ZC windows [0x28000000, 0x7f800000), 13.5 Mpx pixel & 896 MiB wired caps admitting 1x4K+2x1080p or 4x1080p while rejecting dual-4K & over-budget sessions immediately at dsta with -12910 for SW fallback, >=500 ms idle-drained LRU victim eviction, 8K/encode mutual exclusion); unlocked AV1 Main10 (high_bitdepth=1 with seqHdr bitDepth cross-check, irisTp10Width/irisTp10WidestWidth DPB/Partial sizing for dynamic width, PersistBytes=1865728, exact COMV, 0x03000190 HFI_PROP_UBWC_STRIDE_SCANLINE, 0x03000101 P010=3, 0x03000104 pixel stride, 0x0300010a decoderStage 1/2, 0x0300010b=2, piano-video-av110=1 default); aligned VP9 Profile 0/2 (kInputBytesVp9=14155776, PersistBytes=9268992, 2 scratch Bin+Line, no 0x03000155, WebKit L1.0->L5.1 UHD, superframe & 1-byte show_existing_frame, piano-video-vp9=0 default until live verification); hardened IOSurface/ZC teardown ordering (piano_video_native_close before closeSurface, stale duplicate-ID eviction, busy ZC skip, encWorker cleanup ordering, vtsurface::LruCache<16> zero-balance accounting). Preserved SM8635 cliffs constants and muyu 3 high-RAM holes. All 12 ASan/UBSan -Werror host suites (including expanded vt_4k60_host & multisession_host), persistent KC rebuild (../muyu-build/video-bringup/kernelcollection-persistent.bin 112,771,072 B SHA-256 304ddced9a3a84c687549dae37a7babdd0eaea257bf909eba89cb12b980ce03f, com.unixnu.driver.PianoVideo linked 1107 pointers, 100 entries / 409 private segments), and 5 data-persist=2 volatile RAM boot images (l4 3f408e257c68b0c6b70c3534f0a48dcfc1954e802144a4941a76386bbdb48602, l5 08a49ea351bfeb78637e7936fe8ca9e73451b9b78c53a98cd49a66fac05c2624, vt-ram 87a76373c6631f2b879deda172fa9283951096712c666c4fc0aea6ba39d59957, vt-live 6e3e1da4c954b2b55b26a85f6a6ed21cc952ff36a30e162d19fd3607ce46411c, vt-vp9 195d312db6c17552a97997e1a376e3f4669d05747cf2f4780fe1d9cb89946903) passed.",
+  "2026-12-18 host regression fix: VT idle-drain polling previously reset lastActivityUs every ~10 ms, preventing the 500 ms LRU threshold from ever being reached. SessionScheduler::touch now preserves the beginning of a drained idle interval, resets its age on activity, and has exact threshold/repeated-poll/wake regression coverage; PianoVideo ASan/UBSan host tests pass. The <target-unit> live confirmation remains pending. ",
+]
+next_action = [
+  "The 12 GB rawvt trial completed five more timed wakes on USB power with three separately backed HEVC Main10 RAW buffers per session and 699 copied images in total. Test suspend during active playback separately (docs/muyu-sleep-wake.md).",
+  "Review the pre-sleep stage 30 timeout, encoder cold-start queue pressure, concurrent sessions and reopen after failure.",
+]
+
+[[area]]
+id = "dpu_slices_sm8635"
+title = "DPU 模式切换"
+review = "核对 DPU 10.x 图层掩码和带宽"
+name = "PianoDpu Writing Slices (B1c Refresh / B1d PCC Night Light / B1e Panel Sleep) for SM8635"
+status = "host-verified"
+verification_level = "host-verified"
+sources = [
+  "drivers/soc/display/PianoDpu/DpuSlices.h",
+  "drivers/soc/display/PianoDpu/DpuSliceArgs.h",
+  "drivers/soc/display/PianoDpu/DpuRefresh.h",
+  "drivers/soc/display/PianoDpu/DpuPcc.h",
+  "drivers/soc/display/PianoDpu/DpuPanel.h",
+  "drivers/soc/display/PianoDpu/DpuModes.h",
+  "drivers/soc/display/PianoDpu/DpuSlices.cpp",
+]
+findings = [
+  "Code is implemented and default-off (piano-dpu-refresh=0, native-gop-display-night-shift=0, piano-dpu-pcc=0, piano-dpu-panel=0); NativeGopDisplay.cpp aligned default dpuLevel=2 with PianoDpu.cpp while tools/build seeded boots append piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=0.",
+  "P0-3 static audit: DpuHw.h/ErhaiDpuBoard.h timings (htotal=572, vtotal=2310/4620, kVActiveEnd=2284, TOP0 underrun bits 24/26/28/30, DSPP PCC +0x1700) are SM8635-verified, whereas DpuSlices.h:169 and DpuPanel.h:395 still read DPU 12.0 kCtlLayerActive (0x130, reads 0 on SM8635 DPU 10.x so PCC/NightShift refuses active LMs), kDsiResetClocks / kDsiDmaCtrl1 / kIntEnables remain SM8750-origin constants, and voteModeBandwidth() in DpuSlices.cpp is stubbed.",
+  "Host tests (muyu_dpu_host, gop_host, gop_shot_host) pass under ASan/UBSan; host passes do not constitute SM8635 hardware acceptance.",
+]
+next_action = ["核对 DPU 10.x 图层掩码和带宽"]
+
+[[area]]
+id = "wifi_wcn7850"
+title = "Wi-Fi"
+review = "复核 PMF、IGTK 和 WPA3-SAE"
+status = "code-written"
+paths = ["docs/wifi/wifi-history.toml"]
+evidence = ["128 historical Wi-Fi records, including Boot 87/88 offline preparation. Live regression pending."]
+next_action = ["复核 PMF、IGTK 和 WPA3-SAE"]
+
+[[area]]
+id = "cpuidle"
+title = "CPU 空闲态"
+review = "核对 PSCI 状态、延迟限制和 LLCC"
+status = "code-written"
+paths = ["kernel/patches/xnu-12377.121.6/series"]
+evidence = ["SM8635 PSCI and PM policy patches listed in the XNU series."]
+next_action = ["核对 PSCI 状态、延迟限制和 LLCC"]
+
+[[area]]
+id = "muyu_adsp_core"
+title = "MuyuAdspCore"
+review = "验证重试、退出与音频和电源并发"
+status = "code-written"
+paths = ["drivers/soc/adsp/MuyuAdspGlink.cpp"]
+evidence = ["MuyuAdspCore implements GLINK transport for audio and power clients."]
+next_action = ["验证重试、退出与音频和电源并发"]

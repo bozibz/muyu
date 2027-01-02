@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:11:07 +0800
+Subject: [PATCH] tu: Keep the LRZ writes in front of a secondary's own
+ disabling draw
+
+A draw that blends or writes only some of the colors, and writes depth, turns
+off LRZ writes for the draws after it. When it was in a secondary that
+continues a pass, vkCmdExecuteCommands() had merged that into the primary's
+state before it decided what the secondary has to be told, and turned them off
+for all of the secondary, also for the draws in front of that one.
+
+Decide that first. The state of the draws in the secondary already has what
+those before them disabled.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6795,10 +6795,14 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) {
+          assert(tu_cs_is_empty(&secondary->cs));
+ 
+-         tu_render_pass_state_merge(cmd, &secondary->state.rp, &cmd->draw_cs);
+-
++         /* Before the merge: the draws of the secondary carry what those
++          * before them in it disabled, and only what earlier command buffers
++          * did has to be emitted.
++          */
+          TU_CALLX(cmd->device, tu_lrz_flush_valid_at_secondary_rp_boundary)(cmd, secondary->state.lrz, &cmd->draw_cs);
+ 
++         tu_render_pass_state_merge(cmd, &secondary->state.rp, &cmd->draw_cs);
++
+          TU_CALLX(cmd->device, tu_emit_attachment_maps)(cmd, secondary);
+ 
+          result = tu_cs_add_entries(&cmd->draw_cs, &secondary->draw_cs);

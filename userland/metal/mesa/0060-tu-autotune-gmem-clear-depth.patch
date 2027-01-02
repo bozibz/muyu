@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muyu Turnip Contributors <muyu@localhost>
+Date: Mon, 28 Dec 2026 14:30:00 +0800
+Subject: [PATCH] tu/autotune: keep CLEAR + depth multi-draw geometry passes in GMEM
+
+Render passes with CLEAR + a depth attachment and 2-4 draws (e.g. 3
+overlapping 150K-triangle layers on 1024x640 RGBA8+D16) fit cleanly in
+A735's 1.5 MiB GMEM within a small tile count (<= 48 tiles), yet can be
+forced to SYSMEM by ignore_small_rp (< 5 draws) or cold-start bandwidth
+estimation before ZPASS_DONE sample history arrives.
+
+Exempt CLEAR + depth multi-draw passes (>= 2 draws, tiling possible, and
+<= 48 tiles on <= 2 MiB GMEM parts so 0025's high-tile protection stays
+intact) from ignore_small_rp, and when no attachment loads are required
+and ZPASS_DONE history is not yet available, assume half-screen coverage
+instead of zero samples in bandwidth_algo.
+
+Signed-off-by: Muyu Turnip Contributors <muyu@localhost>
+---
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 91d421d..f40266d 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1062,7 +1062,8 @@ struct tu_autotune::rp_history {
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+                                    const struct tu_render_pass_state *rp_state,
+-                                   uint32_t gmem_mult = 11)
++                                   uint32_t gmem_mult = 11,
++                                   bool prefer_gmem_on_cold_start = false)
+       {
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+@@ -1081,15 +1082,24 @@ struct tu_autotune::rp_history {
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+          uint64_t mean_samples = mean_samples_passed.get();
+-         if (rp_state->drawcall_count && mean_samples > 0.0) {
+-            /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+-             * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+-             *
+-             * This is a rough estimate of the bandwidth used by the draw calls in the renderpass for FB writes which
+-             * is used to determine whether to use SYSMEM or GMEM.
+-             */
+-            total_draw_call_bandwidth =
+-               (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++         if (rp_state->drawcall_count) {
++            if (mean_samples > 0) {
++               /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
++                * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
++                *
++                * This is a rough estimate of the bandwidth used by the draw calls in the renderpass for FB writes which
++                * is used to determine whether to use SYSMEM or GMEM.
++                */
++               total_draw_call_bandwidth =
++                  (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++            } else if (prefer_gmem_on_cold_start) {
++               /* Cold-start multi-draw CLEAR+depth geometry pass without attachment loads: avoid defaulting to
++                * SYSMEM before ZPASS_DONE history arrives by assuming half-screen coverage.
++                */
++               total_draw_call_bandwidth =
++                  ((static_cast<uint64_t>(pass_pixel_count) / 2) * rp_state->drawcall_bandwidth_per_sample_sum) /
++                  rp_state->drawcall_count;
++            }
+          }
+ 
+          /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
+@@ -1958,11 +1968,33 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     * A compositor's passes are all this small and most of what it renders. Those that could win in GMEM, by
+     * bandwidth_algo's own inequality with every draw covering the pass once, are worth tuning.
+     */
++   bool has_clear = false;
++   bool has_depth = false;
++   bool has_load = false;
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (att->clear_mask)
++         has_clear = true;
++      if (att->load || att->load_stencil)
++         has_load = true;
++      if (vk_format_has_depth(att->format))
++         has_depth = true;
++   }
++
++   /* Multi-draw CLEAR + depth-tested geometry passes whose color+depth footprint fits cleanly in GMEM
++    * (e.g. <= 48 tiles on <= 2 MiB GMEM parts) should not be bypassed to SYSMEM by ignore_small_rp.
++    */
++   const bool clear_depth_multi_draw =
++      rp_state->drawcall_count >= 2 && has_clear && has_depth &&
++      cmd_state->tiling && cmd_state->tiling->possible &&
++      (!small_gmem || (tiles > 0 && tiles <= 48));
++
+    const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
+    const bool may_prefer_gmem = rp_state->drawcall_count > 0 &&
+                                 (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
+                                    uint64_t(pass->gmem_bandwidth_per_pixel) * gmem_mult + draw_bandwidth;
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 && !may_prefer_gmem &&
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++                          !may_prefer_gmem && !clear_depth_multi_draw &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled)
+@@ -2050,7 +2082,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return history.profiled.get_optimal_mode(history);
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state, gmem_mult);
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state, gmem_mult,
++                                                clear_depth_multi_draw && !has_load);
+ 
+    return default_mode;
+ }

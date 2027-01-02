@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Optional sleep settings for a seeded, temporary mixed16k boot on 12 GB muyu.
+  Use as a tools/build boot recipe with the matching memory map and local
+  display RSC program. Keep the daily profile and on-disk configuration intact.
+  See docs/muyu-ddr-resources.md for the test conditions and counters.
+-->
+<plist version="1.0">
+<dict>
+    <key>NVRAM</key>
+    <dict>
+        <key>Add</key>
+        <dict>
+            <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+            <dict>
+                <key>boot-args</key>
+                <string>-v data-persist=0 data-volatile-reserve-mib=256 native-ufs-esp=0 piano-nvram-log=0 piano-rtc=1 piano-cpuidle=3 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-max=60 piano-sleep-test-light=1 muyu-gpu-turnip=1 muyu-gpu-rscc=1 muyu-sde-mode2=1 muyu-sleep-a1noc=1 piano-video-vt=0</string>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Sun, 20 Dec 2026 15:00:00 +0800
+Subject: [PATCH] arm64: add optional default-off 16 KiB page translation
+
+SPDX-License-Identifier: APSL-2.0
+
+Adapt upstream UniXNU patches/xnu-12377/arm64-bcm2837-16k-option.patch
+to the local XNU 27.3 patch stack. When XNU_ARM64_16K_PAGES is unset or 0,
+4 KiB builds remain unchanged.
+
+- makedefs/MakeInc.def: keep -x assembler-with-cpp in SFLAGS_GEN and
+  forward -DXNU_ARM64_16K_PAGES=1 from CFLAGS_EXTRA.
+- pexpert/pexpert/arm64/BCM2837.h: enable __ARM_16K_PG__,
+  HAS_ARM_INDEPENDENT_TNSZ, and __ARM64_PMAP_KERN_SUBPAGE_L1__ under
+  XNU_ARM64_16K_PAGES=1, undef __ARM64_PMAP_SUBPAGE_L1__, and guard
+  ARM_PARAMETERIZED_PMAP with #ifndef to avoid redefinition with k27 0075.
+- osfmk/arm64/start.s: select TTBR0 (47-bit) vs TTBR1 (39-bit) masks in
+  create_l1_table_entry when XNU_ARM64_16K_PAGES=1, and skip the three
+  4 KiB-only droidvm/0010 L0 shim sites.
+- osfmk/arm/pmap/pmap.c: size dynamic TTBR0 roots with
+  ARM_PTE_T0_REGION_MASK, define bcm2837_16k_kernel_pt_attr with a
+  compile-time T0SZ_BOOT=17 / T1SZ_BOOT=25 assertion, and guard k27 0075
+  piano_uva_max_offset (declaration and use) and hw_tte L0 shim paths
+  with !__ARM_16K_PG__.
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -855,7 +855,8 @@
+ #
+ # Default SFLAGS
+ #
+-SFLAGS_GEN = -x assembler-with-cpp -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
++SFLAGS_GEN = -x assembler-with-cpp -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS) \
++	     $(filter -DXNU_ARM64_16K_PAGES=1,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -92,4 +92,15 @@
+ #define PLATFORM_PANIC_LOG_SIZE         16384        // 16kb
+ #endif /* ! ASSEMBLER */
+ 
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++/* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
++#undef __ARM64_PMAP_SUBPAGE_L1__
++#define __ARM_16K_PG__                 1
++#define HAS_ARM_INDEPENDENT_TNSZ       1
++#define __ARM64_PMAP_KERN_SUBPAGE_L1__ 1
++#ifndef ARM_PARAMETERIZED_PMAP
++#define ARM_PARAMETERIZED_PMAP         1
++#endif
++#endif
++
+ #endif /* ! _PEXPERT_ARM_BCM2837_H */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -373,6 +373,12 @@
+  */
+ .macro create_l1_table_entry
+ 	and		$3,	$0, #(ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT))
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++	// Use the full user L1 index for the physical identity mapping (TTBR0).
++	and		$4, $0, #(ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT))
++	tst		$0, #TTBR_SELECTOR
++	csel		$3, $4, $3, eq
++#endif
+ 	lsr		$3, $3, #(ARM_TT_L1_SHIFT)			// Get index in L1 table for L2 table
+ 	lsl		$3, $3, #(TTE_SHIFT)				// Convert index into pointer offset
+ 	add		$3, $1, $3							// Get L1 entry pointer
+@@ -437,7 +443,9 @@
+ 3:	add	$4, $4, PGBYTES
+ 	/* Refuse before a new table can overwrite adjacent kernel globals. */
+ 	add $6, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++#if !defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES
+ 	sub $6, $6, PGBYTES							// the last page of the pool is the TTBR0 level-0 table
++#endif
+ 	cmp $4, $6
+ 	b.hs Lbootstrap_tables_exhausted
+ 
+@@ -633,6 +641,7 @@
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++#if !defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES
+ 	/*
+ 	 * TTBR0 walks from level 0 (T0SZ_HW): a table whose only entry points at the V=P L1 table. It is the last page of the
+ 	 * pool, which the invalidation above has cleared.
+@@ -643,6 +652,7 @@
+ 	and		x2, x25, #(ARM_TTE_TABLE_MASK)
+ 	orr		x1, x1, x2
+ 	str		x1, [x0]
++#endif
+ 
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+@@ -688,9 +698,13 @@
+ 	 * arm_vm_init.c.
+ 	 */
+ #endif
++#if !defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES
+ 	add		x0, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
+ 	sub		x0, x0, PGBYTES						// the TTBR0 level-0 table, last page of the pool
+ 	and		x0, x0, #(TTBR_BADDR_MASK)
++#else
++	and		x0, x25, #(TTBR_BADDR_MASK)
++#endif
+ 	mov		x19, lr
+ 	bl		EXT(set_mmu_ttb)
+ 	mov		lr, x19
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -119,7 +119,12 @@
+ #include <IOKit/IOHibernatePrivate.h>
+ #endif /* HIBERNATION */
+ 
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++/* Dynamic root allocations are for TTBR0. TTBR1 is allocated at bootstrap. */
++#define PMAP_L1_MAX_ENTRY (ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#else
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#endif
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
+ 
+ #ifndef __ARM64_PMAP_SUBPAGE_L1__
+@@ -323,6 +328,29 @@
+ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_16KB),
+ };
+ 
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++_Static_assert(T0SZ_BOOT == 17ULL && T1SZ_BOOT == 25ULL,
++    "XNU_ARM64_16K_PAGES requires 47-bit user (T0SZ_BOOT=17) and 39-bit kernel (T1SZ_BOOT=25)");
++/* TTBR1 uses the same 16 KiB granule and levels, with a shorter 39-bit L1 index. */
++static const struct page_table_attr bcm2837_16k_kernel_pt_attr = {
++	.pta_level_info = pmap_table_level_info_16k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++	.pta_commpage_level = PMAP_TT_L2_LEVEL,
++	.pta_max_level = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size = 16384,
++	.pta_pagezero_size = 16384,
++	.pta_page_shift = 14,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_16KB),
++};
++#endif
++
+ #if __ARM_16K_PG__
+ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_16k;
+ #else /* !__ARM_16K_PG__ */
+@@ -566,8 +594,10 @@
+ 
+ #  ifdef XNU_TARGET_OS_OSX
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = MACH_VM_MAX_ADDRESS;
++#if !__ARM_16K_PG__ && ARM_PARAMETERIZED_PMAP
+ /* k27 0075: the largest 64-bit map end (ARM_PMAP_MAX_OFFSET_MAX): MACH_VM_MAX_ADDRESS, or 0x7FFE000000 with piano-uva47=0. */
+ SECURITY_READ_ONLY_LATE(static vm_map_offset_t) piano_uva_max_offset = MACH_VM_MAX_ADDRESS;
++#endif /* !__ARM_16K_PG__ && ARM_PARAMETERIZED_PMAP */
+ #  else
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0;
+ #  endif
+@@ -2330,6 +2360,9 @@
+ #if ARM_PARAMETERIZED_PMAP
+ 	kernel_pmap->pmap_pt_attr = native_pt_attr;
+ #endif /* ARM_PARAMETERIZED_PMAP */
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++	kernel_pmap->pmap_pt_attr = &bcm2837_16k_kernel_pt_attr;
++#endif
+ #if HAS_APPLE_PAC
+ 	kernel_pmap->disable_jop = 0;
+ #endif /* HAS_APPLE_PAC */
+@@ -3221,6 +3254,7 @@
+ 	}
+ 
+ 	p->ttep = ml_static_vtop((vm_offset_t)p->tte);
++#if !__ARM_16K_PG__
+ 	if (piano_uva_needs_shim(pt_attr_root_level(pmap_get_pt_attr(p)))) {
+ 		/* 0010: a level-1 root behind a one-entry level-0 table, since the hardware walks TTBR0 from level 0 (T0SZ_HW 17) */
+ 		p->hw_tte = pmap_tt1_allocate(p, pmap_root_alloc_size(p), 0);
+@@ -3236,6 +3270,10 @@
+ 		p->hw_tte = NULL;
+ 		p->hw_ttep = p->ttep;
+ 	}
++#else
++	p->hw_tte = NULL;
++	p->hw_ttep = p->ttep;
++#endif /* !__ARM_16K_PG__ */
+ 	PMAP_TRACE(4, PMAP_CODE(PMAP__TTE), VM_KERNEL_ADDRHIDE(p), VM_KERNEL_ADDRHIDE(p->min), VM_KERNEL_ADDRHIDE(p->max), p->ttep);
+ 
+ 	/* nullify the translation table (k27 0075: all of the allocation, a page also for the 2048-byte level-0 root) */
+@@ -3245,12 +3283,14 @@
+ 		p->tte[i] = ARM_TTE_TYPE_FAULT;
+ 	}
+ 
++#if !__ARM_16K_PG__
+ 	if (p->hw_tte != NULL) {
+ 		for (i = 0; i < tte_index_max; i++) {
+ 			p->hw_tte[i] = ARM_TTE_TYPE_FAULT;
+ 		}
+ 		p->hw_tte[0] = (p->ttep & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 	}
++#endif /* !__ARM_16K_PG__ */
+ 
+ 	FLUSH_PTE();
+ 
+@@ -3535,10 +3575,12 @@
+ 		pmap->tte = (tt_entry_t *) NULL;
+ 		pmap->ttep = 0;
+ 	}
++#if !__ARM_16K_PG__
+ 	if (pmap->hw_tte) {
+ 		pmap_tt1_deallocate(pmap, pmap->hw_tte, pmap_root_alloc_size(pmap), 0);
+ 		pmap->hw_tte = (tt_entry_t *) NULL;
+ 	}
++#endif /* !__ARM_16K_PG__ */
+ 	pmap->hw_ttep = 0;
+ 
+ 	assert((tt_free_entry_t*)pmap->tt_entry_free == NULL);
+@@ -8166,8 +8208,12 @@
+ 
+ 
+ 	if (pmap != kernel_pmap) {
++#if !__ARM_16K_PG__
+ 		/* k27 0075: a level-0 root (no shim) is TTBR0 itself; a level-1 root goes through 0010's shim */
+ 		const pmap_paddr_t ttb = (pmap->hw_tte != NULL) ? pmap->hw_ttep : pmap->ttep;
++#else
++		const pmap_paddr_t ttb = pmap->ttep;
++#endif /* !__ARM_16K_PG__ */
+ 		set_mmu_ttb((ttb & TTBR_BADDR_MASK) | (((uint64_t)pmap->hw_asid) << TTBR_ASID_SHIFT));
+ 	} else if (!pmap_user_ttb_is_clear()) {
+ 		pmap_clear_user_ttb_internal();
+@@ -12153,7 +12199,7 @@
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MIN) {
+ 		max_offset_ret = min_max_offset;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
+-#ifdef XNU_TARGET_OS_OSX
++#if defined(XNU_TARGET_OS_OSX) && !__ARM_16K_PG__ && ARM_PARAMETERIZED_PMAP
+ 		max_offset_ret = piano_uva_max_offset;  /* k27 0075 */
+ #else
+ 		max_offset_ret = MACH_VM_MAX_ADDRESS;

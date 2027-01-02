@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Unified read-only pull-request gate runner for xiaomipad7pro-macos."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Callable, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class CheckStep:
+    name: str
+    description: str
+    cmd: tuple[str, ...]
+    required_path: Path | None = None
+    is_full_only: bool = False
+
+
+@dataclass(frozen=True)
+class StepResult:
+    name: str
+    status: str  # PASS | FAIL | SKIP
+    elapsed_sec: float
+    detail: str
+
+
+RunnerFn = Callable[[Sequence[str], Path, dict[str, str]], int]
+
+
+def build_steps(
+    root: Path,
+    *,
+    diff_base: str | None = None,
+    staged: bool = False,
+    preflash: bool = False,
+    preflash_dir: Path | None = None,
+    kext_compile: bool = False,
+    kext_base: str | None = None,
+    kext_ref: str | None = None,
+    kext_names: Sequence[str] | None = None,
+    kext_build_dir: Path | None = None,
+    kext_full_sources: bool = False,
+) -> list[CheckStep]:
+    """Return ordered, read-only gate checks for the repository rooted at `root`."""
+    py = sys.executable
+    tools = root / "tools"
+    if kext_compile:
+        kext_cmd: list[str] = [py, "-B", str(tools / "checks/check-kext-compile.py"), "--repo", str(root)]
+        effective_base = kext_base if kext_base is not None else diff_base
+        if effective_base is not None:
+            kext_cmd += ["--kext-base", effective_base]
+        if kext_ref is not None:
+            kext_cmd += ["--kext-ref", kext_ref]
+        for name in kext_names or ():
+            kext_cmd += ["--kext-name", name]
+        if kext_build_dir is not None:
+            kext_cmd += ["--build-dir", str(kext_build_dir)]
+        if kext_full_sources:
+            kext_cmd.append("--full-sources")
+        return [
+            CheckStep(
+                name="kext-compile",
+                description="Compile-only (-c) arm64e smoke check for affected driver kexts in Docker",
+                cmd=tuple(kext_cmd),
+                required_path=tools / "checks/check-kext-compile.py",
+            )
+        ]
+    if diff_base is not None:
+        ws_cmd = ("git", "diff", "--check", diff_base, "--")
+        ws_desc = f"Whitespace check against {diff_base} (staged, unstaged, commits)"
+        privacy_args = ("--diff", diff_base)
+        privacy_desc = f"Full indexed tree + {diff_base}..HEAD diff/commit privacy scan"
+    elif staged:
+        ws_cmd = ("git", "diff", "--cached", "--check", "--")
+        ws_desc = "Whitespace check on staged index changes"
+        privacy_args = ("--staged",)
+        privacy_desc = "Full indexed tree + staged index privacy scan"
+    else:
+        ws_cmd = ("git", "diff", "--check")
+        ws_desc = "Whitespace check on unstaged working-tree changes"
+        privacy_args = ()
+        privacy_desc = "Full indexed tree privacy scan against baseline"
+
+    target_preflash_dir: Path | None = None
+    if preflash:
+        if preflash_dir is not None:
+            target_preflash_dir = preflash_dir
+        else:
+            env_dir = os.environ.get("MUYU_PREFLASH_DIR") or os.environ.get("MUYU_BUILD_DIR")
+            target_preflash_dir = Path(env_dir).expanduser() if env_dir else Path.home() / "muyu-build/latest"
+
+    boot_args_cmd = (
+        (
+            py,
+            "-B",
+            str(tools / "checks/check-boot-args-golden.py"),
+            "--require-external",
+            "--external-dir",
+            str(target_preflash_dir),
+        )
+        if preflash
+        else (py, "-B", str(tools / "checks/check-boot-args-golden.py"))
+    )
+    steps = [
+        CheckStep(
+            name="whitespace",
+            description=ws_desc,
+            cmd=ws_cmd,
+        ),
+        CheckStep(
+            name="privacy-scan",
+            description=privacy_desc,
+            cmd=(py, "-B", str(tools / "privacy-scan.py"), *privacy_args),
+            required_path=tools / "privacy-scan.py",
+        ),
+        CheckStep(
+            name="doc-links",
+            description="Local Markdown destination and image link check",
+            cmd=(py, "-B", str(tools / "checks/check-doc-links.py")),
+            required_path=tools / "checks/check-doc-links.py",
+        ),
+        CheckStep(
+            name="status-table",
+            description="Check that project documentation omits the generated porting report",
+            cmd=(py, "-B", str(tools / "gen-status.py"), "--check"),
+            required_path=tools / "gen-status.py",
+        ),
+        CheckStep(
+            name="local-paths",
+            description="Reject personal absolute paths in tracked source/build files",
+            cmd=(py, "-B", str(tools / "checks/check-local-paths.py")),
+            required_path=tools / "checks/check-local-paths.py",
+        ),
+        CheckStep(
+            name="licenses",
+            description="Check NOTICE, LICENSE files, and ORIGIN.toml metadata",
+            cmd=(py, "-B", str(tools / "checks/check-licenses.py")),
+            required_path=tools / "checks/check-licenses.py",
+        ),
+        CheckStep(
+            name="repo-integrity",
+            description="Check tracked Python syntax and TOML contracts",
+            cmd=(py, "-B", str(tools / "checks/check-repo-integrity.py")),
+            required_path=tools / "checks/check-repo-integrity.py",
+        ),
+        CheckStep(
+            name="porting-ledger",
+            description="Validate porting.toml schema, Wi-Fi archive, and RAM reports",
+            cmd=(py, "-B", str(tools / "checks/check-porting.py")),
+            required_path=tools / "checks/check-porting.py",
+        ),
+        CheckStep(
+            name="patch-series",
+            description="Verify patch series inventories, order, and pin alignment",
+            cmd=(py, "-B", str(tools / "checks/check-patch-series.py")),
+            required_path=tools / "checks/check-patch-series.py",
+        ),
+        CheckStep(
+            name="pins",
+            description="Validate pin structure and local reproducible SHA-256 digests",
+            cmd=(py, "-B", str(tools / "checks/check-pins.py")),
+            required_path=tools / "checks/check-pins.py",
+        ),
+        CheckStep(
+            name="layers",
+            description="Verify layers.toml covers every tracked file (info mode; non-blocking on L0 drift)",
+            cmd=(py, "-B", str(tools / "checks/check-layers.py"), "--info"),
+            required_path=tools / "checks/check-layers.py",
+        ),
+        CheckStep(
+            name="no-poll",
+            description="Check drivers/ for IOSleep loops and <100 ms timers (info mode; non-blocking on pre-existing debt)",
+            cmd=(py, "-B", str(tools / "checks/check-no-poll.py"), "--info"),
+            required_path=tools / "checks/check-no-poll.py",
+        ),
+        CheckStep(
+            name="muyu-validate",
+            description="Validate boards/muyu/Sample.plist and run muyu-validate self-tests",
+            cmd=(py, "-B", str(tools / "muyu-validate"), "--self-test"),
+            required_path=tools / "muyu-validate",
+        ),
+        CheckStep(
+            name="boot-args",
+            description=(
+                "Verify golden boot-args recipe and require external BOOT.BIN baseline lint"
+                if preflash
+                else "Verify golden boot-args recipe and BOOT.BIN baseline lint"
+            ),
+            cmd=boot_args_cmd,
+            required_path=tools / "checks/check-boot-args-golden.py",
+        ),
+        CheckStep(
+            name="bootargs-len",
+            description="Validate active daily boot-args profiles ASCII and <= 1023 B merged length limit",
+            cmd=(py, "-B", str(tools / "checks/check-bootargs-len.py")),
+            required_path=tools / "checks/check-bootargs-len.py",
+        ),
+        CheckStep(
+            name="memory-map-overlap",
+            description="Check reserved-memory, mailbox, and optional uefiplat.cfg vs MemoryMapLib.c overlaps",
+            cmd=(py, "-B", str(tools / "checks/check-memory-map-overlap.py")),
+            required_path=tools / "checks/check-memory-map-overlap.py",
+        ),
+        CheckStep(
+            name="host-tests",
+            description="Run full host test matrix (host-tests.py --all; bare call only lists)",
+            cmd=(py, "-B", str(tools / "host-tests.py"), "--all"),
+            required_path=tools / "host-tests.py",
+            is_full_only=True,
+        ),
+    ]
+    if preflash:
+        verify_cmd = [
+            py,
+            "-B",
+            str(tools / "checks/check-preflash-bundles.py"),
+            "--require-external",
+            "--external-dir",
+            str(target_preflash_dir),
+        ]
+        steps.append(
+            CheckStep(
+                name="verify-bundle",
+                description="Require external BOOT.BIN verification via bundle-manifest.json or memory/DTB fallback",
+                cmd=tuple(verify_cmd),
+                required_path=tools / "checks/check-preflash-bundles.py",
+            )
+        )
+    return steps
+
+
+def _default_runner(cmd: Sequence[str], cwd: Path, env: dict[str, str]) -> int:
+    """Execute one subprocess in its own process group for clean interruption."""
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd),
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        raise
+
+
+def _display_cmd(cmd: Sequence[str], root: Path) -> str:
+    rendered: list[str] = []
+    for index, token in enumerate(cmd):
+        if index == 0 and token == sys.executable:
+            rendered.append("python3")
+            continue
+        try:
+            rel = Path(token).relative_to(root)
+        except ValueError:
+            rendered.append(token)
+        else:
+            rendered.append(rel.as_posix())
+    return " ".join(rendered)
+
+
+def print_plan(
+    steps: Sequence[CheckStep],
+    root: Path,
+    *,
+    full: bool,
+    preflash: bool = False,
+    kext_compile: bool = False,
+) -> None:
+    """Print selected check stages and commands without executing anything."""
+    if kext_compile:
+        mode = "kext-compile"
+    else:
+        mode = "full" if full else ("preflash" if preflash else "quick")
+    print(f"pr-check plan ({mode} mode, read-only):")
+    for step in steps:
+        tag = "SKIP" if (step.is_full_only and not full) else "RUN "
+        print(f"  [{tag}] {step.name:<15} {_display_cmd(step.cmd, root)}")
+        print(f"         {step.description}")
+
+
+def run_checks(
+    steps: Sequence[CheckStep],
+    root: Path,
+    *,
+    full: bool,
+    runner: RunnerFn | None = None,
+) -> tuple[list[StepResult], int]:
+    """Execute gate steps without modifying repository files and collect results."""
+    execute = _default_runner if runner is None else runner
+    results: list[StepResult] = []
+    interrupted = False
+
+    with tempfile.TemporaryDirectory(prefix="muyu-pr-check-") as scratch:
+        pycache_dir = Path(scratch) / "pycache"
+        pycache_dir.mkdir(parents=True, exist_ok=True)
+        child_env = os.environ.copy()
+        child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        child_env["PYTHONPYCACHEPREFIX"] = str(pycache_dir)
+
+        for index, step in enumerate(steps):
+            if interrupted:
+                results.append(StepResult(step.name, "SKIP", 0.0, "interrupted"))
+                continue
+            if step.is_full_only and not full:
+                results.append(StepResult(step.name, "SKIP", 0.0, "skipped in --quick mode"))
+                continue
+            if step.required_path is not None and not step.required_path.is_file():
+                try:
+                    missing = step.required_path.relative_to(root).as_posix()
+                except ValueError:
+                    missing = str(step.required_path)
+                results.append(StepResult(step.name, "FAIL", 0.0, f"missing script: {missing}"))
+                continue
+
+            print(f"==> [{step.name}] {_display_cmd(step.cmd, root)}", flush=True)
+            started = time.monotonic()
+            try:
+                rc = execute(step.cmd, root, child_env)
+            except KeyboardInterrupt:
+                elapsed = time.monotonic() - started
+                interrupted = True
+                results.append(StepResult(step.name, "SKIP", elapsed, "interrupted"))
+                for remaining in steps[index + 1:]:
+                    results.append(StepResult(remaining.name, "SKIP", 0.0, "interrupted"))
+                break
+            except OSError as exc:
+                elapsed = time.monotonic() - started
+                results.append(StepResult(step.name, "FAIL", elapsed, f"exec error: {exc}"))
+                continue
+
+            elapsed = time.monotonic() - started
+            if rc == 0:
+                results.append(StepResult(step.name, "PASS", elapsed, "exit=0"))
+            else:
+                results.append(StepResult(step.name, "FAIL", elapsed, f"exit={rc}"))
+
+    if interrupted:
+        exit_code = 130
+    elif any(item.status == "FAIL" for item in results):
+        exit_code = 1
+    else:
+        exit_code = 0
+    return results, exit_code
+
+
+def format_summary(results: Sequence[StepResult]) -> str:
+    """Render an aligned PASS/FAIL/SKIP summary table."""
+    lines = [
+        "",
+        f"{'Status':<6}  {'Stage':<15}  {'Elapsed':>8}  Detail",
+        f"{'-' * 6}  {'-' * 15}  {'-' * 8}  {'-' * 24}",
+    ]
+    passed = failed = skipped = 0
+    total_sec = 0.0
+    for item in results:
+        total_sec += item.elapsed_sec
+        if item.status == "PASS":
+            passed += 1
+        elif item.status == "FAIL":
+            failed += 1
+        else:
+            skipped += 1
+        lines.append(
+            f"{item.status:<6}  {item.name:<15}  {item.elapsed_sec:>7.2f}s  {item.detail}"
+        )
+    lines.append(
+        f"Summary: {passed} passed, {failed} failed, {skipped} skipped (total {total_sec:.2f}s)"
+    )
+    return "\n".join(lines)
+
+
+def _validate_diff_base(value: str) -> str:
+    if not value or value.startswith("-") or any(ch.isspace() for ch in value):
+        raise argparse.ArgumentTypeError("BASE must be a non-empty Git revision not starting with '-'")
+    return value
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="tools/pr-check",
+        description="Run read-only repository gates without modifying tracked or untracked files.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run fast static/policy checks only; skip host-tests.py --all (default).",
+    )
+    mode.add_argument(
+        "--full",
+        action="store_true",
+        help="Run all --quick checks plus host-tests.py --all.",
+    )
+    mode.add_argument(
+        "--preflash",
+        action="store_true",
+        help="Like --quick, plus --require-external on boot-args lint and verify-bundle checks (no SKIP).",
+    )
+    mode.add_argument(
+        "--kext-compile",
+        action="store_true",
+        help="Run compile-only (-c) arm64e smoke check for affected driver kexts via Docker.",
+    )
+    parser.add_argument(
+        "--preflash-dir",
+        type=Path,
+        default=None,
+        help="Override external bundle directory for --preflash (default: $MUYU_PREFLASH_DIR, $MUYU_BUILD_DIR or ~/muyu-build/latest).",
+    )
+    parser.add_argument(
+        "--kext-base",
+        metavar="REV",
+        type=_validate_diff_base,
+        default=None,
+        help="With --kext-compile, diff REV..HEAD to detect affected kexts.",
+    )
+    parser.add_argument(
+        "--kext-ref",
+        metavar="REV",
+        type=_validate_diff_base,
+        default=None,
+        help="With --kext-compile, smoke-compile changes at git ref REV.",
+    )
+    parser.add_argument(
+        "--kext-name",
+        action="append",
+        default=None,
+        help="With --kext-compile, explicitly compile named kext(s) (repeatable or comma-separated).",
+    )
+    parser.add_argument(
+        "--kext-build-dir",
+        type=Path,
+        default=None,
+        help="With --kext-compile, override external build dir (default: $MUYU_KEXT_BUILD_DIR or newest under ~/muyu-build).",
+    )
+    parser.add_argument(
+        "--kext-full-sources",
+        action="store_true",
+        help="With --kext-compile, compile all sources of affected kexts.",
+    )
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--diff",
+        metavar="BASE",
+        type=_validate_diff_base,
+        help="Pass --diff BASE to privacy-scan.py and check git diff --check BASE --.",
+    )
+    scope.add_argument(
+        "--staged",
+        action="store_true",
+        help="Pass --staged to privacy-scan.py and check git diff --cached --check --.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Print the planned commands for the selected mode without executing them.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None, *, root: Path = ROOT, runner: RunnerFn | None = None) -> int:
+    args = parse_args(argv)
+    full = bool(args.full)
+    preflash = bool(args.preflash)
+    kext_compile = bool(args.kext_compile)
+    if not root.is_dir():
+        print(f"pr-check: repository root does not exist: {root}", file=sys.stderr)
+        return 2
+    steps = build_steps(
+        root,
+        diff_base=args.diff,
+        staged=args.staged,
+        preflash=preflash,
+        preflash_dir=args.preflash_dir,
+        kext_compile=kext_compile,
+        kext_base=args.kext_base,
+        kext_ref=args.kext_ref,
+        kext_names=args.kext_name,
+        kext_build_dir=args.kext_build_dir,
+        kext_full_sources=bool(args.kext_full_sources),
+    )
+    if args.list:
+        print_plan(steps, root, full=full, preflash=preflash, kext_compile=kext_compile)
+        return 0
+    results, exit_code = run_checks(steps, root, full=full, runner=runner)
+    print(format_summary(results), flush=True)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

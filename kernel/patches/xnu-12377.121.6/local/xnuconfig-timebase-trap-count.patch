@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:39:16 +0800
+Subject: [PATCH] timebase: count slow-path user timebase traps via
+ machdep.timebase_traps
+
+SPDX-License-Identifier: APSL-2.0
+
+Re-anchored from UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454
+(profiles/os/macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-timebase-trap-count.patch)
+onto muyu's bsd/dev/arm64/sysctl.c and osfmk/arm64/sleh.c.
+
+Counts handle_mach_absolute_time_trap() and handle_mach_continuous_time_trap()
+per CPU (128-byte aligned cache lines) and exposes the sum as read-only
+`sysctl machdep.timebase_traps`. With arm64-el0-timebase-fasttrap active,
+this measures slow-path fallbacks only, keeping zero extra overhead on the
+locore.s fast path.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index d9243f3..8c19fab 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -112,6 +112,22 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
+     0, 0, sysctl_wake_conttime, "I",
+     "Continuous Time at the last wakeup");
+ 
++/* The slow-path user timebase traps of all CPUs (sleh.c). */
++extern uint64_t native_timebase_trap_total(void);
++
++static int
++sysctl_timebase_traps SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	uint64_t return_value = native_timebase_trap_total();
++	return SYSCTL_OUT(req, &return_value, sizeof(return_value));
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, timebase_traps,
++    CTLFLAG_RD | CTLTYPE_QUAD | CTLFLAG_LOCKED,
++    0, 0, sysctl_timebase_traps, "Q",
++    "User timebase traps handled via sleh.c since boot");
++
+ #if defined(XNU_VM_GUEST)
+ /* piano (k27 0061): the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
+ extern size_t piano_cpuidle_format(char *buf, size_t len);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 78e1fa7..20a56ff 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3011,11 +3011,35 @@ handle_svc(arm_saved_state_t *state)
+ 	}
+ }
+ 
++/*
++ * Per-CPU count of timebase traps reaching sleh.c. Before arm64-el0-timebase-fasttrap
++ * this counts all user mach_absolute_time/mach_continuous_time traps; with the
++ * fast-trap active it counts only slow-path fallbacks (e.g. CSC 0x0103 ktrace or
++ * pending AST), letting benchmarks verify fast-trap hit rate with zero overhead
++ * on the locore.s fast path.
++ */
++static struct {
++	uint64_t count;
++} __attribute__((aligned(128))) native_timebase_traps[MAX_CPUS];
++
++uint64_t native_timebase_trap_total(void);
++uint64_t
++native_timebase_trap_total(void)
++{
++	uint64_t total = 0;
++
++	for (unsigned int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		total += os_atomic_load(&native_timebase_traps[cpu].count, relaxed);
++	}
++	return total;
++}
++
+ static void
+ handle_mach_absolute_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 	saved_state64(state)->x[0] = now;
++	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
+ }
+ 
+ static void
+@@ -3023,6 +3047,7 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_continuous_time();
+ 	saved_state64(state)->x[0] = now;
++	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
+ }
+ 
+ 

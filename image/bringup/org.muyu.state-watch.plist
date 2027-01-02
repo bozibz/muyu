@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!--
+  Boot state watcher: guards against hung UserAccountUpdater (samples and
+  SIGKILLs after 21x15s), emits current-boot .ips crash summaries with
+  WindowServer-reserve deferral, and exits cleanly after 2 healthy desktop
+  checks (zero idle wakeups once settled).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.state-watch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/Library/Application Support/Muyu/bin/muyu-state.sh</string>
+		<string>--watch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/muyu-state-watch.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/muyu-state-watch.log</string>
+</dict>
+</plist>

@@ -1,0 +1,113 @@
+--- a/xattr.c
++++ b/xattr.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/buffer_head.h>
++#include <linux/capability.h>
+ #include <linux/xattr.h>
+ #include <linux/blk_types.h>
+ #include "apfs.h"
+@@ -837,6 +838,74 @@
+ 	return err;
+ }
+ 
++/*
++ * Preserve Darwin policy and visibility on unpacked image files. Compression,
++ * firmlinks and other layout flags describe storage that tar does not copy.
++ * The private build guest transports this mask as a privileged Linux xattr.
++ */
++#define APFS_ARCHIVE_ATTR "trusted.apfs.archive_flags"
++#define APFS_ARCHIVE_MASK (0x00080000U /* SF_RESTRICTED */ | 0x00100000U /* SF_NOUNLINK */ | \
++			   0x00008000U /* UF_HIDDEN */ | 0x00000080U /* UF_DATAVAULT */ | \
++			   0x00000001U /* UF_NODUMP */)
++
++static int apfs_archive_flags_get(const struct xattr_handler *handler,
++				  struct dentry *unused, struct inode *inode,
++				  const char *name, void *value, size_t size)
++{
++	__le32 flags = cpu_to_le32(READ_ONCE(APFS_I(inode)->i_bsd_flags) & APFS_ARCHIVE_MASK);
++
++	if (!flags)
++		return -ENODATA;
++	if (value && size < sizeof(flags))
++		return -ERANGE;
++	if (value)
++		memcpy(value, &flags, sizeof(flags));
++	return sizeof(flags);
++}
++
++/* The image builder uses the pinned Linux 6.14 guest. */
++static int apfs_archive_flags_set(const struct xattr_handler *handler,
++				  struct mnt_idmap *idmap, struct dentry *unused,
++				  struct inode *inode, const char *name,
++				  const void *value, size_t size, int xflags)
++{
++	struct super_block *sb = inode->i_sb;
++	struct apfs_inode_info *ai = APFS_I(inode);
++	__le32 raw = 0;
++	u32 flags;
++	int err;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (value && size != sizeof(raw))
++		return -EINVAL;
++	if (value)
++		memcpy(&raw, value, sizeof(raw));
++	flags = le32_to_cpu(raw);
++	if (flags & ~APFS_ARCHIVE_MASK)
++		return -EINVAL;
++	if ((xflags & XATTR_CREATE) && (ai->i_bsd_flags & APFS_ARCHIVE_MASK))
++		return -EEXIST;
++	if ((xflags & XATTR_REPLACE) && !(ai->i_bsd_flags & APFS_ARCHIVE_MASK))
++		return -ENODATA;
++	err = apfs_transaction_start(sb, APFS_TRANS_REG);
++	if (err)
++		return err;
++	apfs_inode_join_transaction(sb, inode);
++	ai->i_bsd_flags = (ai->i_bsd_flags & ~APFS_ARCHIVE_MASK) | flags;
++	inode_set_ctime_current(inode);
++	err = apfs_transaction_commit(sb);
++	if (err)
++		apfs_transaction_abort(sb);
++	return err;
++}
++
++static const struct xattr_handler apfs_archive_flags_handler = {
++	.name = APFS_ARCHIVE_ATTR,
++	.get = apfs_archive_flags_get,
++	.set = apfs_archive_flags_set,
++};
++
+ static const struct xattr_handler apfs_xattr_osx_handler = {
+ 	.prefix	= XATTR_MAC_OSX_PREFIX,
+ 	.get	= apfs_xattr_osx_get,
+@@ -845,6 +914,7 @@
+ 
+ /* On-disk xattrs have no namespace; use a fake 'osx' prefix in the kernel */
+ const struct xattr_handler *apfs_xattr_handlers[] = {
++	&apfs_archive_flags_handler,
+ 	&apfs_xattr_osx_handler,
+ 	NULL
+ };
+@@ -861,6 +931,19 @@
+ 	ssize_t ret;
+ 
+ 	down_read(&nxi->nx_big_sem);
++
++	if ((APFS_I(inode)->i_bsd_flags & APFS_ARCHIVE_MASK) && capable(CAP_SYS_ADMIN)) {
++		if (buffer) {
++			if (free < sizeof(APFS_ARCHIVE_ATTR)) {
++				up_read(&nxi->nx_big_sem);
++				return -ERANGE;
++			}
++			memcpy(buffer, APFS_ARCHIVE_ATTR, sizeof(APFS_ARCHIVE_ATTR));
++			buffer += sizeof(APFS_ARCHIVE_ATTR);
++		}
++		free -= sizeof(APFS_ARCHIVE_ATTR);
++	}
++
+ 
+ 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
+ 	if (!query) {

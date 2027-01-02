@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 01:02:59 +0800
+Subject: [PATCH] arm64: let the boot guard return through a one-time OS
+ selector
+
+Honor piano-reset-to=normal before the health decision so an early failure returns to the installed default OS. Preserve the fastboot default for existing boards.
+
+Co-Authored-By: gpt-6-astra <noreply@openai.com>
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 12ce19c..7475d4c 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1204,6 +1204,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
+  *     system. Not healthy: a PSCI reset into ABL fastboot (a boot that never reached userland does not sit there);
+  *   - with piano-reset-after (0056) the guard stays off: that run owns the watchdog and the reason. piano-reset-to=bootloader
+  *     without it: the guard runs and keeps the reason at bootloader when healthy;
++ *   - piano-reset-to=normal selects the installed OS even before the health decision,
++ *     for platforms with a one-time boot selector that consumes its request first;
+  *   - tests: piano-boot-guard-ping=0 arms and never pings (the bite about 32 s later must land in ABL fastboot);
+  *     piano-boot-guard-test=hang-at=N masks interrupts on every CPU at N s of uptime (before SECS: ABL fastboot; after: the
+  *     installed system).
+@@ -1552,16 +1554,19 @@ piano_boot_guard_init(void)
+ 		strlcpy(piano_guard_exec_name, name, sizeof(piano_guard_exec_name));
+ 	}
+ 	char to[16] = "";
+-	piano_guard_keep_reason = PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to)) && strcmp(to, "bootloader") == 0;
++	PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to));
++	piano_guard_keep_reason = strcmp(to, "bootloader") == 0;
++	/* A one-time OS selector already provides the fallback to the installed OS. */
++	const uint8_t initial_reason = strcmp(to, "normal") == 0 ? 0 : 2;
+ 	char test[32] = "";
+ 	if (PE_parse_boot_arg_str("piano-boot-guard-test", test, (int)sizeof(test)) &&
+ 	    piano_guard_parse_test(test, &piano_guard_hang_at) != 0) {
+ 		printf("piano-boot-guard: piano-boot-guard-test=%s is not hang-at=N (N 1..86400 s): no test\n", test);
+ 	}
+-	int err = piano_set_restart_reason(2, "piano-boot-guard");
++	int err = piano_set_restart_reason(initial_reason, "piano-boot-guard");
+ 	piano_guard_reason_err = err;
+ 	if (err == 0) {
+-		piano_guard_reason = 2;
++		piano_guard_reason = initial_reason;
+ 	} else {
+ 		printf("piano-boot-guard: the restart reason write failed (%d): a hang in the boot restarts the installed system\n", err);
+ 	}
+@@ -1571,10 +1576,10 @@ piano_boot_guard_init(void)
+ 	piano_guard_need_exec = !piano_guard_exec_none(piano_guard_exec_name);
+ 	piano_guard_state = PIANO_GUARD_ARMED;
+ 	printf("piano-boot-guard: armed: restart reason %s until healthy, Gunyah watchdog %s, CPU check %s; health at %u s: %s%s, "
+-	    "else a PSCI reset into ABL fastboot\n", piano_guard_reason_name(piano_guard_reason),
++	    "else a PSCI reset into %s\n", piano_guard_reason_name(piano_guard_reason),
+ 	    wdt ? (piano_guard_ping ? "armed (32 s bite), pinged every 10 s" : "armed (32 s bite)") : "not available",
+ 	    piano_guard_cpus ? "on" : "off", secs, piano_guard_need_exec ? "the exec of " : "the uptime alone",
+-	    piano_guard_need_exec ? piano_guard_exec_name : "");
++	    piano_guard_need_exec ? piano_guard_exec_name : "", piano_guard_reason_name(piano_guard_reason));
+ 	if (wdt && !piano_guard_ping) {
+ 		printf("piano-boot-guard: test: no pings (piano-boot-guard-ping=0): the watchdog bites about 32 s from now, into %s\n",
+ 		    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");

@@ -1,0 +1,607 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 00:03:00 +0800
+Subject: [PATCH] arm64: scan SM8635 rpmh-stats-v4 SRAM dynamically for
+ aosd/cxsd/ddr
+
+Replace SM8750-hardcoded PIANO_RPMH_RECORDS (0x48, 32-byte stride) reads in
+piano_pm.c with a clean-room, bounds-safe scanner header
+(osfmk/arm64/piano_rpmh_stats.h) for SM8635 rpmh-stats-v4 (sram@c3f0000,
+size 0x400):
+
+- Scan 4-byte-aligned offsets in [0, size - 32] via a safe rd32 callback for
+  exact 4-byte little-endian tags "aosd", "cxsd", and "ddr "/"ddr\0".
+- Reject unclocked/corrupt records (count == 0xffffffff or all-0xffffffff
+  timestamps) and advance past matched 32-byte payloads to prevent false
+  positives; use bounded tear-free 64-bit reads.
+- Cache discovered offsets atomically in a lock-free zero-initialized
+  piano_rpmh_stats_cache and re-scan only when a domain is missing or
+  invalidated.
+- Keep machdep.piano_sleep format backwards-compatible and append discovered
+  offsets: "rpmh aosd <cnt> entries <s.ms> s, cxsd ..., ddr ... [@0xXX/0xYY/0xZZ]".
+- Tighten ml_io_map() length from 0x1000 to PIANO_RPMH_STATS_SIZE (0x400).
+
+License: APSL-2.0
+---
+ osfmk/arm64/piano_pm.c         |  75 ++----
+ osfmk/arm64/piano_rpmh_stats.h | 439 +++++++++++++++++++++++++++++++++
+ 2 files changed, 466 insertions(+), 48 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 0a1a772..d799e0c 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -68,6 +68,7 @@ extern char *proc_name_address(void *);
+ #include <arm64/piano_pm_blockers.h>
+ #include <console/serial_protos.h>
+ #include <arm64/piano_rpmh.h>
++#include <arm64/piano_rpmh_stats.h>
+ #include <arm64/piano_pdc.h>
+ #include <arm64/piano_ipcc.h>
+ #include <arm64/piano_reset_cause.h>   /* the wake-reason byte's high half */
+@@ -265,18 +266,18 @@ static int64_t piano_psci_version = -1, piano_psci_suspend_features = -1, piano_
+ /* ---- the hardware this reads (read only): the AOP's RPMh sleep counters, the APPS RSC, the LLCC island slice ---- */
+ 
+ /*
+- * The RPMh sleep statistics in AOP message RAM (piano's Linux DT sram@c3f0000, qcom,rpmh-stats; the record layout of Linux's
+- * qcom_stats, read as data): three 32-byte records from 0x48, {u32 name ("aosd", "cxsd", "ddr"), u32 count, u64 last entered,
+- * u64 last exited, u64 accumulated}, the times in 19.2 MHz ticks. cxsd and ddr accumulating as fast as the time asleep is
+- * what CX collapse and DDR self-refresh look like (Ubuntu's pass criterion).
++ * The RPMh sleep statistics in AOP message RAM (SM8635 muyu-stock-abl.dtb: sram@c3f0000, qcom,rpmh-stats-v4, size 0x400;
++ * public record layout: {u32 name ("aosd", "cxsd", "ddr "/"ddr\0"), u32 count, u64 last entered, u64 last exited,
++ * u64 accumulated}, times in 19.2 MHz ticks). Offsets are discovered dynamically via piano_rpmh_stats_scan() so
++ * SM8635 v4 layouts are supported without assuming SM8750's fixed 0x48 base or 32-byte stride.
+  */
+ #define PIANO_RPMH_STATS        0x0C3F0000ULL /* SM8635 muyu-stock-abl.dtb: sram@c3f0000 size 0x400 */
+-#define PIANO_RPMH_RECORDS      0x48
+ #define PIANO_APPS_RSC_DRV2     0x17A20000ULL
+-_Static_assert(PIANO_RPMH_RECORDS + 3u * 32u <= PIANO_RPMH_STATS_SIZE,
+-    "RPMh stats records must fit within SM8635 sram@c3f0000 (0x400)");
++_Static_assert(PIANO_RPMH_STATS_REC_SIZE <= PIANO_RPMH_STATS_SIZE,
++    "RPMh stats record must fit within SM8635 sram@c3f0000 (0x400)");
+ 
+ static volatile uint32_t *piano_rpmh_stats;
++static struct piano_rpmh_stats_cache piano_rpmh_stats_cache;
+ static const volatile uint32_t *piano_smem;
+ 
+ /* Unified DRV2 transport, cache, and R1 readback state (Linux rpmh-rsc.c / rpmh.c). */
+@@ -785,39 +786,26 @@ piano_append_fmt(size_t *pos, size_t len, int rc)
+ 	}
+ }
+ 
+-static uint64_t
+-piano_rd64(volatile uint32_t *p)
++static uint32_t
++piano_rpmh_stats_mmio_rd32(void *ctx, uint32_t off)
+ {
+-	uint32_t hi, lo;
+-	do {
+-		hi = p[1];
+-		lo = p[0];
+-	} while (p[1] != hi);
+-	return ((uint64_t)hi << 32) | lo;
++	(void)ctx;
++	if (piano_rpmh_stats == NULL || (off & 3u) != 0u || off > PIANO_RPMH_STATS_SIZE - 4u) {
++		return 0xFFFFFFFFu;
++	}
++	return piano_rpmh_stats[off >> 2];
+ }
+ 
+ static size_t
+ piano_rpmh_line(char *buf, size_t len)
+ {
+ 	if (piano_rpmh_stats == NULL) {
+-		return (size_t)snprintf(buf, len, "not mapped");
+-	}
+-	size_t n = 0;
+-	for (int r = 0; r < 3; r++) {
+-		volatile uint32_t *rec = piano_rpmh_stats + (PIANO_RPMH_RECORDS + 32 * r) / 4;
+-		uint32_t name = rec[0], count = rec[1];
+-		uint64_t acc = piano_rd64(rec + 6);
+-		uint64_t ms = acc / 19200;
+-		char tag[5];
+-		for (int c = 0; c < 4; c++) {
+-			char ch = (char)((name >> (8 * c)) & 0xff);
+-			tag[c] = ch >= 0x20 && ch < 0x7f ? ch : '.';
+-		}
+-		tag[4] = 0;
+-		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "%s%s %u entries %llu.%03llu s", r ? ", " : "", tag, count,
+-		    ms / 1000, ms % 1000);
++		return piano_rpmh_stats_format(NULL, buf, len);
+ 	}
+-	return n;
++	struct piano_rpmh_stats_snap snap;
++	(void)piano_rpmh_stats_read(piano_rpmh_stats_mmio_rd32, NULL, PIANO_RPMH_STATS_SIZE,
++	    &piano_rpmh_stats_cache, &snap);
++	return piano_rpmh_stats_format(&snap, buf, len);
+ }
+ 
+ /*
+@@ -1057,7 +1045,8 @@ piano_pm_probe(void)
+ 	}
+ 	piano_rpmh_ensure_init();
+ 	const volatile uint32_t *rsc = (const volatile uint32_t *)(const volatile void *)piano_rsc_drv2;
+-	piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
++	piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, PIANO_RPMH_STATS_SIZE);
++	piano_rpmh_stats_cache_reset(&piano_rpmh_stats_cache, PIANO_RPMH_STATS_SIZE);
+ 	piano_smem = (const volatile uint32_t *)ml_io_map_with_prot(PIANO_SMEM_PA, PIANO_SMEM_SIZE, VM_PROT_READ);
+ 	char line[160], smem_line[384];
+ 	piano_rpmh_line(line, sizeof(line));
+@@ -2992,24 +2981,14 @@ piano_handle_spmi_irq(void)
+ static void
+ piano_rpmh_read_counts(uint32_t out[3])
+ {
+-	out[0] = 0u;
+-	out[1] = 0u;
+-	out[2] = 0u;
+ 	if (piano_rpmh_stats == NULL) {
++		out[0] = 0u;
++		out[1] = 0u;
++		out[2] = 0u;
+ 		return;
+ 	}
+-	for (int r = 0; r < 3; r++) {
+-		const volatile uint32_t *rec = piano_rpmh_stats + (PIANO_RPMH_RECORDS + 32 * r) / 4;
+-		const uint32_t name = rec[0];
+-		const uint32_t count = rec[1];
+-		if (name == 0x64736f61u) {        /* "aosd" */
+-			out[0] = count;
+-		} else if (name == 0x64737863u) { /* "cxsd" */
+-			out[1] = count;
+-		} else if ((name & 0x00ffffffu) == 0x00726464u) { /* "ddr" */
+-			out[2] = count;
+-		}
+-	}
++	piano_rpmh_stats_read_counts(piano_rpmh_stats_mmio_rd32, NULL, PIANO_RPMH_STATS_SIZE,
++	    &piano_rpmh_stats_cache, out);
+ }
+ 
+ static uint8_t
+diff --git a/osfmk/arm64/piano_rpmh_stats.h b/osfmk/arm64/piano_rpmh_stats.h
+new file mode 100644
+index 0000000..e9b0afc
+--- /dev/null
++++ b/osfmk/arm64/piano_rpmh_stats.h
+@@ -0,0 +1,439 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * Copyright (c) 2026 xiaomipad7pro-macos contributors.
++ *
++ * Clean-room, bounds-safe parser for Qualcomm rpmh-stats-v4 SRAM counters
++ * (muyu-stock-abl.dtb: sram@c3f0000, size 0x400).
++ *
++ * Record layout (public hardware register format, little-endian, 4-byte aligned):
++ *   +0x00  u32 stat_type        ASCII 4-byte tag ("aosd", "cxsd", "ddr " / "ddr\0")
++ *   +0x04  u32 count            entry count
++ *   +0x08  u64 last_entered_at  19.2 MHz XO timestamp
++ *   +0x10  u64 last_exited_at   19.2 MHz XO timestamp
++ *   +0x18  u64 accumulated      19.2 MHz XO total residency ticks
++ *
++ * Unlike SM8750 (where records were hardcoded at offset 0x48 with 32-byte stride),
++ * SM8635 rpmh-stats-v4 firmware may place records at arbitrary 4-byte-aligned
++ * offsets or with trailing fields (e.g. 32/36/40/48-byte stride). Scan the mapped
++ * window once per missing domain and cache discovered offsets atomically.
++ */
++#ifndef _ARM64_PIANO_RPMH_STATS_H_
++#define _ARM64_PIANO_RPMH_STATS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifndef PIANO_RPMH_STATS_SIZE
++#define PIANO_RPMH_STATS_SIZE        0x400u
++#endif
++#define PIANO_RPMH_STATS_REC_SIZE    32u
++#define PIANO_RPMH_STATS_FREQ_HZ     19200000ULL
++#define PIANO_RPMH_STATS_TICKS_PER_MS (PIANO_RPMH_STATS_FREQ_HZ / 1000ULL)
++
++#define PIANO_RPMH_STATS_TAG_AOSD    0x64736f61u /* "aosd" */
++#define PIANO_RPMH_STATS_TAG_CXSD    0x64737863u /* "cxsd" */
++#define PIANO_RPMH_STATS_TAG_DDR_SP  0x20726464u /* "ddr " */
++#define PIANO_RPMH_STATS_TAG_DDR_NUL 0x00726464u /* "ddr\0" */
++
++#define PIANO_RPMH_STATS_DOMAIN_AOSD  0u
++#define PIANO_RPMH_STATS_DOMAIN_CXSD  1u
++#define PIANO_RPMH_STATS_DOMAIN_DDR   2u
++#define PIANO_RPMH_STATS_DOMAIN_COUNT 3u
++
++#define PIANO_RPMH_STATS_SLOT_VALID   0x80000000u
++#define PIANO_RPMH_STATS_SLOT_OFFMASK 0x7FFFFFFFu
++
++_Static_assert(PIANO_RPMH_STATS_REC_SIZE <= PIANO_RPMH_STATS_SIZE,
++    "RPMh stats record must fit within rpmh-stats SRAM window");
++_Static_assert(PIANO_RPMH_STATS_SIZE < PIANO_RPMH_STATS_SLOT_VALID,
++    "RPMh stats window size must fit inside packed slot offset mask");
++
++typedef uint32_t (*piano_rpmh_stats_rd32_fn)(void *ctx, uint32_t off);
++
++/*
++ * Lock-free cache of discovered record offsets. Static zero-initialization
++ * represents "not yet discovered". Bit 31 marks a valid entry and bits [30:0]
++ * store the 4-byte-aligned byte offset within the SRAM window.
++ */
++struct piano_rpmh_stats_cache {
++	uint32_t slot[PIANO_RPMH_STATS_DOMAIN_COUNT];
++	uint32_t window_size;
++};
++
++struct piano_rpmh_stats_record {
++	bool     found;
++	uint32_t offset;
++	uint32_t raw_tag;
++	uint32_t count;
++	uint64_t last_entered;
++	uint64_t last_exited;
++	uint64_t accumulated;
++};
++
++struct piano_rpmh_stats_snap {
++	bool                           mapped;
++	bool                           all_found;
++	uint32_t                       found_count;
++	struct piano_rpmh_stats_record rec[PIANO_RPMH_STATS_DOMAIN_COUNT];
++};
++
++static inline void
++piano_rpmh_stats_cache_reset(struct piano_rpmh_stats_cache *cache, uint32_t window_size)
++{
++	if (cache == NULL) {
++		return;
++	}
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		__atomic_store_n(&cache->slot[i], 0u, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&cache->window_size, window_size, __ATOMIC_RELEASE);
++}
++
++static inline bool
++piano_rpmh_stats_tag_to_domain(uint32_t tag, uint32_t *out_domain)
++{
++	if (out_domain == NULL) {
++		return false;
++	}
++	if (tag == PIANO_RPMH_STATS_TAG_AOSD) {
++		*out_domain = PIANO_RPMH_STATS_DOMAIN_AOSD;
++		return true;
++	}
++	if (tag == PIANO_RPMH_STATS_TAG_CXSD) {
++		*out_domain = PIANO_RPMH_STATS_DOMAIN_CXSD;
++		return true;
++	}
++	if (tag == PIANO_RPMH_STATS_TAG_DDR_SP || tag == PIANO_RPMH_STATS_TAG_DDR_NUL) {
++		*out_domain = PIANO_RPMH_STATS_DOMAIN_DDR;
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++piano_rpmh_stats_offset_valid(uint32_t off, uint32_t size)
++{
++	return size >= PIANO_RPMH_STATS_REC_SIZE &&
++	       (off & 3u) == 0u &&
++	       off <= (size - PIANO_RPMH_STATS_REC_SIZE);
++}
++
++static inline uint64_t
++piano_rpmh_stats_rd64(piano_rpmh_stats_rd32_fn rd32, void *ctx, uint32_t off)
++{
++	uint32_t hi = rd32(ctx, off + 4u);
++	uint32_t lo = rd32(ctx, off);
++	for (uint32_t tries = 0u; tries < 4u; tries++) {
++		const uint32_t hi2 = rd32(ctx, off + 4u);
++		if (hi2 == hi) {
++			break;
++		}
++		hi = hi2;
++		lo = rd32(ctx, off);
++	}
++	return ((uint64_t)hi << 32) | (uint64_t)lo;
++}
++
++static inline bool
++piano_rpmh_stats_record_sane(piano_rpmh_stats_rd32_fn rd32, void *ctx, uint32_t off)
++{
++	const uint32_t count = rd32(ctx, off + 4u);
++	if (count == 0xFFFFFFFFu) {
++		return false;
++	}
++	const uint64_t entered = piano_rpmh_stats_rd64(rd32, ctx, off + 8u);
++	const uint64_t exited = piano_rpmh_stats_rd64(rd32, ctx, off + 16u);
++	const uint64_t acc = piano_rpmh_stats_rd64(rd32, ctx, off + 24u);
++	if (entered == 0xFFFFFFFFFFFFFFFFULL &&
++	    exited == 0xFFFFFFFFFFFFFFFFULL &&
++	    acc == 0xFFFFFFFFFFFFFFFFULL) {
++		return false;
++	}
++	return true;
++}
++
++/*
++ * Validate cached offsets and scan only when at least one domain is missing or
++ * invalidated. Returns the number of discovered domains (0..3).
++ */
++static inline uint32_t
++piano_rpmh_stats_scan(piano_rpmh_stats_rd32_fn rd32, void *ctx, uint32_t size,
++    struct piano_rpmh_stats_cache *cache)
++{
++	if (rd32 == NULL || cache == NULL || size < PIANO_RPMH_STATS_REC_SIZE) {
++		return 0u;
++	}
++	const uint32_t prev_size = __atomic_load_n(&cache->window_size, __ATOMIC_ACQUIRE);
++	if (prev_size != size) {
++		piano_rpmh_stats_cache_reset(cache, size);
++	}
++
++	bool found[PIANO_RPMH_STATS_DOMAIN_COUNT] = { false, false, false };
++	uint32_t offsets[PIANO_RPMH_STATS_DOMAIN_COUNT] = { 0u, 0u, 0u };
++	uint32_t found_count = 0u;
++
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		const uint32_t s = __atomic_load_n(&cache->slot[i], __ATOMIC_ACQUIRE);
++		if ((s & PIANO_RPMH_STATS_SLOT_VALID) == 0u) {
++			continue;
++		}
++		const uint32_t off = s & PIANO_RPMH_STATS_SLOT_OFFMASK;
++		uint32_t tag_dom = 0u;
++		if (piano_rpmh_stats_offset_valid(off, size) &&
++		    piano_rpmh_stats_tag_to_domain(rd32(ctx, off), &tag_dom) &&
++		    tag_dom == i) {
++			found[i] = true;
++			offsets[i] = off;
++			found_count++;
++		} else {
++			__atomic_store_n(&cache->slot[i], 0u, __ATOMIC_RELEASE);
++		}
++	}
++
++	if (found_count == PIANO_RPMH_STATS_DOMAIN_COUNT) {
++		return found_count;
++	}
++
++	const uint32_t max_off = size - PIANO_RPMH_STATS_REC_SIZE;
++	uint32_t off = 0u;
++	for (;;) {
++		uint32_t dom = 0u;
++		uint32_t step = 4u;
++		if (piano_rpmh_stats_tag_to_domain(rd32(ctx, off), &dom)) {
++			if (found[dom] && offsets[dom] == off) {
++				/* Skip payload of already-cached record to avoid false positives. */
++				step = PIANO_RPMH_STATS_REC_SIZE;
++			} else if (!found[dom] && piano_rpmh_stats_record_sane(rd32, ctx, off)) {
++				found[dom] = true;
++				offsets[dom] = off;
++				found_count++;
++				__atomic_store_n(&cache->slot[dom],
++				    PIANO_RPMH_STATS_SLOT_VALID | (off & PIANO_RPMH_STATS_SLOT_OFFMASK),
++				    __ATOMIC_RELEASE);
++				if (found_count == PIANO_RPMH_STATS_DOMAIN_COUNT) {
++					break;
++				}
++				step = PIANO_RPMH_STATS_REC_SIZE;
++			}
++		}
++		if (max_off - off < step) {
++			break;
++		}
++		off += step;
++	}
++	return found_count;
++}
++
++static inline uint32_t
++piano_rpmh_stats_read(piano_rpmh_stats_rd32_fn rd32, void *ctx, uint32_t size,
++    struct piano_rpmh_stats_cache *cache, struct piano_rpmh_stats_snap *out)
++{
++	if (out == NULL) {
++		return 0u;
++	}
++	*out = (struct piano_rpmh_stats_snap){ 0 };
++	if (rd32 == NULL || size < PIANO_RPMH_STATS_REC_SIZE) {
++		return 0u;
++	}
++	out->mapped = true;
++
++	struct piano_rpmh_stats_cache local_cache = { { 0u, 0u, 0u }, 0u };
++	struct piano_rpmh_stats_cache *c = (cache != NULL) ? cache : &local_cache;
++	(void)piano_rpmh_stats_scan(rd32, ctx, size, c);
++
++	uint32_t found_count = 0u;
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		const uint32_t s = __atomic_load_n(&c->slot[i], __ATOMIC_ACQUIRE);
++		if ((s & PIANO_RPMH_STATS_SLOT_VALID) == 0u) {
++			continue;
++		}
++		const uint32_t off = s & PIANO_RPMH_STATS_SLOT_OFFMASK;
++		if (!piano_rpmh_stats_offset_valid(off, size)) {
++			continue;
++		}
++		const uint32_t raw_tag = rd32(ctx, off);
++		uint32_t tag_dom = 0u;
++		if (!piano_rpmh_stats_tag_to_domain(raw_tag, &tag_dom) || tag_dom != i) {
++			__atomic_store_n(&c->slot[i], 0u, __ATOMIC_RELEASE);
++			continue;
++		}
++		const uint32_t count = rd32(ctx, off + 4u);
++		const uint64_t entered = piano_rpmh_stats_rd64(rd32, ctx, off + 8u);
++		const uint64_t exited = piano_rpmh_stats_rd64(rd32, ctx, off + 16u);
++		const uint64_t acc = piano_rpmh_stats_rd64(rd32, ctx, off + 24u);
++		if (count == 0xFFFFFFFFu ||
++		    (entered == 0xFFFFFFFFFFFFFFFFULL &&
++		     exited == 0xFFFFFFFFFFFFFFFFULL &&
++		     acc == 0xFFFFFFFFFFFFFFFFULL)) {
++			__atomic_store_n(&c->slot[i], 0u, __ATOMIC_RELEASE);
++			continue;
++		}
++		out->rec[i].found = true;
++		out->rec[i].offset = off;
++		out->rec[i].raw_tag = raw_tag;
++		out->rec[i].count = count;
++		out->rec[i].last_entered = entered;
++		out->rec[i].last_exited = exited;
++		out->rec[i].accumulated = acc;
++		found_count++;
++	}
++	out->found_count = found_count;
++	out->all_found = (found_count == PIANO_RPMH_STATS_DOMAIN_COUNT);
++	return found_count;
++}
++
++static inline void
++piano_rpmh_stats_read_counts(piano_rpmh_stats_rd32_fn rd32, void *ctx, uint32_t size,
++    struct piano_rpmh_stats_cache *cache, uint32_t out[PIANO_RPMH_STATS_DOMAIN_COUNT])
++{
++	out[0] = 0u;
++	out[1] = 0u;
++	out[2] = 0u;
++	struct piano_rpmh_stats_snap snap;
++	(void)piano_rpmh_stats_read(rd32, ctx, size, cache, &snap);
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		if (snap.rec[i].found) {
++			out[i] = snap.rec[i].count;
++		}
++	}
++}
++
++static inline void
++piano_rpmh_stats_delta(const struct piano_rpmh_stats_snap *before,
++    const struct piano_rpmh_stats_snap *after,
++    uint32_t d_count[PIANO_RPMH_STATS_DOMAIN_COUNT],
++    uint64_t d_acc[PIANO_RPMH_STATS_DOMAIN_COUNT])
++{
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		if (before != NULL && after != NULL &&
++		    before->rec[i].found && after->rec[i].found) {
++			d_count[i] = after->rec[i].count - before->rec[i].count;
++			d_acc[i] = after->rec[i].accumulated - before->rec[i].accumulated;
++		} else {
++			d_count[i] = 0u;
++			d_acc[i] = 0ULL;
++		}
++	}
++}
++
++static inline size_t
++piano_rpmh_stats_app_ch(char *buf, size_t cap, size_t pos, char ch)
++{
++	if (cap > 0u && pos + 1u < cap) {
++		buf[pos++] = ch;
++		buf[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_rpmh_stats_app_str(char *buf, size_t cap, size_t pos, const char *s)
++{
++	if (s == NULL) {
++		return pos;
++	}
++	while (*s != '\0' && cap > 0u && pos + 1u < cap) {
++		buf[pos++] = *s++;
++	}
++	if (cap > 0u) {
++		buf[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline size_t
++piano_rpmh_stats_app_u64(char *buf, size_t cap, size_t pos, uint64_t val, size_t min_digits)
++{
++	char tmp[20];
++	size_t n = 0u;
++	if (val == 0ULL) {
++		tmp[n++] = '0';
++	} else {
++		while (val != 0ULL && n < sizeof(tmp)) {
++			tmp[n++] = (char)('0' + (val % 10ULL));
++			val /= 10ULL;
++		}
++	}
++	while (n < min_digits && n < sizeof(tmp)) {
++		tmp[n++] = '0';
++	}
++	while (n > 0u) {
++		pos = piano_rpmh_stats_app_ch(buf, cap, pos, tmp[--n]);
++	}
++	return pos;
++}
++
++static inline size_t
++piano_rpmh_stats_app_hex(char *buf, size_t cap, size_t pos, uint32_t val, size_t min_digits)
++{
++	static const char hex[] = "0123456789abcdef";
++	char tmp[8];
++	size_t n = 0u;
++	if (val == 0u) {
++		tmp[n++] = '0';
++	} else {
++		while (val != 0u && n < sizeof(tmp)) {
++			tmp[n++] = hex[val & 0xFu];
++			val >>= 4;
++		}
++	}
++	while (n < min_digits && n < sizeof(tmp)) {
++		tmp[n++] = '0';
++	}
++	while (n > 0u) {
++		pos = piano_rpmh_stats_app_ch(buf, cap, pos, tmp[--n]);
++	}
++	return pos;
++}
++
++/*
++ * Format RPMh stats line keeping existing fields parseable:
++ *   "aosd <cnt> entries <s.ms> s, cxsd <cnt> entries <s.ms> s, ddr <cnt> entries <s.ms> s [@0xXX/0xYY/0xZZ]"
++ * Missing tags display count 0, 0.000 s, and "-" in the offset suffix.
++ */
++static inline size_t
++piano_rpmh_stats_format(const struct piano_rpmh_stats_snap *snap, char *buf, size_t len)
++{
++	if (buf == NULL || len == 0u) {
++		return 0u;
++	}
++	buf[0] = '\0';
++	if (snap == NULL || !snap->mapped) {
++		return piano_rpmh_stats_app_str(buf, len, 0u, "not mapped");
++	}
++	static const char *const names[PIANO_RPMH_STATS_DOMAIN_COUNT] = { "aosd", "cxsd", "ddr" };
++	size_t pos = 0u;
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		if (i > 0u) {
++			pos = piano_rpmh_stats_app_str(buf, len, pos, ", ");
++		}
++		const uint32_t count = snap->rec[i].found ? snap->rec[i].count : 0u;
++		const uint64_t acc = snap->rec[i].found ? snap->rec[i].accumulated : 0ULL;
++		const uint64_t ms = acc / PIANO_RPMH_STATS_TICKS_PER_MS;
++		pos = piano_rpmh_stats_app_str(buf, len, pos, names[i]);
++		pos = piano_rpmh_stats_app_ch(buf, len, pos, ' ');
++		pos = piano_rpmh_stats_app_u64(buf, len, pos, (uint64_t)count, 1u);
++		pos = piano_rpmh_stats_app_str(buf, len, pos, " entries ");
++		pos = piano_rpmh_stats_app_u64(buf, len, pos, ms / 1000ULL, 1u);
++		pos = piano_rpmh_stats_app_ch(buf, len, pos, '.');
++		pos = piano_rpmh_stats_app_u64(buf, len, pos, ms % 1000ULL, 3u);
++		pos = piano_rpmh_stats_app_str(buf, len, pos, " s");
++	}
++	pos = piano_rpmh_stats_app_str(buf, len, pos, " [@");
++	for (uint32_t i = 0u; i < PIANO_RPMH_STATS_DOMAIN_COUNT; i++) {
++		if (i > 0u) {
++			pos = piano_rpmh_stats_app_ch(buf, len, pos, '/');
++		}
++		if (snap->rec[i].found) {
++			pos = piano_rpmh_stats_app_str(buf, len, pos, "0x");
++			pos = piano_rpmh_stats_app_hex(buf, len, pos, snap->rec[i].offset, 2u);
++		} else {
++			pos = piano_rpmh_stats_app_ch(buf, len, pos, '-');
++		}
++	}
++	pos = piano_rpmh_stats_app_ch(buf, len, pos, ']');
++	return pos;
++}
++
++#endif /* _ARM64_PIANO_RPMH_STATS_H_ */
+-- 
+2.50.1 (Apple Git-155)
+

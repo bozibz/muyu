@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:56:36 +0800
+Subject: [PATCH] persona: serve persona info by audit token
+
+secinitd logs "Unable to obtain persona info for pid N: [78: Function
+not implemented]" about 300 times in 25 minutes of ordinary use.
+
+libsystem_containermanager calls kpersona_pidinfo_audit_token(), which
+in 26C5035r's libsystem_kernel is __persona(10, 0, info, token, &8,
+NULL). persona() in bsd/kern/sys_persona.c handles operations 1 to 9
+and returns ENOSYS for anything else; CONFIG_PERSONAS is on. Operation
+10 is left out of the open-source release.
+
+Serve it as PERSONA_OP_PIDINFO is served, with the process found by
+its audit token: proc_find_audit_token() also checks the PID version,
+so a reused PID is not answered for. As for PERSONA_OP_PIDINFO, only
+root or the process itself may ask.
+
+The operation number and its arguments are read from the 26C5035r
+library; that Apple's kernel answers it is inferred from the library
+calling it on every Mac.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
+index 8807526..7098dfd 100644
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -396,6 +396,45 @@ kpersona_pidinfo_syscall(user_addr_t idp, user_addr_t infop)
+ 	return error;
+ }
+ 
++static int
++kpersona_pidinfo_audit_token_syscall(user_addr_t idp, user_addr_t infop)
++{
++	int error;
++	audit_token_t token;
++	proc_t proc;
++	struct persona *persona;
++	struct kpersona_info kinfo;
++
++	error = copyin(idp, &token, sizeof(token));
++	if (error) {
++		return error;
++	}
++
++	proc = proc_find_audit_token(token);
++	if (proc == PROC_NULL) {
++		return ESRCH;
++	}
++
++	if (!kauth_cred_issuser(kauth_cred_get()) && proc != current_proc()) {
++		proc_rele(proc);
++		return EPERM;
++	}
++
++	persona = proc_persona_get(proc);
++	proc_rele(proc);
++	if (!persona) {
++		return ESRCH;
++	}
++
++	kpersona_populate(&kinfo, persona);
++
++	persona_put(persona);
++
++	error = kpersona_copyout(&kinfo, infop);
++
++	return error;
++}
++
+ static int
+ kpersona_find_syscall(user_addr_t infop, user_addr_t idp, user_addr_t idlenp)
+ {
+@@ -496,6 +535,9 @@ persona(__unused proc_t p, struct persona_args *pargs, __unused int32_t *retval)
+ 	case PERSONA_OP_PIDINFO:
+ 		error = kpersona_pidinfo_syscall(idp, infop);
+ 		break;
++	case PERSONA_OP_PIDINFO_AUDIT_TOKEN:
++		error = kpersona_pidinfo_audit_token_syscall(idp, infop);
++		break;
+ 	case PERSONA_OP_FIND:
+ 	case PERSONA_OP_FIND_BY_TYPE:
+ 		error = kpersona_find_syscall(infop, idp, pargs->idlen);
+diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
+index 62c96a9..c2ca5d5 100644
+--- a/bsd/sys/persona.h
++++ b/bsd/sys/persona.h
+@@ -87,6 +87,7 @@ _Static_assert(sizeof(struct kpersona_info) == 348, "sizeof(kpersona_info) == 34
+ #define PERSONA_OP_FIND     7
+ #define PERSONA_OP_GETPATH  8
+ #define PERSONA_OP_FIND_BY_TYPE  9
++#define PERSONA_OP_PIDINFO_AUDIT_TOKEN 10
+ 
+ #define PERSONA_MGMT_ENTITLEMENT "com.apple.private.persona-mgmt"
+ 

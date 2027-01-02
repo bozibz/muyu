@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Subject: [PATCH] arm64: opt-in single-cycle MC0 sleep bandwidth diagnostic on muyu
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -432,6 +432,7 @@
+ static uint64_t piano_mmcx_last; /* Atomic snapshot: suspend number, gate inputs and slot readback. */
+ static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
+ static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
++static bool piano_sleep_mc0;                  /* muyu-rpmh-mc0-test=1, only suspend #2 */
+ static bool piano_sleep_aop7;                 /* muyu-aop-events=1, diagnostic only */
+ static bool piano_sleep_drv_trace;            /* muyu-rpmh-trace=1, requires piano-sleep-vx=1 */
+ static uint32_t piano_sleep_vx;                   /* piano-sleep-vx=0/1: opt-in read-only sys-pm-vx@c320000 dump (default 0) */
+@@ -501,6 +502,12 @@
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-aop-events", &v, sizeof(v))) {
+ 		piano_sleep_aop7 = piano_sleep_drv_trace && v == 1u;
++	}
++	v = 0u;
++	if (PE_parse_boot_argn("muyu-rpmh-mc0-test", &v, sizeof(v))) {
++		uint32_t query = 0u;
++		piano_sleep_mc0 = piano_sleep_drv_trace && v == 1u &&
++		    PE_parse_boot_argn("muyu-ddr-mon", &query, sizeof(query)) && query == 1u;
+ 	}
+ 	v = 0u;
+ 	if (PE_parse_boot_argn("muyu-vx-mon", &v, sizeof(v))) {
+@@ -912,10 +919,102 @@
+ 	__atomic_store_n(&piano_mmcx_video_quiesced, quiesced ? 1u : 0u, __ATOMIC_RELEASE);
+ }
+ 
++/* Optional one-cycle experiment on muyu. Raise only the APPS MC0 sleep
++ * bandwidth for suspend #2, then restore the originally empty request.
++ * No clock/voltage commands, forced TCS triggers or changes to the cache.
++ * Peak 2034 is the lowest KGSL request in this board's shipping table. */
++#define PIANO_MC0_ADDR 0x50000u
++#define PIANO_MC0_PEAK 2034u
++#define PIANO_MC0_PROBE PIANO_BCM_TCS_CMD(1u, 1u, 0u, PIANO_MC0_PEAK)
++struct piano_mc0_result {
++	bool staged, checked, restored;
++	uint32_t enable, wake;
++};
++static struct piano_mc0_result piano_mc0;
++
++static bool
++piano_mc0_plan(const struct piano_rpmh_cache *cache, struct piano_rpmh_flush_plan *plan)
++{
++	bool found = false;
++	for (unsigned i = 0; i < cache->name_count; ++i) {
++		const struct piano_rpmh_name *n = &cache->names[i];
++		if (n->addr != PIANO_MC0_ADDR) {
++			continue;
++		}
++		if (found || n->slv_id != PIANO_CMD_DB_SLV_BCM ||
++		    !piano_rpmh_name_eq8((const uint8_t *)n->name, "MC0")) {
++			return false;
++		}
++		found = true;
++	}
++	const struct piano_rpmh_tcs_batch *s = &plan->sleep[0], *w = &plan->wake[0];
++	if (!found || !s->count || !w->count || s->count > PIANO_RPMH_MAX_NCPT ||
++	    s->cmds[0].addr != PIANO_MC0_ADDR || s->cmds[0].data != PIANO_BCM_COMMIT_BIT ||
++	    s->resp_req[0] || w->cmds[0].addr != PIANO_MC0_ADDR ||
++	    (w->cmds[0].data & 0xf0000000u) != 0x60000000u ||
++	    (w->cmds[0].data & 0x3fffu) < PIANO_MC0_PEAK || !w->resp_req[0]) {
++		return false;
++	}
++	for (unsigned i = 0; i < 2u; ++i) {
++		const struct piano_rpmh_tcs_batch *bank = i ? plan->wake : plan->sleep;
++		for (unsigned b = 0; b < 2u; ++b) {
++			if (bank[b].count > PIANO_RPMH_MAX_NCPT) {
++				return false;
++			}
++			for (unsigned j = b ? 0u : 1u; j < bank[b].count; ++j) {
++				if (bank[b].cmds[j].addr == PIANO_MC0_ADDR) {
++					return false;
++				}
++			}
++		}
++	}
++	piano_mc0.wake = w->cmds[0].data;
++	piano_mc0.enable = (1u << s->count) - 1u;
++	plan->sleep[0].cmds[0].data = PIANO_MC0_PROBE;
++	return true;
++}
++
++/* Reuse the already serialized, IRQ-masked path. Revalidate ownership,
++ * identity, channel and geometry before any write. Restore the original
++ * enable mask even if the data readback fails. */
++static bool
++piano_mc0_owned(void)
++{
++	const unsigned t = PIANO_RPMH_SLEEP_TCS_BASE;
++	return piano_mc0.staged && piano_rsc_drv2 &&
++	       !__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) &&
++	       piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_STATUS)) == 1u &&
++	       piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CONTROL)) == 0u &&
++	       piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE)) == piano_mc0.enable &&
++	       piano_rsc_rd32(piano_tcs_cmd_off(t, 0, PIANO_RSC_TCS_CMD_ADDR)) == PIANO_MC0_ADDR &&
++	       piano_rsc_rd32(piano_tcs_cmd_off(t, 0, PIANO_RSC_TCS_CMD_MSGID)) == 0x10008u &&
++	       piano_rsc_rd32(piano_tcs_cmd_off(t, 0, PIANO_RSC_TCS_CMD_DATA)) == PIANO_MC0_PROBE;
++}
++
++static bool
++piano_mc0_restore(void)
++{
++	if (!piano_mc0_owned()) {
++		return false;
++	}
++	const unsigned t = PIANO_RPMH_SLEEP_TCS_BASE;
++	const unsigned en = piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE);
++	const unsigned data = piano_tcs_cmd_off(t, 0, PIANO_RSC_TCS_CMD_DATA);
++	piano_tcs_wr32_sync(en, piano_mc0.enable & ~1u);
++	bool ok = piano_rsc_rd32(en) == (piano_mc0.enable & ~1u);
++	if (ok) {
++		piano_tcs_wr32_sync(data, PIANO_BCM_COMMIT_BIT);
++		ok = piano_rsc_rd32(data) == PIANO_BCM_COMMIT_BIT;
++	}
++	piano_tcs_wr32_sync(en, piano_mc0.enable);
++	return ok && piano_rsc_rd32(en) == piano_mc0.enable;
++}
++
+ /* Flush cached sleep/wake TCSes on the last CPU with IRQs masked (Linux rpmh_flush). */
+ static void
+-piano_rpmh_flush_irqs_off(bool mmcx_rel)
+-{
++piano_rpmh_flush_irqs_off(bool mmcx_rel, bool tag_mc0)
++{
++	piano_mc0 = (struct piano_mc0_result){ 0 };
+ 	(void)piano_rpmh_set_mmcx_sleep_release(&piano_rpmh_cache, mmcx_rel);
+ 	if (!piano_s2idle_rpmh_flush_allowed(piano_sleep_rpmh_flush, piano_rsc_drv2 != NULL, piano_rpmh_cache.dirty)) {
+ 		return;
+@@ -935,6 +1034,12 @@
+ 	if (piano_rpmh_plan_flush(&piano_rpmh_cache, piano_rpmh_ncpt, &plan) != KERN_SUCCESS) {
+ 		piano_rpmh_flush_err++;
+ 		return;
++	}
++	if (tag_mc0 && mmcx_rel && piano_rpmh_cache.adsp_handover_done &&
++	    piano_rpmh_ncpt == PIANO_RPMH_MAX_NCPT && (piano_rsc_rd32(0) == 0x30200u) &&
++	    (piano_rsc_rd32(PIANO_RSC_DRV_PRNT_CHLD_CFG) == 0x800c8104u) &&
++	    piano_rsc_rd32(piano_tcs_off(PIANO_RPMH_SLEEP_TCS_BASE, PIANO_RSC_TCS_STATUS)) == 1u) {
++		piano_mc0.staged = piano_mc0_plan(&piano_rpmh_cache, &plan);
+ 	}
+ 	/* Linux rpmh-rsc.c rpmh_rsc_invalidate: clear CMD_ENABLE on SLEEP (3..4) and WAKE (5..6) TCSes only; preserve FAST_PATH (7). */
+ 	for (uint32_t t = PIANO_RPMH_SLEEP_TCS_BASE; t < PIANO_RPMH_WAKE_TCS_BASE + PIANO_RPMH_WAKE_TCS_CNT; t++) {
+@@ -1459,6 +1564,13 @@
+ 	piano_trace_emit(&used);
+ 	if (piano_sleep_drv_trace) {
+ 		piano_channel_emit(&used);
++		if (piano_sleep_mc0) {
++			(void)snprintf(line, sizeof(line),
++			    "mc0-test staged=%u checked=%u restored=%u enable=%#x wake=%#x",
++			    (unsigned)piano_mc0.staged, (unsigned)piano_mc0.checked, (unsigned)piano_mc0.restored,
++			    piano_mc0.enable, piano_mc0.wake);
++			piano_votes_append(&used, line);
++		}
+ 		if (piano_sleep_aop7) {
+ 			piano_aop_emit(&used);
+ 		}
+@@ -4864,7 +4976,11 @@
+ 	const bool disp_idle = __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE) != 0u;
+ 	const bool video_idle = __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE) != 0u;
+ 	const bool release_mmcx = piano_s2idle_mmcx_release_allowed(piano_sleep_mmcx_release, disp_idle, video_idle);
+-	piano_rpmh_flush_irqs_off(release_mmcx);
++	piano_rpmh_flush_irqs_off(release_mmcx,
++	    piano_sleep_mc0 && n == 2u && piano_sleep_max_s == 60u && piano_sleep_state == 5u);
++	if (piano_mc0.staged) {
++		piano_mc0.checked = piano_mc0_owned();
++	}
+ 	piano_rpmh_capture_snap_irqs_off();
+ 	/* Reuse the readback already taken with secondaries frozen. Publish
+ 	 * one word so a later display-on cannot change this suspend's inputs. */
+@@ -4903,6 +5019,11 @@
+ 		}
+ 	}
+ 	piano_trace_sample(true);
++	if (piano_mc0.staged) {
++		piano_mc0.restored = piano_mc0_restore();
++		/* Force the standard plan to be regenerated on the next suspend. */
++		piano_rpmh_cache.dirty = true;
++	}
+ 	const uint64_t lvl_ent = pc->entries[level] - lvl_ent0;
+ 	const uint64_t lvl_den = pc->denied[level] - lvl_den0;
+ 	const uint64_t lvl_rej = pc->rejected[level] - lvl_rej0;

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 09:59:00 +0800
+Subject: [PATCH 13/21] fix(air): fall back to spill for graphics shaders that
+ exceed W64 regs
+
+On a cold cache under 0012 (-nospill1), WindowServer crashed every 22.5 s
+in COREANIMATION SIGABRT on fixed_frag_lph_cpf spec=Xghfc because 0011
+disabled has_pvtmem above kIr3PostFinalizeBlockDefLimit (67.1M pairs)
+and rejected the shader even after IR3_SINGLE_ONLY retry.
+
+Keep trying has_pvtmem=false (W128 -> IR3_SINGLE_ONLY) first, and if a
+graphics shader (already within kIr3GfxPostFinalizeBlockDefLimit) still
+cannot fit without spilling, fall back to has_pvtmem=true instead of
+aborting WindowServer. Bump revision tag to -nospill2.
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp |  2 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp    | 44 +++++++++++++++++++++++---
+ 2 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index d10d3eb..6e250b0 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -613,7 +613,7 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-nospill1-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v121-nospill2-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 252a063..e2776c8 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -11651,13 +11651,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             : nullptr;
+ 
+     // Guard ir3_spill::compute_next_distance() against multi-GiB allocations on large graphics
+-    // uber-shaders (e.g. WebKit.GPU QuartzCore variants). Disabling has_pvtmem on stack-local
+-    // compiler copies covers every retry path below, leaves non-spilling shaders identical,
+-    // retries IR3_SINGLE_ONLY when register pressure spills under W128, and fails cleanly instead
+-    // of OOM-looping inside ir3_spill.
++    // uber-shaders (e.g. WebKit.GPU QuartzCore variants). Try disabling has_pvtmem on stack-local
++    // compiler copies first (covers every retry path below, leaves non-spilling shaders identical,
++    // retries IR3_SINGLE_ONLY when register pressure spills under W128). If a graphics shader
++    // (e.g. CoreAnimation fixed_frag_lph_cpf spec=Xghfc) genuinely cannot fit without spilling
++    // even under IR3_SINGLE_ONLY and stayed within kIr3GfxPostFinalizeBlockDefLimit, fall back to
++    // the original compiler with has_pvtmem=true instead of aborting WindowServer.
++    struct ir3_compiler *orig_compiler = compiler;
++    struct ir3_compiler *orig_safe_compiler = safe_compiler;
+     struct ir3_compiler no_spill_compiler{};
+     struct ir3_compiler no_spill_safe_compiler{};
+     bool no_spill_guard_active = false;
++    nir_shader *spill_fb_nir = nullptr;
+     {
+         std::string no_spill_reason;
+         if (compiler->has_pvtmem &&
+@@ -11672,6 +11677,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                 safe_compiler = &no_spill_safe_compiler;
+             }
+             no_spill_guard_active = true;
++            if (entry.stage != AirStage::Compute) {
++                spill_fb_nir = nir_shader_clone(nullptr, nir);
++            }
+         }
+     }
+ 
+@@ -11685,6 +11693,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
+         if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
+         if (spill_retry_nir) ralloc_free(spill_retry_nir);
++        if (spill_fb_nir) ralloc_free(spill_fb_nir);
+         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+         if (safe_delay_nir) ralloc_free(safe_delay_nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+@@ -11718,6 +11727,33 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             }
+         }
+     }
++    if ((!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) &&
++        no_spill_guard_active && spill_fb_nir != nullptr) {
++        std::fprintf(stderr,
++                     "[NM-AIR] NO-SPILL-GUARD fallback-to-spill fn=%s stage=%d\n",
++                     entry.func_name.c_str(), static_cast<int>(entry.stage));
++        compiler = orig_compiler;
++        safe_compiler = orig_safe_compiler;
++        struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, spill_fb_nir, &sh_opts);
++        spill_fb_nir = nullptr;
++        if (s_fb) {
++            struct ir3_shader_variant *v_fb =
++                ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
++            if (v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0) {
++                ir3_shader_destroy(shader);
++                shader = s_fb;
++                v = v_fb;
++                final_sh_opts = sh_opts;
++                no_spill_guard_active = false;
++            } else {
++                ir3_shader_destroy(s_fb);
++            }
++        }
++    }
++    if (spill_fb_nir) {
++        ralloc_free(spill_fb_nir);
++        spill_fb_nir = nullptr;
++    }
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+         if (no_spill_guard_active) {
+             std::fprintf(stderr,

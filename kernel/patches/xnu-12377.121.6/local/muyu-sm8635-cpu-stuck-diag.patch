@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Tue, 22 Dec 2026 11:23:00 +0800
+Subject: [PATCH] arm64: add lock-free CPU stuck-IRQ diagnostic and guard console save
+
+When a secondary CPU fails to park for s2idle, fails to acknowledge
+freeze, fails to exit park, or triggers the boot guard's hung-CPU
+reset, there was no lock-free snapshot showing whether it was stuck in
+idle, stuck in an IRQ handler, stalled in a thread with IRQs masked, or
+still answering IPIs.
+
+Clean-room adaptation (mechanism only; zero GPL code copied):
+- Add osfmk/arm64/piano_stuck_policy.h (APSL-2.0) with pure inline C
+  verdict logic (answers / in-idle / in-irq / in-thread) and
+  piano_stuck_ago_us().
+- Track per-CPU IRQ entry/exit ticks in sleh_irq() via 128-byte aligned
+  piano_irq_crumbs[MAX_CPUS], idle entry/exit + PSCI result crumbs in
+  piano_idle_do_ext() and piano_cpuidle_reset_resume(), and park-thread
+  phases in piano_park_here()/piano_park_main().
+- Implement lock-free memory-only piano_stuck_dump() using
+  ml_validate_nofault()/ml_nofault_copy() and a 20 ms SIGPnop wait
+  (~4.5x SM8635 llcc-off exit latency 0x1130 = 4400 us, verified from
+  muyu-live-fdt.dtb). Call on s2idle park abort/unreleased/stuck-wake
+  and boot-guard hung-CPU reset; stub for !XNU_VM_GUEST.
+- Preserve pre-reset console output in piano_reset_console_keep() across
+  all three boot-guard resets so machdep.piano_last_console captures it.
+
+Note: the crash forensics sysctl trio (machdep.piano_last_reset #132,
+machdep.piano_last_panic #134, machdep.piano_last_console #134) is
+already present in the series and verified against SM8635 sdam@7100.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/machine_routines.c   |  22 +++++
+ osfmk/arm64/piano_pm.c           | 195 ++++++++++++++++++++++++++++++++++++++-
+ osfmk/arm64/piano_pm.h           |  40 ++++++++
+ osfmk/arm64/piano_stuck_policy.h |  68 ++++++++++++++
+ osfmk/arm64/sleh.c               |   3 +
+ 5 files changed, 326 insertions(+), 2 deletions(-)
+---
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 03572fa..19ecdfd 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1484,6 +1484,17 @@ piano_panic_console_save(void)
+ 	__builtin_arm_dsb(0xf);
+ }
+ 
++/* Preserve console output from MARK onward on boot-guard resets (for machdep.piano_last_console). */
++static void
++piano_reset_console_keep(uint64_t mark)
++{
++	if (os_atomic_load(&piano_panic_written, relaxed)) {
++		return;   /* keep a panic's console instead */
++	}
++	piano_panic_console_mark = mark;
++	piano_panic_console_save();
++}
++
+ const char *
+ piano_panic_console(uint32_t *len)
+ {
+@@ -1992,11 +2003,13 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		piano_guard_max_gap_ns = now - piano_guard_last_ns;
+ 	}
+ 	piano_guard_last_ns = now;
++	const uint64_t mark = console_pstore_mark();
+ 	if (piano_reboot_ns != 0 && !piano_guard_silent && now - piano_reboot_ns > (uint64_t)piano_reboot_grace_s * NSEC_PER_SEC) {
+ 		piano_guard_silent = true;
+ 		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
+ 		    (now - piano_reboot_ns) / NSEC_PER_SEC, piano_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 		piano_reset_cause_set(PIANO_RESET_GUARD_HALT);
++		piano_reset_console_keep(mark);
+ 		delay(200000);
+ 		(void)piano_psci_call(piano_reboot_halt ? PIANO_PSCI_SYSTEM_OFF : PIANO_PSCI_SYSTEM_RESET);
+ 		return;   /* still here: the watchdog bites within 32 s */
+@@ -2008,7 +2021,15 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			piano_guard_silent = true;
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+ 			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
++			uint32_t quiet = 0u;
++			for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++				if (piano_guard_quiet[cpu] >= PIANO_GUARD_QUIET_TICKS) {
++					quiet |= (1u << cpu);
++				}
++			}
++			piano_stuck_dump("piano-boot-guard", quiet, false);
+ 			piano_reset_cause_set(PIANO_RESET_GUARD_CPU);
++			piano_reset_console_keep(mark);
+ 			delay(200000);
+ 			piano_psci_reset();
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+@@ -2027,6 +2048,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		    piano_guard_exec_name, into);
+ 		piano_guard_log();
+ 		piano_reset_cause_set(PIANO_RESET_GUARD);
++		piano_reset_console_keep(mark);
+ 		delay(200000);
+ 		piano_psci_reset();
+ 		return;   /* still here: no more pings, the watchdog bites within 32 s */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 2e64524..395c8e3 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -111,5 +111,7 @@ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+ 
+ #if defined(XNU_VM_GUEST)
+ 
++struct piano_irq_crumb piano_irq_crumbs[MAX_CPUS];
++
+ extern uint32_t ml_psci_conduit;          /* k27 0053: 1 HVC, 2 SMC (the ADT's /psci method) */
+ #define PIANO_CONDUIT_SMC       2
+@@ -237,6 +239,10 @@ struct piano_idle_cpu {
+ 	uint64_t pd_t0;
+ 	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
+ 	struct piano_s2idle_ctx s2idle_ctx;
++	/* Last idle entry/exit ticks and PSCI result for piano_stuck_dump(). */
++	volatile uint64_t crumb_in, crumb_out;
++	volatile uint32_t crumb_param;
++	volatile int32_t  crumb_level, crumb_ret;
+ 	bool     ready;
+ } __attribute__((aligned(128)));
+ 
+@@ -1313,6 +1319,15 @@ piano_s2idle_pd_longjmp(const struct piano_s2idle_ctx *ctx)
+ 	__builtin_unreachable();
+ }
+ 
++static inline void
++piano_idle_crumb(struct piano_idle_cpu *pc, int level, uint32_t param)
++{
++	pc->crumb_level = level;
++	pc->crumb_param = param;
++	pc->crumb_ret = 0;
++	pc->crumb_in = piano_counter();
++}
++
+ /*
+  * Enter LEVEL (0: WFI) with interrupts masked, POWER_STATE its param; T0 the counter when the idle period started. Returns the
+  * level that was in force. ALLOW_PD: the idle loop only (a power-down comes back through cpu_idle_exit, into the idle thread).
+@@ -1355,6 +1370,7 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 				}
+ 			}
+ 			called = piano_counter();
++			piano_idle_crumb(pc, level, param);
+ 			if (s2idle_pd && is_pd) {
+ 				thread_t cur = current_thread();
+ 				vm_offset_t kstack = cur ? cur->kernel_stack : 0;
+@@ -1401,6 +1417,7 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 							__builtin_arm_dsb(DSB_SY);
+ 						}
+ 						called = piano_counter();
++						piano_idle_crumb(pc, level, param);
+ 						r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 						break;
+ 					}
+@@ -1409,6 +1426,7 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 			}
+ 			break;
+ 		}
++		pc->crumb_ret = (int32_t)r;
+ 		__atomic_store_n(&pc->pd_pending, 0u, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&pc->s2idle_pd_resume, 0u, __ATOMIC_RELEASE);
+ 		os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+@@ -1441,11 +1459,14 @@ piano_idle_do_ext(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_
+ 			os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+ 		}
+ 		level = 0;
++		piano_idle_crumb(pc, 0, 0u);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
++	const uint64_t now_cnt = piano_counter();
++	pc->crumb_out = now_cnt;
+ 	pc->entries[level]++;
+-	pc->ticks[level] += piano_counter() - t0;
++	pc->ticks[level] += now_cnt - t0;
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	return level;
+ }
+@@ -1507,9 +1528,11 @@ piano_cpuidle_reset_resume(cpu_data_t *cdp)
+ 	}
+ 	__atomic_store_n(&pc->pd_pending, 0u, __ATOMIC_RELEASE);
+ 	os_atomic_andnot(&piano_idle_mask, 1u << cdp->cpu_number, release);
++	const uint64_t now_cnt = piano_counter();
++	pc->crumb_out = now_cnt;
+ 	pc->reset_resumes++;
+ 	pc->entries[lvl]++;
+-	pc->ticks[lvl] += piano_counter() - pc->pd_t0;
++	pc->ticks[lvl] += now_cnt - pc->pd_t0;
+ 	os_atomic_store(&pc->idle_enter_t0, 0ULL, release);
+ 	if (from_s2idle) {
+ 		os_atomic_inc(&piano_sleep_pd_resumes, relaxed);
+@@ -2075,6 +2098,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
+ #include <arm/cpu_internal.h>
+ #include <arm/commpage/commpage.h>
+ #include <arm64/piano_guard_policy.h>
++#include <mach/resource_monitors.h>   /* MAXCOMLEN */
++#include <arm64/piano_stuck_policy.h>
+ 
+ #define ICC_IAR1_EL1            "S3_0_C12_C12_0"
+ #define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
+@@ -2153,6 +2178,10 @@ static volatile uint32_t piano_park_release;
+ static volatile uint32_t piano_park_frozen;
+ static int piano_park_level;
+ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
++/* Park-thread phase and generation seen, read by piano_stuck_dump(). */
++enum { PIANO_PARK_NONE = 0, PIANO_PARK_WAITING, PIANO_PARK_WOKEN, PIANO_PARK_PARKED, PIANO_PARK_LEAVING };
++static volatile uint8_t  piano_park_phase[MAX_CPUS];
++static volatile uint32_t piano_park_seen[MAX_CPUS];
+ 
+ static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
+ static int piano_sleep_last_reason;
+@@ -2763,6 +2792,7 @@ piano_park_here(int cpu)
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);   /* this CPU's timer cannot wake it */
+ 	__builtin_arm_isb(ISB_SY);
+ 	os_atomic_or(&piano_parked, 1u << cpu, release);
++	piano_park_phase[cpu] = PIANO_PARK_PARKED;
+ 	for (;;) {
+ 		if (piano_park_release) {
+ 			break;
+@@ -2794,6 +2824,7 @@ piano_park_here(int cpu)
+ 			}
+ 		}
+ 	}
++	piano_park_phase[cpu] = PIANO_PARK_LEAVING;
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	timer_resync_deadlines();
+@@ -2817,6 +2848,7 @@ piano_park_main(void *arg, wait_result_t wr __unused)
+ 	thread_bind(cpu_to_processor(cpu));
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	for (;;) {
++		piano_park_phase[cpu] = PIANO_PARK_WAITING;
+ 		assert_wait((event_t)&piano_park_gen, THREAD_UNINT);
+ 		if (os_atomic_load(&piano_park_gen, acquire) != seen) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -2828,6 +2860,8 @@ piano_park_main(void *arg, wait_result_t wr __unused)
+ 			continue;
+ 		}
+ 		seen = gen;
++		piano_park_seen[cpu] = gen;
++		piano_park_phase[cpu] = PIANO_PARK_WOKEN;
+ 		if ((piano_park_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
+ 			piano_park_here(cpu);
+ 		}
+@@ -2862,6 +2896,149 @@ piano_park_signal(uint32_t mask)
+ 	}
+ }
+ 
++/* ---- lock-free diagnostic dump for CPUs that stop answering ---- */
++
++#define PSCI_AFFINITY_INFO64    0xC4000004ULL
++
++static const char *const piano_park_phase_names[] = {
++	"none", "waiting", "woken", "parked", "leaving",
++};
++static const char *const piano_processor_state_names[PROCESSOR_STATE_LEN] = {
++	"off-line", "?", "start", "pending-off-line", "idle", "dispatching", "running",
++};
++
++static long long
++piano_abs_us(uint64_t now, uint64_t then)
++{
++	uint64_t ns = 0u;
++	absolutetime_to_nanoseconds(then <= now ? now - then : then - now, &ns);
++	return then <= now ? (long long)(ns / NSEC_PER_USEC) : -(long long)(ns / NSEC_PER_USEC);
++}
++
++static void
++piano_stuck_thread(int cpu, const char *what, thread_t t, uint64_t now_abs)
++{
++	if (t == THREAD_NULL || !ml_validate_nofault((vm_offset_t)t, sizeof(*t))) {
++		printf("piano-stuck: cpu%d %s %p unreadable\n", cpu, what, t);
++		return;
++	}
++	char name[MAXTHREADNAMESIZE] = "";
++	thread_get_thread_name(t, name);
++	char comm[MAXCOMLEN + 1] = "?";
++	int pid = -1;
++	task_t task = get_threadtask(t);
++	if (task != TASK_NULL && ml_validate_nofault((vm_offset_t)task, sizeof(*task))) {
++		pid = task_pid(task);
++		void *proc = get_bsdtask_info(task);
++		if (proc != NULL &&
++		    ml_nofault_copy((vm_offset_t)proc_name_address(proc), (vm_offset_t)comm, MAXCOMLEN) != MAXCOMLEN) {
++			strlcpy(comm, "?", sizeof(comm));
++		}
++		comm[MAXCOMLEN] = '\0';
++	}
++	processor_t runq = os_atomic_load(&t->__runq.runq, relaxed);
++	processor_t bound = t->bound_processor;
++	processor_t last = t->last_processor;
++	printf("piano-stuck: cpu%d %s tid=%llu name=%.32s proc=%s pid=%d state=%#x pri=%d preempt=%u bound=%d runq=%d last=%d "
++	    "made-runnable=%lldus on-park-gen=%d\n",
++	    cpu, what, thread_tid(t), name, comm, pid, t->state, t->sched_pri,
++	    t->machine.preemption_count,
++	    bound != PROCESSOR_NULL ? bound->cpu_id : -1,
++	    runq != PROCESSOR_NULL ? runq->cpu_id : -1,
++	    last != PROCESSOR_NULL ? last->cpu_id : -1,
++	    t->last_made_runnable_time ? piano_abs_us(now_abs, t->last_made_runnable_time) : -1,
++	    t->wait_event == CAST_EVENT64_T(&piano_park_gen));
++}
++
++void
++piano_stuck_dump(const char *who, uint32_t mask, bool poke)
++{
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	uint32_t irq0[MAX_CPUS] = { 0u };
++	kern_return_t poked[MAX_CPUS] = { 0 };
++	if (poke) {
++		for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++			cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
++			if (cdp != NULL) {
++				irq0[cpu] = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
++				poked[cpu] = cpu_signal(cdp, SIGPnop, NULL, NULL);
++			}
++		}
++		/* ~4.5x SM8635 llcc-off (APSS_OFF) exit-latency-us 0x1130 (4400 us, muyu-live-fdt.dtb). */
++		delay(20000);
++	}
++	const uint64_t now = piano_counter(), now_abs = mach_absolute_time();
++	uint64_t up_ns = 0u;
++	absolutetime_to_nanoseconds(now_abs, &up_ns);
++	printf("piano-stuck: %s: CPUs %#x, seen from cpu%d at %llu ms: idle mask %#x, parked %#x, frozen %#x, park generation %u\n",
++	    who, mask, cpu_number(), up_ns / NSEC_PER_MSEC,
++	    os_atomic_load(&piano_idle_mask, relaxed),
++	    os_atomic_load(&piano_parked, relaxed),
++	    os_atomic_load(&piano_frozen_ack, relaxed),
++	    os_atomic_load(&piano_park_gen, relaxed));
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
++		if (cdp == NULL) {
++			continue;
++		}
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		const uint32_t irqs = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
++		const arm_saved_state_t *st = (const arm_saved_state_t *)cdp->cpu_int_state;
++		const struct piano_stuck_view v = {
++			.idle_in = pc->crumb_in,
++			.idle_out = pc->crumb_out,
++			.irq_in = piano_irq_crumbs[cpu].in,
++			.irq_out = piano_irq_crumbs[cpu].out,
++			.in_irq = st != NULL,
++			.poked = poke && poked[cpu] == KERN_SUCCESS,
++			.poke_irqs = irqs - irq0[cpu],
++		};
++		const int level = pc->crumb_level;
++		const int32_t affinity = (int32_t)piano_pm_call(PSCI_AFFINITY_INFO64, cdp->cpu_phys_id, 0, 0);
++		printf("piano-stuck: cpu%d verdict=%s idle=%s param=%#x entered=%lldus left=%lldus psci=%d affinity=%d signal=%#x ast=%#x pop=%lldus\n",
++		    cpu, piano_stuck_verdict_name(piano_stuck_verdict(&v)),
++		    v.idle_in == 0u ? "never" : piano_idle_e[(level >= 0 && level < PIANO_IDLE_LEVELS) ? level : 0].name,
++		    pc->crumb_param,
++		    piano_stuck_ago_us(now, v.idle_in, frq),
++		    v.idle_out >= v.idle_in ? piano_stuck_ago_us(now, v.idle_out, frq) : -1,
++		    pc->crumb_ret, affinity, cdp->cpu_signal, cdp->cpu_pending_ast,
++		    cdp->rtcPop == EndOfAllTime ? -1 : piano_abs_us(now_abs, cdp->rtcPop));
++
++		char poke_text[32] = "-";
++		if (v.poked) {
++			(void)snprintf(poke_text, sizeof(poke_text), "+%u/20ms", v.poke_irqs);
++		} else if (poke) {
++			(void)snprintf(poke_text, sizeof(poke_text), "refused(%d)", poked[cpu]);
++		}
++		printf("piano-stuck: cpu%d irq=%u ipi=%llu timer=%llu poke=%s irq-entered=%lldus irq-left=%lldus in-irq=%#llx/%#llx/%#x\n",
++		    cpu, irqs, cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt, poke_text,
++		    piano_stuck_ago_us(now, v.irq_in, frq),
++		    v.irq_out >= v.irq_in ? piano_stuck_ago_us(now, v.irq_out, frq) : -1,
++		    st != NULL ? (unsigned long long)VM_KERNEL_UNSLIDE(get_saved_state_pc(st)) : 0ULL,
++		    st != NULL ? (unsigned long long)VM_KERNEL_UNSLIDE(get_saved_state_lr(st)) : 0ULL,
++		    st != NULL ? get_saved_state_cpsr(st) : 0u);
++
++		processor_t proc = cpu_to_processor(cpu);
++		if (proc != PROCESSOR_NULL) {
++			printf("piano-stuck: cpu%d processor=%s running-since=%lldus idle-thread=%d\n",
++			    cpu,
++			    (unsigned)proc->state < PROCESSOR_STATE_LEN ? piano_processor_state_names[proc->state] : "?",
++			    piano_abs_us(now_abs, proc->last_dispatch),
++			    cdp->cpu_active_thread == proc->idle_thread);
++		}
++		piano_stuck_thread(cpu, "thread", cdp->cpu_active_thread, now_abs);
++		if (piano_park_thread[cpu] != THREAD_NULL) {
++			const uint8_t phase = piano_park_phase[cpu];
++			char what[40];
++			(void)snprintf(what, sizeof(what), "park phase=%s seen=%u",
++			    phase < (uint8_t)(sizeof(piano_park_phase_names) / sizeof(piano_park_phase_names[0])) ?
++			        piano_park_phase_names[phase] : "?",
++			    piano_park_seen[cpu]);
++			piano_stuck_thread(cpu, what, piano_park_thread[cpu], now_abs);
++		}
++	}
++}
++
+ /* ---- the boot CPU's loop ---- */
+ 
+ static uint32_t
+@@ -3499,6 +3676,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		for (int i = 0; i < 10000 && os_atomic_load(&piano_parked, acquire) != 0; i++) {
+ 			delay(100);
+ 		}
++		const uint32_t unreleased = os_atomic_load(&piano_parked, acquire);
+ 		const int why = cancelled ? PIANO_WAKE_CANCELLED : PIANO_WAKE_ABORTED;
+ 		if (cancelled) {
+ 			printf("piano-sleep: suspend %u cancelled during the park by %s (%s): the CPUs released, nothing suspended\n", n,
+@@ -3506,6 +3684,13 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		} else {
+ 			piano_sleep_aborts++;
+ 			printf("piano-sleep: suspend %u aborted: CPUs %#x %s\n", n, missing, abort_why);
++			if (missing != 0u) {
++				piano_stuck_dump("piano-sleep", missing, true);
++			}
++		}
++		if (unreleased != 0u) {
++			printf("piano-sleep: suspend %u: CPUs %#x did not leave the park within 1 s\n", n, unreleased);
++			piano_stuck_dump("piano-sleep", unreleased, true);
+ 		}
+ 		piano_sleep_last_ms = 0;
+ 		piano_sleep_last_reason = why;
+@@ -3612,6 +3797,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);
+ 	if (stuck != 0) {
++		piano_stuck_dump("piano-sleep", stuck, true);
+ 		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+ 	piano_cancel_end();   /* k27 0064 */
+@@ -3965,6 +4151,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_sleep_init);
+ 
+ #else /* !defined(XNU_VM_GUEST) */
+ 
++void
++piano_stuck_dump(const char *who __unused, uint32_t mask __unused, bool poke __unused)
++{
++}
++
+ size_t
+ piano_cpuidle_format(char *buf, size_t len)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 7f5560e..29048db 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -21,6 +21,40 @@ extern bool piano_cpuidle_on;
+ void piano_cpuidle_enter(cpu_data_t *cdp);
+ /* arm_init_idle_cpu: a CPU back through the reset vector after a power-down CPU_SUSPEND (piano-cpuidle-pd=1). */
+ void piano_cpuidle_reset_resume(cpu_data_t *cdp);
++
++/* sleh_irq: last interrupt entry/exit counter ticks per CPU for piano_stuck_dump(). */
++#if defined(XNU_VM_GUEST)
++struct piano_irq_crumb {
++	volatile uint64_t in, out;
++} __attribute__((aligned(128)));
++extern struct piano_irq_crumb piano_irq_crumbs[MAX_CPUS];
++
++static inline void
++piano_irq_crumb_in(unsigned int cpu)
++{
++	if (cpu < MAX_CPUS) {
++		piano_irq_crumbs[cpu].in = __builtin_arm_rsr64("CNTVCT_EL0");
++	}
++}
++
++static inline void
++piano_irq_crumb_out(unsigned int cpu)
++{
++	if (cpu < MAX_CPUS) {
++		piano_irq_crumbs[cpu].out = __builtin_arm_rsr64("CNTVCT_EL0");
++	}
++}
++#else /* !defined(XNU_VM_GUEST) */
++static inline void
++piano_irq_crumb_in(unsigned int cpu __unused)
++{
++}
++
++static inline void
++piano_irq_crumb_out(unsigned int cpu __unused)
++{
++}
++#endif /* !defined(XNU_VM_GUEST) */
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ __BEGIN_DECLS
+@@ -105,6 +139,12 @@ void piano_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+ size_t piano_panic_record_format(char *buf, size_t len);
+ size_t piano_panic_area_format(char *buf, size_t len);
+ const char *piano_panic_console(uint32_t *len);
++/*
++ * Lock-free memory-only diagnostic dump for CPUs that stop answering during
++ * s2idle park/freeze/wake or boot-guard checks ("piano-stuck:" lines).
++ * When POKE is true, sends SIGPnop and waits 20 ms (~4.5x SM8635 llcc-off exit latency 4400 us).
++ */
++void piano_stuck_dump(const char *who, uint32_t mask, bool poke);
+ __END_DECLS
+ 
+ #define PIANO_WAKE_NONE         0
+diff --git a/osfmk/arm64/piano_stuck_policy.h b/osfmk/arm64/piano_stuck_policy.h
+new file mode 100644
+index 0000000..a796bd7
+--- /dev/null
++++ b/osfmk/arm64/piano_stuck_policy.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Pure inline C policy helpers for diagnosing a CPU that stops taking
++ * interrupts (osfmk/arm64/piano_pm.c, piano_stuck_dump()).
++ * No kernel headers, so host tests compile this exact file.
++ */
++#ifndef PIANO_STUCK_POLICY_H
++#define PIANO_STUCK_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Per-CPU snapshot read from memory without taking locks; ticks are CNTVCT_EL0 (0 = never). */
++struct piano_stuck_view {
++	uint64_t idle_in, idle_out;  /* last idle entry and exit (piano_idle_do_ext / reset_resume) */
++	uint64_t irq_in, irq_out;    /* last interrupt entry and exit (sleh_irq) */
++	bool     in_irq;             /* cpu_int_state != NULL */
++	bool     poked;              /* SIGPnop IPI was sent */
++	uint32_t poke_irqs;          /* IRQ count delta observed after the IPI */
++};
++
++enum {
++	PIANO_STUCK_ANSWERS = 0,     /* IRQ count rose after SIGPnop: CPU responds, park thread didn't run */
++	PIANO_STUCK_IN_IDLE,         /* entered idle and never exited */
++	PIANO_STUCK_IN_IRQ,          /* inside an interrupt handler that never returned */
++	PIANO_STUCK_IN_THREAD,       /* outside idle/IRQ and silent: masked IRQs or stalled */
++};
++
++static inline int
++piano_stuck_verdict(const struct piano_stuck_view *v)
++{
++	if (v->poked && v->poke_irqs != 0u) {
++		return PIANO_STUCK_ANSWERS;
++	}
++	if (v->idle_in != 0u && v->idle_out < v->idle_in) {
++		return PIANO_STUCK_IN_IDLE;
++	}
++	if (v->in_irq || (v->irq_in != 0u && v->irq_out < v->irq_in)) {
++		return PIANO_STUCK_IN_IRQ;
++	}
++	return PIANO_STUCK_IN_THREAD;
++}
++
++static inline const char *
++piano_stuck_verdict_name(int verdict)
++{
++	static const char *const names[] = {
++		"answers", "in-idle", "in-irq", "in-thread",
++	};
++	return (verdict >= 0 && verdict < (int)(sizeof(names) / sizeof(names[0]))) ?
++	    names[verdict] : "?";
++}
++
++/* Elapsed microseconds between THEN and NOW at FRQ Hz (-1 for never, 0 if THEN >= NOW or FRQ == 0). */
++static inline long long
++piano_stuck_ago_us(uint64_t now, uint64_t then, uint64_t frq)
++{
++	if (then == 0u) {
++		return -1;
++	}
++	if (then >= now || frq == 0u) {
++		return 0;
++	}
++	const uint64_t d = now - then;
++	return (long long)((d / frq) * 1000000ULL + ((d % frq) * 1000000ULL) / frq);
++}
++
++#endif /* PIANO_STUCK_POLICY_H */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 648b055..ae09e49 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -30,6 +30,7 @@
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_data.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm64/piano_pm.h>
+ #include <arm/misc_protos.h>
+ #include <arm/thread.h>
+ #include <arm/rtclock.h>
+@@ -3263,6 +3264,7 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ 
+ 
++	piano_irq_crumb_in((unsigned int)cdp->cpu_number);
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 	boot_progress_irq(get_saved_state_pc(state), get_saved_state_cpsr(state), get_saved_state_sp(state));
+ 
+@@ -3275,6 +3277,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	    cdp->interrupt_nub,
+ 	    cdp->interrupt_source);
+ #endif
++	piano_irq_crumb_out((unsigned int)cdp->cpu_number);
+ 
+ 	entropy_collect();
+ 

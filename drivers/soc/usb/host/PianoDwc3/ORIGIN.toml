@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+license = "BSD-2-Clause-Patent"
+paths = ["package/PianoDwc3/tests/usb_idle_host.cpp", "package/PianoDwc3/tests/ncm_host.cpp", "package/PianoDwc3/PianoUsbNet.cpp", "package/PianoDwc3/UsbNet.h", "package/PianoDwc3/UsbIdle.h", "package/PianoDwc3/Dwc3Gadget.h", "package/PianoDwc3/UsbDescriptors.h", "package/PianoDwc3/Ncm.h", "package/PianoDwc3/TxFifoPlan.h", "package/PianoDwc3/UPSTREAM", "package/PianoDwc3/PianoDwc3.cpp"]
+modifications = "Network and polling adapters use the same BSD revision as the gadget. Link loss clears both frame queues. Local IOService adapts the warm takeover sequence, UTMI selection and session override. Shared SMMU and DMA helpers come from the local PianoUsbHost."
+
+[files]
+"Dwc3Gadget.h" = "package/PianoDwc3/Dwc3Gadget.h"
+"UsbDescriptors.h" = "package/PianoDwc3/UsbDescriptors.h"
+"Ncm.h" = "package/PianoDwc3/Ncm.h"
+"TxFifoPlan.h" = "package/PianoDwc3/TxFifoPlan.h"
+"UPSTREAM" = "package/PianoDwc3/UPSTREAM"
+"PianoDwc3.cpp" = "package/PianoDwc3/PianoDwc3.cpp"
+"UsbIdle.h" = "package/PianoDwc3/UsbIdle.h"
+"UsbNet.h" = "package/PianoDwc3/UsbNet.h"
+"PianoUsbNet.cpp" = "package/PianoDwc3/PianoUsbNet.cpp"
+"tests/ncm_host.cpp" = "package/PianoDwc3/tests/ncm_host.cpp"
+"tests/usb_idle_host.cpp" = "package/PianoDwc3/tests/usb_idle_host.cpp"

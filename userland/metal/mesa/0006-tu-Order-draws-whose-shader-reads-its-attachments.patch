@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:00:37 +0800
+Subject: [PATCH] tu: Order draws whose shader reads its attachments
+
+A fragment shader that reads the attachments it renders to blends in the
+shader, as Metal's framebuffer fetch does, so it has to see every fragment
+before it.
+
+In a sysmem pass each such draw cleans only the CCU domains actually read
+by the shader (dropping CCU_CLEAN_DEPTH when depth/stencil is not read and
+dropping redundant WAIT_MEM_WRITES/WAIT_FOR_ME packets), coalesces UCHE
+invalidation and WFI with tu_emit_cache_flush_renderpass() to emit a
+single WFI, and cleans BLIT_CACHE only on draw 0 (when a dynamic-rendering
+generic layer clear via BLIT_EVENT_CLEAR may not yet be flushed to memory).
+In GMEM the hardware has overlapping primitives take turns, but only those
+drawn in that state: such a draw waits for all draws (and load-op clears)
+before it when the last of them was not. A pass without such a draw pays
+nothing.
+
+The sysmem flush is Leo Zhang's, reduced to dynamic rendering and trimmed
+to minimal A7XX ordering.
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 84 +++++++++++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  5 +++
+ src/freedreno/vulkan/tu_pipeline.cc   |  5 +++
+ 3 files changed, 94 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 7087425..47e5c30 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6516,6 +6516,9 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+    tu_lrz_merge_stencil_tag_state_at_rp_boundary(cmd, *src, cs);
+ 
+    struct tu_render_pass_state *dst = &cmd->state.rp;
++   if (src->drawcall_count > 0)
++      dst->last_draw_ordered = src->last_draw_ordered;
++
+    dst->xfb_used |= src->xfb_used;
+    dst->has_tess |= src->has_tess;
+    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
+@@ -8840,6 +8843,37 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
+    }
+ }
+ 
++/* Outside of GMEM a draw that reads the attachments it renders to samples
++ * memory, where the pixels of earlier draws (or a draw-0 generic blit clear)
++ * may not have arrived yet. Clean only the CCU domains actually read by the
++ * fragment shader (plus BLIT_CACHE on draw 0) and coalesce UCHE invalidation
++ * + WFI with tu_emit_cache_flush_renderpass() for a single WFI.
++ */
++template <chip CHIP>
++static void
++tu_flush_attachments_for_sysmem_read(struct tu_cmd_buffer *cmd,
++                                     struct tu_cs *cs,
++                                     bool reads_color,
++                                     bool reads_ds,
++                                     bool clean_blit,
++                                     bool emit_inv,
++                                     bool emit_wfi)
++{
++   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
++                          CP_COND_REG_EXEC_0_SYSMEM);
++   if (clean_blit)
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   if (reads_color)
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++   if (reads_ds)
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
++   if (emit_inv)
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++   if (emit_wfi)
++      tu_cs_emit_wfi(cs);
++   tu_cond_exec_end(cs);
++}
++
+ template <chip CHIP>
+ static VkResult
+ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8897,8 +8931,58 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
+       tu_flush_dynamic_input_attachments<CHIP>(cmd);
+ 
++   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   const uint16_t used_inputs = fs->fs.dynamic_input_attachments_used;
++   const bool reads_attachments = used_inputs != 0;
++   uint16_t ds_mask = 0;
++   if (reads_attachments) {
++      const uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
++      if (depth_att != MESA_VK_ATTACHMENT_UNUSED) {
++         const unsigned depth_idx =
++            depth_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : depth_att + TU_DYN_INPUT_ATT_OFFSET;
++         ds_mask |= (1u << depth_idx);
++      }
++      const uint8_t stencil_att = cmd->vk.dynamic_graphics_state.ial.stencil_att;
++      if (stencil_att != MESA_VK_ATTACHMENT_UNUSED) {
++         const unsigned stencil_idx =
++            stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + TU_DYN_INPUT_ATT_OFFSET;
++         ds_mask |= (1u << stencil_idx);
++      }
++   }
++   const bool reads_ds = (used_inputs & ds_mask) != 0;
++   const bool reads_color = (used_inputs & ~ds_mask) != 0;
++   const bool is_first_draw = rp->drawcall_count <= 1;
++
++   bool deferred_sysmem_flush = false;
++   if (reads_attachments) {
++      /* Overlapping primitives take turns only with others in raster order,
++       * and draw 0 in dynamic rendering must also order after generic blit clears.
++       */
++      if (is_first_draw || !rp->last_draw_ordered)
++         cmd->state.renderpass_cache.flush_bits |=
++            TU_CMD_FLAG_CACHE_INVALIDATE_GMEM | TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
++
++      const BITMASK_ENUM(tu_cmd_flush_bits) flushes =
++         cmd->state.renderpass_cache.flush_bits;
++      const bool rp_sysmem_wfi =
++         (flushes & (TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_SUBPASS_SLICE_FENCE)) != 0;
++      if (rp_sysmem_wfi) {
++         const bool rp_sysmem_inv =
++            (flushes & (TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_CACHE_INVALIDATE_GMEM)) != 0;
++         tu_flush_attachments_for_sysmem_read<CHIP>(
++            cmd, cs, reads_color, reads_ds, is_first_draw, !rp_sysmem_inv, false);
++      } else {
++         deferred_sysmem_flush = true;
++      }
++   }
++   rp->last_draw_ordered = reads_attachments;
++
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
++   if (deferred_sysmem_flush)
++      tu_flush_attachments_for_sysmem_read<CHIP>(
++         cmd, cs, reads_color, reads_ds, is_first_draw, true, true);
++
+   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 35f121d..3c50c94 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -359,6 +359,11 @@ struct tu_render_pass_state
+     */
+    bool read_only_input_attachments;
+ 
++   /* Whether the last draw read the attachments it renders to, and so waited
++    * for every one before it.
++    */
++   bool last_draw_ordered;
++
+    uint32_t drawcall_count;
+ 
+    /* A calculated "draw cost" value for renderpass, which tries to
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index f7049fc..13c10c6 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -4578,6 +4578,11 @@ tu_pipeline_builder_parse_rasterization_order(
+    if (builder->rasterizer_discard)
+       return;
+ 
++   /* Metal's framebuffer fetch is in rasterization order without asking. */
++   const struct tu_shader *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
++   if (fs && fs->fs.dynamic_input_attachments_used)
++      pipeline->output.raster_order_attachment_access = true;
++
+    bool raster_order_attachment_access =
+       pipeline->output.raster_order_attachment_access ||
+       pipeline->ds.raster_order_attachment_access ||
+-- 
+2.43.0

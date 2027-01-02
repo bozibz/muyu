@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Fri, 25 Dec 2026 14:47:54 +0800
+Subject: [PATCH] iokit: register LowPowerMode PM setting and feature in
+ IOPMrootDomain::start
+
+Clean-room APSL-2.0 registration of the Darwin "LowPowerMode" PM setting key
+and supported feature in IOPMrootDomain::start().
+
+- Adds OSSymbol::withCString("LowPowerMode") to settingsArr (bumping
+  kRootDomainSettingsCount from 21 to 22) so IOPMrootDomain::setProperties()
+  accepts LowPowerMode updates from powerd/pmset, stores them in fPMSettingsDict
+  for copyPMSetting(), and relays them to registered PMSetting controllers.
+- Calls publishFeature("LowPowerMode") in IOPMrootDomain::start() before
+  registerService() so kRootDomainSupportedFeatures advertises LowPowerMode
+  at boot (and safely promotes to an OSArray if a kext later registers a
+  controller for the same key).
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 032c9df..398c9a6 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1708,7 +1708,7 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
+ //
+ //******************************************************************************
+ 
+-#define kRootDomainSettingsCount           21
++#define kRootDomainSettingsCount           22
+ #define kRootDomainNoPublishSettingsCount  4
+ 
+ bool
+@@ -1766,6 +1766,7 @@ IOPMrootDomain::start( IOService * nub )
+ 		OSSymbol::withCString(kIOPMSettingProModeDefer),
+ 		gIOPMSettingSilentRunningKey,
+ 		gIOPMSettingLowLatencyAudioModeKey,
++		OSSymbol::withCString("LowPowerMode"),
+ 	};
+ 
+ 	OSSharedPtr<const OSSymbol> noPublishSettingsArr[kRootDomainNoPublishSettingsCount] =
+@@ -2001,6 +2002,8 @@ IOPMrootDomain::start( IOService * nub )
+ 		publishFeature("DisplayDims");
+ 	}
+ 
++	publishFeature("LowPowerMode");
++
+ 	// read swd_panic boot-arg
+ 	PE_parse_boot_argn("swd_panic", &gSwdPanic, sizeof(gSwdPanic));
+ 	gWillShutdownSysctlRegistered = true;

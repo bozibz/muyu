@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 19:54:58 +0800
+Subject: [PATCH] arm64: record how the last session ended in a PMIC SDAM byte
+
+A reset leaves this kernel no trace: no panic region, DRAM that loses
+bits, and a console ring that the next boot overwrites. The high half
+of one PMIC SDAM2 byte, named by piano-reset-cause-sdam=<offset>, keeps
+how the session ended. The byte is the sleep forensics' wake-reason
+byte (0x68 + 6), which SDAM2 keeps across every reset; the wake reason
+(0..9) takes its low half, and each writer changes only its own half
+(piano_sdam_update8). The boot reads the cause into
+machdep.piano_last_reset and clears it. A panic (first in the panic
+flow, before the panic actions), reboot(2), PE_halt_restart, the timed
+reset and the boot guard's three resets write their cause just before
+the reset. No cause at the next boot is a reset that no kernel path
+made: a watchdog bite, a firmware, hypervisor or PMIC reset, or a
+power loss. Without the argument nothing is read or written.
+
+Once an orderly restart or power-off has begun, a later cause (a panic,
+a guard's reset) is written with bit 7 set, so a restart that panicked
+(0xf0) reads apart from a clean one (0x10) and from a panic outside any
+shutdown (0x70).
+
+piano_sdam_update8_now is the SDAM write for those paths. A CPU that a
+panic stopped, or the one the guard found hung, can hold the SPMI lock
+for good, so it waits at most 2 ms for the lock, uses only the channel
+already mapped, and otherwise gives up rather than hold the reset back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 4037e6c..274e5bc 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -193,6 +193,23 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_boot_guard,
+     0, 0, sysctl_piano_boot_guard, "A",
+     "piano-boot-guard: armed/healthy, the restart reason, the watchdog and its pings");
+ 
++/* piano: how the last macOS session ended, from the high half of the PMIC SDAM byte piano-reset-cause-sdam names */
++extern size_t piano_reset_cause_format(char *buf, size_t len);
++
++static int
++sysctl_piano_last_reset SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[192];
++	size_t n = piano_reset_cause_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_last_reset,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_last_reset, "A",
++    "piano: how the last macOS session ended (piano-reset-cause-sdam)");
++
+ /* piano (k27 0069): a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
+ extern void piano_restart_begin(const char *who, int wait);
+ extern int piano_restart_started(void);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5609773..3f17969 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -976,6 +976,7 @@ ml_read_psci_conduit(void)
+ #include "piano_guard_policy.h"
+ #include "piano_halt_policy.h"
+ #include "piano_orderly_policy.h"
++#include "piano_reset_cause.h"
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1081,6 +1082,7 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			console_dump_boot_framebuffer();
+ 		}
+ 		printf("piano-reset-after: %llu s reached, PSCI SYSTEM_RESET\n", piano_reset_after_ns / NSEC_PER_SEC);
++		piano_reset_cause_set(PIANO_RESET_TIMED);
+ 		delay(200000);
+ 		piano_psci_reset();
+ 		return;   /* still here: the watchdog (no more pets) takes the tablet down within 32 s */
+@@ -1246,6 +1248,164 @@ piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 	return rb == val ? 0 : -7;
+ }
+ 
++/*
++ * The bits of MASK in an SDAM byte set to VAL's, the others kept: a read first unless MASK is the whole byte, then the write and a
++ * read back. The caller holds piano_spmi_lock. 0, or -6 a command failed, -7 the byte did not read back as written.
++ */
++static int
++piano_sdam_update_locked(volatile uint32_t *obsv, volatile uint32_t *chnl, uint8_t reg, uint8_t mask, uint8_t val)
++{
++	bool ok = true;
++	uint8_t want = (uint8_t)(val & mask);
++	if (mask != 0xffu) {
++		obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++		ok = piano_spmi_wait(&obsv[2]);
++		want = (uint8_t)(((uint8_t)obsv[6] & ~mask) | want);
++	}
++	uint8_t rb = (uint8_t)~want;
++	if (ok) {
++		chnl[4] = (uint32_t)want;
++		chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
++		ok = piano_spmi_wait(&chnl[2]);
++	}
++	if (ok) {
++		obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++		ok = piano_spmi_wait(&obsv[2]);
++		rb = (uint8_t)obsv[6];
++	}
++	if (!ok) {
++		return -6;
++	}
++	return rb == want ? 0 : -7;
++}
++
++/* piano_sdam_write8 for the bits of MASK only, so two users can share a byte (piano_reset_cause.h). */
++__attribute__((used)) int
++piano_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
++{
++	if (reg < 0x40u) {
++		return -1;
++	}
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	int err = piano_sdam_map(ppid, &obsv, &chnl, NULL);
++	if (err != 0) {
++		return err;
++	}
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	err = piano_sdam_update_locked(obsv, chnl, reg, mask, val);
++	simple_unlock(&piano_spmi_lock);
++	return err;
++}
++
++/*
++ * piano_sdam_update8 for a path that resets the tablet next (a panic, the boot guard, the timed reset, a platform halt action). A
++ * CPU that a panic stopped, or the one the guard found hung, may hold the SPMI lock for good, and a panic must not map: this one
++ * waits at most PIANO_SPMI_TRY_US for the lock and uses only the channel already mapped for PPID, else gives up (-8), so the
++ * record of a reset never holds the reset back.
++ *
++ * Why 2 ms: a holder of piano_spmi_lock issues at most three commands of at most eight bytes under it (a read, a write and a read
++ * back), each waiting on the channel's status register. A command is one SPMI frame, about 40 bus clocks for one byte and about
++ * 110 for eight (SPMI 2.0 extended register frames: address, data and parity bits), at most about 110 us each with the bus clocked
++ * at 1 MHz or faster; Linux's spmi-pmic-arb polls the same register every 1 us and calls a command still pending after
++ * PMIC_ARB_TIMEOUT_US, 1000 us, failed (pmic_arb_wait_for_done). A holder on a running CPU whose commands work therefore lets go
++ * well inside 2 ms; a lock held longer is held by a stopped CPU or by a failing command. In a panic it can only be the former: the
++ * other CPUs are already halted (handle_debugger_trap halts them before debugger_collect_diagnostics), or the panicking CPU holds
++ * the lock itself, so waiting longer gains nothing there. The 2 ms are small beside what each caller does next: a panic goes on to
++ * print its log, and the timed reset and the guard's resets wait 200 ms before their PSCI call.
++ */
++#define PIANO_SPMI_TRY_US       2000u
++
++__attribute__((used)) int
++piano_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
++{
++	if (reg < 0x40u || ppid == 0) {
++		return -1;
++	}
++	uint64_t end;
++	nanoseconds_to_absolutetime((uint64_t)PIANO_SPMI_TRY_US * NSEC_PER_USEC, &end);
++	end += mach_absolute_time();
++	while (!simple_lock_try(&piano_spmi_lock, LCK_GRP_NULL)) {
++		if (mach_absolute_time() >= end) {
++			return -8;
++		}
++	}
++	volatile uint32_t *obsv = piano_sdam_cached_obsv, *chnl = piano_sdam_cached_chnl;
++	int err = piano_sdam_cached_ppid != ppid || obsv == NULL || chnl == NULL ? -3 :
++	    piano_sdam_update_locked(obsv, chnl, reg, mask, val);
++	simple_unlock(&piano_spmi_lock);
++	return err;
++}
++
++__attribute__((used)) int
++piano_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val)
++{
++	return piano_sdam_update8_now(ppid, reg, 0xffu, val);
++}
++
++/*
++ * How the last macOS session ended (piano_reset_cause.h), in the high half of the SDAM2 byte piano-reset-cause-sdam=<offset> names
++ * (board.toml [reset]; absent or 0: off), the sleep forensics' wake-reason byte. The boot reads it into machdep.piano_last_reset and
++ * writes NONE; piano_reset_cause_set writes a cause just before a reset. The SDAM keeps its bytes across every reset, and DRAM
++ * does not keep them well enough.
++ */
++static uint8_t piano_reset_cause_reg;           /* 0: off */
++static uint8_t piano_reset_cause_now;           /* the cause as this boot last wrote it */
++static uint8_t piano_reset_cause_last;          /* the previous session's byte, read at boot */
++static bool piano_reset_cause_orderly;          /* an orderly restart or power-off has begun */
++
++void
++piano_reset_cause_set(uint8_t cause)
++{
++	if (cause == PIANO_RESET_RESTART || cause == PIANO_RESET_POWER_OFF) {
++		os_atomic_store(&piano_reset_cause_orderly, true, relaxed);
++	}
++	const uint8_t value = piano_reset_cause_value(cause, os_atomic_load(&piano_reset_cause_orderly, relaxed));
++	const uint8_t now = os_atomic_load(&piano_reset_cause_now, relaxed);
++	if (piano_reset_cause_reg == 0 || !piano_reset_cause_replaces(value, now)) {
++		return;
++	}
++	if (piano_sdam_update8_now(SDAM_PPID, piano_reset_cause_reg, PIANO_RESET_MASK, value) == 0) {
++		os_atomic_store(&piano_reset_cause_now, value, relaxed);
++	}
++}
++
++size_t
++piano_reset_cause_format(char *buf, size_t len)
++{
++	const uint8_t last = piano_reset_cause_last & PIANO_RESET_MASK;
++	int n = piano_reset_cause_reg == 0 ? snprintf(buf, len, "off (piano-reset-cause-sdam)") :
++	    snprintf(buf, len, "%s%s (SDAM2 %#x bits 4..7 were 0x%02x; now 0x%02x)", piano_reset_cause_text(last),
++	    piano_reset_cause_during(last), piano_reset_cause_reg, last, os_atomic_load(&piano_reset_cause_now, relaxed));
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
++
++static void
++piano_reset_cause_init(void)
++{
++	uint32_t reg = 0;
++	if (!PE_parse_boot_argn("piano-reset-cause-sdam", &reg, sizeof(reg)) || reg == 0 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;
++	}
++	uint8_t last = 0;
++	int err = reg < 0x40 || reg > 0xbf ? -1 : piano_sdam_read8(SDAM_PPID, (uint8_t)reg, &last);   /* maps the channel too */
++	if (err != 0) {
++		printf("piano-reset-cause: SDAM2 %#x does not read (%d): off\n", reg, err);
++		return;
++	}
++	piano_reset_cause_last = last;
++	piano_reset_cause_reg = (uint8_t)reg;
++	if ((last & PIANO_RESET_MASK) != PIANO_RESET_NONE) {
++		err = piano_sdam_update8(SDAM_PPID, (uint8_t)reg, PIANO_RESET_MASK, PIANO_RESET_NONE);
++	}
++	if (err != 0) {
++		os_atomic_store(&piano_reset_cause_now, (uint8_t)(last & PIANO_RESET_MASK), relaxed);
++	}
++	last &= PIANO_RESET_MASK;
++	printf("piano-reset-cause: the last session ended with %s%s (SDAM2 %#x bits 4..7 = 0x%02x)%s\n", piano_reset_cause_text(last),
++	    piano_reset_cause_during(last), reg, last, err == 0 ? "" : ": the cause did not clear");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_cause_init);
++
+ static int
+ piano_set_restart_reason(uint8_t reason, const char *who)
+ {
+@@ -1419,6 +1579,8 @@ piano_pe_halt_restart(unsigned int type)
+ 		return -1;
+ 	}
+ 	const char *name = fn == PIANO_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
++	piano_reset_cause_set(panic_active() ? PIANO_RESET_PANIC : fn == PIANO_PSCI_SYSTEM_RESET ? PIANO_RESET_RESTART :
++	    PIANO_RESET_POWER_OFF);
+ 	piano_restart_begin("PE_halt_restart", 0);
+ 	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
+ 	    piano_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
+@@ -1573,6 +1735,7 @@ piano_guard_healthy(uint64_t now)
+ void
+ piano_reboot_begin(int halt, int panic)
+ {
++	piano_reset_cause_set(panic ? PIANO_RESET_PANIC : halt ? PIANO_RESET_POWER_OFF : PIANO_RESET_RESTART);
+ 	const uint64_t now = piano_guard_uptime_ns();
+ 	const uint64_t milestone = os_atomic_load(&piano_guard_milestone_ns, relaxed);
+ 	const char *why = NULL;
+@@ -1648,6 +1811,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		piano_guard_silent = true;
+ 		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
+ 		    (now - piano_reboot_ns) / NSEC_PER_SEC, piano_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
++		piano_reset_cause_set(PIANO_RESET_GUARD_HALT);
+ 		delay(200000);
+ 		(void)piano_psci_call(piano_reboot_halt ? PIANO_PSCI_SYSTEM_OFF : PIANO_PSCI_SYSTEM_RESET);
+ 		return;   /* still here: the watchdog bites within 32 s */
+@@ -1659,6 +1823,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			piano_guard_silent = true;
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+ 			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
++			piano_reset_cause_set(PIANO_RESET_GUARD_CPU);
+ 			delay(200000);
+ 			piano_psci_reset();
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+@@ -1676,6 +1841,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		printf("piano-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s\n", piano_guard_secs,
+ 		    piano_guard_exec_name, into);
+ 		piano_guard_log();
++		piano_reset_cause_set(PIANO_RESET_GUARD);
+ 		delay(200000);
+ 		piano_psci_reset();
+ 		return;   /* still here: no more pings, the watchdog bites within 32 s */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index ee1a57e..d8bb95c 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -65,6 +65,7 @@
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_pdc.h>
+ #include <arm64/piano_ipcc.h>
++#include <arm64/piano_reset_cause.h>   /* the wake-reason byte's high half */
+ 
+ _Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+     "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
+@@ -2382,7 +2383,7 @@ piano_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t wa
+ 	const uint16_t e16 = elapsed_s > 0xffffu ? 0xffffu : (uint16_t)elapsed_s;
+ 	const uint16_t p16 = poll_count > 0xffffu ? 0xffffu : (uint16_t)poll_count;
+ 	const uint16_t q16 = wake_irq > 0xffffu ? 0xffffu : (uint16_t)wake_irq;
+-	const uint8_t r8 = reason > 0 && reason <= 0xff ? (uint8_t)reason : 0u;
++	const uint8_t r8 = reason > 0 && reason <= (uint8_t)~PIANO_RESET_MASK ? (uint8_t)reason : 0u;
+ 	const uint8_t buf[8] = {
+ 		(uint8_t)(e16 & 0xffu),
+ 		(uint8_t)((e16 >> 8) & 0xffu),
+@@ -2393,9 +2394,13 @@ piano_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t wa
+ 		r8,
+ 		flags,
+ 	};
+-	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. */
++	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. The wake reason takes the
++	 * low half of its byte: the high half is how the last session ended (piano_reset_cause.h), which this does not touch. */
++	_Static_assert(PIANO_WAKE_CANCELLED <= (uint8_t)~PIANO_RESET_MASK, "a wake reason fits the low half of its byte");
+ 	for (unsigned i = 0; i < sizeof(buf); i++) {
+-		(void)piano_sdam_write8(PIANO_SDAM2_PPID, (uint8_t)(PIANO_SLEEP_SDAM_OFFSET + i), buf[i]);
++		const uint8_t reg = (uint8_t)(PIANO_SLEEP_SDAM_OFFSET + i);
++		(void)(i == 6 ? piano_sdam_update8(PIANO_SDAM2_PPID, reg, (uint8_t)~PIANO_RESET_MASK, buf[i]) :
++		    piano_sdam_write8(PIANO_SDAM2_PPID, reg, buf[i]));
+ 	}
+ }
+ 
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index df591d5..f8be47b 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -89,6 +89,14 @@ int piano_psci_halt_set(int on);
+ /* Serialized SPMI EE0 PMIC SDAM read/write helpers (defined in machine_routines.c). */
+ int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+ int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
++/* The bits of MASK only, the others kept, for a byte two users share. */
++int piano_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val);
++/* The same for a path that resets the tablet next: a bounded wait for the SPMI lock, no mapping; -8 when it gave up. */
++int piano_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val);
++int piano_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
++/* How the last session ended (piano_reset_cause.h): a reset path's cause just before its reset; machdep.piano_last_reset. */
++void piano_reset_cause_set(uint8_t cause);
++size_t piano_reset_cause_format(char *buf, size_t len);
+ __END_DECLS
+ 
+ #define PIANO_WAKE_NONE         0
+diff --git a/osfmk/arm64/piano_reset_cause.h b/osfmk/arm64/piano_reset_cause.h
+new file mode 100644
+index 0000000..8671fc2
+--- /dev/null
++++ b/osfmk/arm64/piano_reset_cause.h
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * How the last macOS session ended, kept across the reset in the high half of one PMIC SDAM byte (osfmk/arm64/machine_routines.c,
++ * piano-reset-cause-sdam). The byte is the sleep forensics' wake-reason byte (SDAM2 0x68 + 6, piano_pm.c): its low half is the
++ * wake reason (0..9), and each writer changes only its own half. The boot reads the cause and writes NONE; each path of this
++ * kernel that resets the tablet writes its cause just before it does. NONE at the next boot is a reset none of them made: a
++ * watchdog bite, a firmware, hypervisor or PMIC reset, or a power loss. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef PIANO_RESET_CAUSE_H
++#define PIANO_RESET_CAUSE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The cause's bits in the byte; the other four are the wake reason's. Values as the byte reads them, the wake reason masked off. */
++#define PIANO_RESET_MASK        0xf0u
++#define PIANO_RESET_NONE        0x00u   /* the session is up, or no kernel path recorded how it ended */
++#define PIANO_RESET_RESTART     0x10u   /* an orderly restart */
++#define PIANO_RESET_POWER_OFF   0x20u   /* an orderly power-off */
++#define PIANO_RESET_TIMED       0x30u   /* piano-reset-after's timed reset */
++#define PIANO_RESET_GUARD       0x40u   /* the boot guard: not healthy in time */
++#define PIANO_RESET_GUARD_CPU   0x50u   /* the boot guard: a CPU stopped taking interrupts */
++#define PIANO_RESET_GUARD_HALT  0x60u   /* the boot guard: reboot(2) did not finish */
++#define PIANO_RESET_PANIC       0x70u   /* a kernel panic */
++/* Bit 7 on a cause past a shutdown (timed, guard, panic): an orderly restart or power-off had begun when it was written (0xf0 a
++ * panic during the shutdown), so a clean restart (0x10) and a restart that went wrong read apart. */
++#define PIANO_RESET_ORDERLY     0x80u
++
++/* The rank of a cause: a later cause replaces an earlier one of the same rank or below, so a panic during a restart, or the guard
++ * ending a restart that hung, is what the next boot reads; -1 for bit 7 on a cause it never rides. */
++static inline int
++piano_reset_cause_rank(uint8_t cause)
++{
++	int rank;
++	switch (cause & PIANO_RESET_MASK & ~PIANO_RESET_ORDERLY) {
++	case PIANO_RESET_NONE:
++		rank = 0;
++		break;
++	case PIANO_RESET_RESTART:
++	case PIANO_RESET_POWER_OFF:
++		rank = 1;
++		break;
++	case PIANO_RESET_TIMED:
++	case PIANO_RESET_GUARD:
++	case PIANO_RESET_GUARD_CPU:
++	case PIANO_RESET_GUARD_HALT:
++		rank = 2;
++		break;
++	default:
++		rank = 3;   /* PIANO_RESET_PANIC */
++		break;
++	}
++	return (cause & PIANO_RESET_ORDERLY) && rank < 2 ? -1 : rank;
++}
++
++/* Whether CAUSE is written over NOW, the cause as this boot last wrote it. */
++static inline bool
++piano_reset_cause_replaces(uint8_t cause, uint8_t now)
++{
++	const int rank = piano_reset_cause_rank(cause);
++	return rank > 0 && cause != now && rank >= piano_reset_cause_rank(now);
++}
++
++/* The cause a reset path writes: bit 7 once an orderly restart or power-off has begun (ORDERLY), except on those two. */
++static inline uint8_t
++piano_reset_cause_value(uint8_t cause, bool orderly)
++{
++	const bool shutdown = cause == PIANO_RESET_RESTART || cause == PIANO_RESET_POWER_OFF;
++	return (uint8_t)(cause | (orderly && !shutdown ? PIANO_RESET_ORDERLY : 0));
++}
++
++/* The byte with CAUSE in its high half and the wake reason of OLD in its low half. */
++static inline uint8_t
++piano_reset_cause_merge(uint8_t old, uint8_t cause)
++{
++	return (uint8_t)((old & ~PIANO_RESET_MASK) | (cause & PIANO_RESET_MASK));
++}
++
++/* The cause without bit 7; piano_reset_cause_during names bit 7. */
++static inline const char *
++piano_reset_cause_text(uint8_t cause)
++{
++	if (piano_reset_cause_rank(cause) < 0) {
++		return "an unknown value";
++	}
++	switch (cause & PIANO_RESET_MASK & ~PIANO_RESET_ORDERLY) {
++	case PIANO_RESET_NONE:
++		return "no recorded cause: a reset that no kernel path made (a watchdog bite, a firmware, hypervisor or PMIC reset, or a "
++		       "power loss)";
++	case PIANO_RESET_RESTART:
++		return "an orderly restart";
++	case PIANO_RESET_POWER_OFF:
++		return "an orderly power-off";
++	case PIANO_RESET_TIMED:
++		return "the timed reset (piano-reset-after)";
++	case PIANO_RESET_GUARD:
++		return "the boot guard's reset: not healthy in time";
++	case PIANO_RESET_GUARD_CPU:
++		return "the boot guard's reset: a CPU stopped taking interrupts";
++	case PIANO_RESET_GUARD_HALT:
++		return "the boot guard's reset: reboot(2) did not finish";
++	default:
++		return "a kernel panic";
++	}
++}
++
++static inline const char *
++piano_reset_cause_during(uint8_t cause)
++{
++	return piano_reset_cause_rank(cause) > 1 && (cause & PIANO_RESET_ORDERLY) ? " during an orderly restart or power-off" : "";
++}
++
++#endif /* PIANO_RESET_CAUSE_H */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 884b2b7..7b56e47 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -263,6 +263,10 @@ MACRO_END
+ debugger_op debugger_current_op = DBOP_NONE;
+ const char *debugger_panic_str = NULL;
+ va_list *debugger_panic_args = NULL;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++#include <arm64/piano_reset_cause.h>
++extern void piano_reset_cause_set(uint8_t cause);
++#endif
+ void *debugger_panic_data = NULL;
+ uint64_t debugger_panic_options = 0;
+ const char *debugger_message = NULL;
+@@ -1480,6 +1484,10 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		 * Debugger() calls like panic().
+ 		 */
+ 		uint32_t panic_details = 0;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		/* First, before the panic actions and the panic log, either of which may hang: the next boot learns it was a panic. */
++		piano_reset_cause_set(PIANO_RESET_PANIC);
++#endif
+ 		/* if this is a force-reset panic then capture a log and reboot immediately. */
+ 		if (debugger_panic_options & DEBUGGER_OPTION_PANICLOGANDREBOOT) {
+ 			panic_details |= kPanicDetailsForcePowerOff;
