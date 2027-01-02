@@ -289,6 +289,42 @@ def grow_raw_macos(work: Path, raw: Path, gib: int):
     print('grow: done raw now', raw.stat().st_size, 'B', flush=True)
 
 
+def ensure_admin_groups(mnt: Path, settings: dict):
+    """The offline Data template lists only root in staff/admin. Add the desktop account
+    (and its GeneratedUID) so it is an administrator and can approve installs in GUI."""
+    name = settings.get('user')
+    if not name:
+        return
+    nodes = mnt / 'private/var/db/dslocal/nodes/Default'
+    up = nodes / 'users' / f'{name}.plist'
+    if not up.is_file():
+        print('ensure_admin_groups: user record missing', up, flush=True)
+        return
+    user = plistlib.loads(up.read_bytes())
+    guid = (user.get('generateduid') or [None])[0]
+    for gname in ('staff', 'admin'):
+        gp = nodes / 'groups' / f'{gname}.plist'
+        if not gp.is_file():
+            print('ensure_admin_groups: group missing', gp, flush=True)
+            continue
+        group = plistlib.loads(gp.read_bytes())
+        users = group.setdefault('users', [])
+        if name not in users:
+            users.append(name)
+        if guid:
+            gm = group.setdefault('groupmembers', [])
+            if guid not in gm:
+                gm.append(guid)
+        gp.write_bytes(plistlib.dumps(group, fmt=plistlib.FMT_BINARY))
+        os.chmod(gp, 0o600)
+        try:
+            os.chown(gp, 0, 0)
+        except PermissionError:
+            pass
+        print('ensure_admin_groups:', gname, 'users', group.get('users'),
+              'groupmembers', group.get('groupmembers'), flush=True)
+
+
 def apply_overlay_macos(work: Path, raw: Path, overlay: Path, settings: dict,
                         extras: Path | None = None):
     mnt = work / 'data-mount'
@@ -326,6 +362,7 @@ def apply_overlay_macos(work: Path, raw: Path, overlay: Path, settings: dict,
                 if (mnt / rel).is_file()]
             print('extras installed', installed, flush=True)
         install_login_keychain(work, home, settings)
+        ensure_admin_groups(mnt, settings)
         run(['sync'])
         for path in (mnt / 'Users', home, home / 'Library', home / 'Library/Preferences',
                      home / 'Library/Keychains'):
