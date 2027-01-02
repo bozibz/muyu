@@ -87,21 +87,6 @@ jobs:
           lipo -archs "$APP/Contents/MacOS/MuyuIsland"
           find work/extras -type f -exec ls -la {} \;
 
-      - name: Add boot diagnostics collector to extras
-        run: |
-          set -euo pipefail
-          mkdir -p work/extras/Library/LaunchDaemons work/extras/Library/LaunchAgents
-          cp diag/muyu-diag.sh work/extras/Library/LaunchDaemons/muyu-diag.sh
-          cp diag/org.muyu.diag.plist work/extras/Library/LaunchDaemons/org.muyu.diag.plist
-          cp diag/org.muyu.diag.open.plist work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
-          chmod 755 work/extras/Library/LaunchDaemons/muyu-diag.sh
-          chmod 644 work/extras/Library/LaunchDaemons/org.muyu.diag.plist \
-            work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
-          sh -n work/extras/Library/LaunchDaemons/muyu-diag.sh
-          plutil -lint work/extras/Library/LaunchDaemons/org.muyu.diag.plist
-          plutil -lint work/extras/Library/LaunchAgents/org.muyu.diag.open.plist
-          find work/extras/Library -type f -exec ls -la {} \;
-
       - name: Rebuild Data seed with macOS-native APFS and assemble boot.img
         timeout-minutes: 7
         env:
