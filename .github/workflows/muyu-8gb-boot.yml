@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build the muyu (SM8635) boot image from main sources with the 8 GB SKU parameters:
+# 8 GB memory map + 8 GB live FDT, new UEFI firmware (FD) and freshly compiled kernel + drivers (KC).
+# Inputs are assembled from public pins only (KDK mirror, xybp888 iOS SDK, joseluisq macOS SDK,
+# Apple CDN kernelcaches, repo release data seed/trust cache) plus the 8 GB fixtures in inputs/.
+#
+# Kernel-cache strategy: cache full $MUYU_BUILD (kernel.macho + XNU recipes + builder tree +
+# fakeroot + display ABI + kext objects). First run does a full build and saves the cache
+# (if: always(), once kernel.macho exists). Subsequent runs restore the cache and use
+# --kext-fast --kext-name <all 30> so only kexts + KC relink + firmware/pack run.
+name: muyu 8GB boot build (new boot + drivers)
+
+on:
+  push:
+    branches: [muyu-8gb-boot-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: muyu-8gb-boot-build
+    steps:
+      - name: Set paths
+        run: |
+          echo "MUYU_INPUTS=$RUNNER_TEMP/muyu-inputs" >> "$GITHUB_ENV"
+          echo "MUYU_BUILD=$RUNNER_TEMP/muyu-build" >> "$GITHUB_ENV"
+          echo "VOL=$RUNNER_TEMP/volumes" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/share/swift /usr/local/.ghcup /opt/microsoft /usr/share/miniconda /usr/lib/jvm \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/chromium /usr/local/share/powershell /opt/google 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            mtools liblzfse1 lzfse zstd device-tree-compiler patch build-essential clang lld llvm busybox-static p7zip-full
+          python3 -m pip install --quiet cryptography
+
+      - name: Prepare dirs
+        run: |
+          set -euo pipefail
+          mkdir -p "$MUYU_INPUTS/vendor" "$MUYU_INPUTS/apple" "$MUYU_BUILD" "$VOL" "$RUNNER_TEMP/work"
+
+      - name: Stage 8GB inputs
+        run: |
+          set -euo pipefail
+          export WORK="$RUNNER_TEMP/work"
+          cp inputs/muyu-memory.json inputs/muyu-stock-dtb.dtb "$MUYU_INPUTS/"
+          cp inputs/vendor/* "$MUYU_INPUTS/vendor/"
+
+          echo "::group::CLTools"
+          if [ ! -f "$MUYU_INPUTS/CLTools-052-59890.pkg" ]; then
+            curl -fL --retry 3 -o "$MUYU_INPUTS/CLTools-052-59890.pkg" \
+              https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_Executables.pkg
+          fi
+          echo "3812e6cce85d90f2a142440628a56ececd90d7fcb2ebfb35cc2faee3d81bd6ab  $MUYU_INPUTS/CLTools-052-59890.pkg" | sha256sum -c -
+          echo "::endgroup::"
+
+          echo "::group::KDK"
+          if [ ! -f "$MUYU_INPUTS/Kernel_Debug_Kit_26.5.2_build_25F84.dmg" ]; then
+            curl -fL --retry 3 -o "$MUYU_INPUTS/Kernel_Debug_Kit_26.5.2_build_25F84.dmg" \
+              https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg
+          fi
+          echo "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab  $MUYU_INPUTS/Kernel_Debug_Kit_26.5.2_build_25F84.dmg" | sha256sum -c -
+          echo "::endgroup::"
+
+          echo "::group::iPhoneOS26.5.sdk"
+          if [ ! -f "$MUYU_INPUTS/iPhoneOS26.5.sdk/SDKSettings.json" ]; then
+            rm -rf "$WORK/ios-sdks"
+            git init -q "$WORK/ios-sdks"
+            git -C "$WORK/ios-sdks" remote add origin https://github.com/xybp888/iOS-SDKs.git
+            git -C "$WORK/ios-sdks" sparse-checkout init --cone
+            git -C "$WORK/ios-sdks" sparse-checkout set iPhoneOS26.5.sdk
+            git -C "$WORK/ios-sdks" fetch -q --depth=1 --filter=blob:none origin ad607cb07fe4ad1c9b91cf970bd228c2a9253207
+            git -C "$WORK/ios-sdks" checkout -q FETCH_HEAD
+            cp -a "$WORK/ios-sdks/iPhoneOS26.5.sdk" "$MUYU_INPUTS/iPhoneOS26.5.sdk"
+          fi
+          echo "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0  $MUYU_INPUTS/iPhoneOS26.5.sdk/SDKSettings.json" | sha256sum -c -
+          echo "::endgroup::"
+
+          echo "::group::MacOSX26.1.sdk"
+          if [ ! -f "$MUYU_INPUTS/MacOSX26.1.sdk/SDKSettings.json" ]; then
+            curl -fL --retry 3 -o "$WORK/MacOSX26.1.sdk.tar.xz" \
+              https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz
+            echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $WORK/MacOSX26.1.sdk.tar.xz" | sha256sum -c -
+            mkdir -p "$WORK/macsdk"
+            tar -xJf "$WORK/MacOSX26.1.sdk.tar.xz" -C "$WORK/macsdk"
+            SDKDIR=$(dirname "$(find "$WORK/macsdk" -name SDKSettings.json | head -1)")
+            cp -a "$SDKDIR" "$MUYU_INPUTS/MacOSX26.1.sdk"
+            python3 ci/patch_mac_sdk.py "$MUYU_INPUTS/MacOSX26.1.sdk"
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Apple kernelcaches"
+          python3 tools/fetch-inputs.py fetch --cache "$MUYU_INPUTS/apple" --jobs 4 --source 26C5035r --only kernelcache.release.mac17j
+          python3 tools/fetch-inputs.py fetch --cache "$MUYU_INPUTS/apple" --jobs 4 --source 26A434 --only kernelcache.release.vma2
+          echo "::endgroup::"
+
+          echo "::group::Data seed and trust cache (nmv2)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern scratch-data-nmv2-ram.img --pattern apple-gpu-nmv2.trustcache -D "$VOL"
+          ls -l "$VOL"
+          echo "::endgroup::"
+          df -h /
+
+      - name: Host and input check
+        run: tools/check-host.sh --inputs "$MUYU_INPUTS"
+
+      - name: Build 8GB boot image (embedded bundle)
+        run: |
+          set -euo pipefail
+          KERNEL="$MUYU_BUILD/builder/out/k27-16k/kernel.macho"
+          RECIPES="$MUYU_BUILD/builder/out/x12377/build/xnu/native-16k-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+          COMMON_ARGS=(
+            --inputs "$MUYU_INPUTS" --output "$MUYU_BUILD"
+            --memory-map "$MUYU_INPUTS/muyu-memory.json"
+            --dtb "$MUYU_INPUTS/muyu-stock-dtb.dtb"
+            --allow-live-fdt
+            --data-seed "$VOL/scratch-data-nmv2-ram.img"
+            --trust-cache "$VOL/apple-gpu-nmv2.trustcache"
+            --persistent-data
+            --reset-after 0
+            --page-profile mixed16k
+            --boot-arg sm8750-bt=5 --boot-arg sm8750-bt-delay=5
+            --boot-arg data-volatile-mib=1536 --boot-arg data-volatile-reserve-mib=256
+            --boot-arg droidvm-timebase-hz=24000000
+            --boot-arg piano-dpu=2 --boot-arg piano-dpu-flip=4
+            --boot-arg piano-rtc=1 --boot-arg piano-rtc-offset=1754727358
+            --boot-arg piano-cpuidle=3 --boot-arg piano-cpuidle-period=0
+            --boot-arg muyu-cpufreq=65 --boot-arg muyu-cpufreq-perf=95
+            --boot-arg muyu-cpufreq-mid=48 --boot-arg muyu-cpufreq-prime=72
+            --boot-arg muyu-cpufreq-idle=15 --boot-arg muyu-cpufreq-hold-ms=300
+            --boot-arg armcpu-edge=1 --boot-arg muyu-x4-isolate=1
+            --boot-arg muyu-thermal-performance=0
+            --boot-arg muyu-bus-dcvs=1 --boot-arg muyu-rpmh-unproxy=2
+            --boot-arg muyu-touch-irq=1 --boot-arg muyu-power=2 --boot-arg sheng-gpu-power=9
+            --boot-arg piano-wifi-iova=1
+            --boot-arg native-gop-display-builtin=1 --boot-arg native-gop-display-120=1
+            --boot-arg piano-video=0
+            --boot-arg vm_compressor=4 --boot-arg vm_compressor_validation=0
+            --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*,MuyuIsland*,ScreenSaverEngine'
+            --boot-arg kc-segment-release=1 --boot-arg kernel_stack_pages=2
+            --boot-arg vm_compression_limit=98304
+            --boot-arg piano-llcc-island-live=1
+            --boot-arg muyu-sensors=0
+            --boot-arg pstore-console-size=0xe0000 --boot-arg piano-panic-record=0xa70e0000
+            --boot-arg piano-wifi-l8status=0
+          )
+          echo "full build (kernel + all kexts) from repo sources"
+          python3 tools/build boot --skip-preflash-check "${COMMON_ARGS[@]}"
+
+      - name: Build 8GB ESP variant (UfsEspDxe FD + BOOT.BIN)
+        run: |
+          set -euo pipefail
+          KERNEL="$MUYU_BUILD/builder/out/k27-16k/kernel.macho"
+          COMMON_ARGS=(
+            --inputs "$MUYU_INPUTS" --output "$MUYU_BUILD"
+            --memory-map "$MUYU_INPUTS/muyu-memory.json"
+            --dtb "$MUYU_INPUTS/muyu-stock-dtb.dtb"
+            --allow-live-fdt
+            --data-seed "$VOL/scratch-data-nmv2-ram.img"
+            --trust-cache "$VOL/apple-gpu-nmv2.trustcache"
+            --persistent-data
+            --reset-after 0
+            --page-profile mixed16k
+            --boot-arg sm8750-bt=5 --boot-arg sm8750-bt-delay=5
+            --boot-arg data-volatile-mib=1536 --boot-arg data-volatile-reserve-mib=256
+            --boot-arg droidvm-timebase-hz=24000000
+            --boot-arg piano-dpu=2 --boot-arg piano-dpu-flip=4
+            --boot-arg piano-rtc=1 --boot-arg piano-rtc-offset=1754727358
+            --boot-arg piano-cpuidle=3 --boot-arg piano-cpuidle-period=0
+            --boot-arg muyu-cpufreq=65 --boot-arg muyu-cpufreq-perf=95
+            --boot-arg muyu-cpufreq-mid=48 --boot-arg muyu-cpufreq-prime=72
+            --boot-arg muyu-cpufreq-idle=15 --boot-arg muyu-cpufreq-hold-ms=300
+            --boot-arg armcpu-edge=1 --boot-arg muyu-x4-isolate=1
+            --boot-arg muyu-thermal-performance=0
+            --boot-arg muyu-bus-dcvs=1 --boot-arg muyu-rpmh-unproxy=2
+            --boot-arg muyu-touch-irq=1 --boot-arg muyu-power=2 --boot-arg sheng-gpu-power=9
+            --boot-arg piano-wifi-iova=1
+            --boot-arg native-gop-display-builtin=1 --boot-arg native-gop-display-120=1
+            --boot-arg piano-video=0
+            --boot-arg vm_compressor=4 --boot-arg vm_compressor_validation=0
+            --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*,MuyuIsland*,ScreenSaverEngine'
+            --boot-arg kc-segment-release=1 --boot-arg kernel_stack_pages=2
+            --boot-arg vm_compression_limit=98304
+            --boot-arg piano-llcc-island-live=1
+            --boot-arg muyu-sensors=0
+            --boot-arg pstore-console-size=0xe0000 --boot-arg piano-panic-record=0xa70e0000
+            --boot-arg piano-wifi-l8status=0
+          )
+          echo "full ESP build (kernel + all kexts) from repo sources"
+          python3 tools/build boot --esp --skip-preflash-check "${COMMON_ARGS[@]}"
+
+      - name: Save cached kernel/build tree
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.MUYU_BUILD }}
+          key: muyu-8gb-build-${{ runner.os }}-${{ hashFiles('pins/kernel-build.lock.toml', 'tools/build', 'tools/build-support/**', 'inputs/muyu-memory.json', 'inputs/muyu-stock-dtb.dtb') }}-${{ github.run_id }}
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          ls -l "$MUYU_BUILD" || true
+          mkdir -p "$MUYU_BUILD/rel"
+          cp "$MUYU_BUILD"/boot*.img "$MUYU_BUILD/rel/" 2>/dev/null || true
+          cp "$MUYU_BUILD"/BOOT*.BIN "$MUYU_BUILD/rel/" 2>/dev/null || true
+          cp "$MUYU_BUILD"/muyu*.fd "$MUYU_BUILD/rel/" 2>/dev/null || true
+          cp "$MUYU_BUILD"/kernelcollection*.bin "$MUYU_BUILD/rel/" 2>/dev/null || true
+          cp "$MUYU_BUILD"/bundle-manifest.json "$MUYU_BUILD/rel/" 2>/dev/null || true
+          if ls "$MUYU_BUILD/rel"/* >/dev/null 2>&1; then
+            (cd "$MUYU_BUILD/rel" && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          fi
+          df -h /
+
+      - name: Publish to release
+        if: success()
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "muyu 8GB boot build (new boot + drivers)" \
+              --notes "Built from main with 8GB memory map + 8GB live FDT; new FD and freshly built kernel/drivers."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$MUYU_BUILD"/rel/*
